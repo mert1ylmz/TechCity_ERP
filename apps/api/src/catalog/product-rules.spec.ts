@@ -1,0 +1,55 @@
+import { detectBarcodeType, isValidGs1, normalizeBarcode } from '@techcity/shared';
+import { activationProblems, canTransition } from './product-rules';
+
+describe('product-rules', () => {
+  it('geçerli durum geçişleri', () => {
+    expect(canTransition('DRAFT', 'ACTIVE')).toBe(true);
+    expect(canTransition('ACTIVE', 'PASSIVE')).toBe(true);
+    expect(canTransition('PASSIVE', 'ACTIVE')).toBe(true);
+  });
+  it('geçersiz geçişler reddedilir', () => {
+    expect(canTransition('DRAFT', 'PASSIVE')).toBe(false);
+    expect(canTransition('ARCHIVED', 'ACTIVE')).toBe(false);
+  });
+  it('doğrulanmamış birincil barkod aktivasyonu engeller', () => {
+    const p = activationProblems({
+      name: 'iPhone 15',
+      brandId: 'b',
+      categoryId: 'c',
+      variants: [{ sku: 'IP15-128-BLK', barcodes: [{ isPrimary: true, verified: false }] }],
+    });
+    expect(p.length).toBe(1);
+  });
+  it('eksik bilgili (needsEnrichment) taslak ürün aktive edilemez', () => {
+    const p = activationProblems({
+      name: 'iPhone 15',
+      brandId: 'b',
+      categoryId: 'c',
+      needsEnrichment: true,
+      variants: [{ sku: 'IP15-128-BLK', barcodes: [{ isPrimary: true, verified: true }] }],
+    });
+    expect(p.length).toBe(1);
+  });
+  it('eksiksiz ürün aktive edilebilir', () => {
+    const p = activationProblems({
+      name: 'iPhone 15',
+      brandId: 'b',
+      categoryId: 'c',
+      needsEnrichment: false,
+      variants: [{ sku: 'X', barcodes: [{ isPrimary: true, verified: true }] }],
+    });
+    expect(p).toEqual([]);
+  });
+  it('varyantsız ürün aktive edilemez', () => {
+    expect(activationProblems({ name: 'x', brandId: 'b', categoryId: 'c', variants: [] })).toHaveLength(1);
+  });
+  it('barkod ve mağaza kodu tiplerini doğru tahmin eder, baştaki sıfırı korur', () => {
+    expect(normalizeBarcode(' 0195949035944 ')).toBe('0195949035944');
+    expect(detectBarcodeType('0195949035944')).toBe('EAN');
+    expect(detectBarcodeType('B0CHX1W1XY')).toBe('AMAZON_ASIN');
+    expect(detectBarcodeType('X001ABC234')).toBe('AMAZON_FNSKU');
+    expect(detectBarcodeType('HBCV00004X9K2A')).toBe('HB_SKU');
+    expect(detectBarcodeType('TC-OZEL-01')).toBe('INTERNAL');
+    expect(isValidGs1('0195949035944')).toBe(true);
+  });
+});

@@ -1,0 +1,304 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────── Kimlik / Yetki ─────────
+model User {
+  id           String     @id @default(uuid())
+  email        String     @unique
+  fullName     String
+  passwordHash String
+  isActive     Boolean    @default(true)
+  failedLogins Int        @default(0)
+  lockedUntil  DateTime?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+  roles        UserRole[]
+  sessions     Session[]
+}
+
+model Role {
+  id          String     @id @default(uuid())
+  name        String     @unique
+  permissions String[]
+  users       UserRole[]
+}
+
+model UserRole {
+  userId String
+  roleId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role   Role   @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([userId, roleId])
+}
+
+model Session {
+  id          String    @id @default(uuid())
+  userId      String
+  tokenHash   String    @unique
+  expiresAt   DateTime
+  revokedAt   DateTime?
+  createdAt   DateTime  @default(now())
+  ip          String?
+  userAgent   String?
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// ───────── Denetim İzi (append-only; trigger ile korunur) ─────────
+model AuditLog {
+  id         BigInt   @id @default(autoincrement())
+  at         DateTime @default(now())
+  userId     String?
+  action     String
+  entityType String
+  entityId   String
+  oldValue   Json?
+  newValue   Json?
+  ip         String?
+  userAgent  String?
+
+  @@index([entityType, entityId])
+  @@index([userId])
+  @@index([at])
+}
+
+// ───────── Katalog (Aşama 1) ─────────
+enum ProductStatus {
+  DRAFT
+  ACTIVE
+  PASSIVE
+  ARCHIVED
+}
+
+enum SerialPolicy {
+  NONE
+  OPTIONAL
+  REQUIRED
+}
+
+enum BarcodeType {
+  EAN
+  AMAZON_ASIN
+  AMAZON_FNSKU
+  HB_SKU
+  TRENDYOL_CODE
+  IDEFIX_CODE
+  PTTAVM_CODE
+  INTERNAL
+}
+
+enum EnrichmentStatus {
+  NONE
+  PENDING
+  SUGGESTED
+  APPLIED
+  NOT_FOUND
+}
+
+model Brand {
+  id       String    @id @default(uuid())
+  name     String    @unique
+  products Product[]
+}
+
+model Category {
+  id       String     @id @default(uuid())
+  name     String
+  parentId String?
+  parent   Category?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children Category[] @relation("CategoryTree")
+  products Product[]
+
+  @@unique([parentId, name])
+}
+
+model Product {
+  id               String           @id @default(uuid())
+  name             String
+  model            String?
+  description      String?
+  brandId          String
+  categoryId       String
+  status           ProductStatus    @default(DRAFT)
+  serialPolicy     SerialPolicy     @default(REQUIRED)
+  needsEnrichment  Boolean          @default(false)
+  enrichmentStatus EnrichmentStatus @default(NONE)
+  enrichmentData   Json?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+  version          Int              @default(1)
+  brand            Brand            @relation(fields: [brandId], references: [id])
+  category         Category         @relation(fields: [categoryId], references: [id])
+  variants         Variant[]
+
+  @@index([status])
+  @@index([needsEnrichment])
+}
+
+model Variant {
+  id         String              @id @default(uuid())
+  productId  String
+  sku        String              @unique
+  name       String
+  attributes Json                @default("{}") // renk, kapasite, boyut...
+  status     ProductStatus       @default(DRAFT)
+  createdAt  DateTime            @default(now())
+  updatedAt  DateTime            @updatedAt
+  product    Product             @relation(fields: [productId], references: [id])
+  barcodes   ProductBarcode[]
+  units      Unit[]
+  batchItems PurchaseBatchItem[]
+}
+
+model ProductBarcode {
+  id        String      @id @default(uuid())
+  variantId String
+  codeType  BarcodeType @default(EAN)
+  code      String      // TEXT: baştaki sıfırlar korunur; farklı ürünlerle paylaşılabilir
+  isPrimary Boolean     @default(false)
+  verified  Boolean     @default(false) // insan onayı olmadan doğrulanmış sayılmaz
+  variant   Variant     @relation(fields: [variantId], references: [id])
+
+  @@unique([variantId, codeType, code])
+  @@index([code])
+  @@index([variantId])
+}
+
+// ───────── Alım Partisi (Excel içe aktarımı / Beklenen liste - Aşama 2) ─────────
+enum PurchaseBatchStatus {
+  OPEN
+  RECEIVING
+  COMPLETED
+  CANCELLED
+}
+
+model PurchaseBatch {
+  id           String              @id @default(uuid())
+  referenceNo  String              @unique
+  supplierName String?
+  waybillNo    String?
+  sourceFile   String?
+  status       PurchaseBatchStatus @default(OPEN)
+  createdById  String?
+  createdAt    DateTime            @default(now())
+  updatedAt    DateTime            @updatedAt
+  items        PurchaseBatchItem[]
+
+  @@index([status])
+}
+
+model PurchaseBatchItem {
+  id          String        @id @default(uuid())
+  batchId     String
+  variantId   String
+  barcodeCode String
+  codeType    BarcodeType   @default(EAN)
+  expectedQty Int
+  receivedQty Int           @default(0)
+  batch       PurchaseBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  variant     Variant       @relation(fields: [variantId], references: [id])
+
+  @@unique([batchId, variantId, barcodeCode])
+  @@index([variantId])
+}
+
+// ───────── Depo çekirdeği (Aşama 3 ile doldurulacak) ─────────
+enum LocationType {
+  STAGING
+  RETURN_QUARANTINE
+  SELLABLE_SHELF
+  SERVICE
+  EXTERNAL_SERVICE
+  IN_TRANSIT
+  SCRAP
+}
+
+model Warehouse {
+  id        String     @id @default(uuid())
+  name      String     @unique
+  isActive  Boolean    @default(true)
+  locations Location[]
+}
+
+model Location {
+  id          String       @id @default(uuid())
+  warehouseId String
+  code        String
+  type        LocationType
+  isActive    Boolean      @default(true)
+  warehouse   Warehouse    @relation(fields: [warehouseId], references: [id])
+  units       Unit[]
+  movementsTo StockMovement[] @relation("MovementTo")
+  movementsFrom StockMovement[] @relation("MovementFrom")
+
+  @@unique([warehouseId, code])
+}
+
+enum UnitStatus {
+  STAGING
+  QC_PENDING
+  QC_IN_PROGRESS
+  IN_SERVICE
+  AWAITING_PART
+  EXTERNAL_SERVICE
+  SELLABLE_PENDING_PUTAWAY
+  SELLABLE
+  RESERVED
+  PICKED
+  PACKED
+  SOLD
+  RETURN_QUARANTINE
+  SCRAP
+}
+
+model Unit {
+  id                 String     @id @default(uuid())
+  erpSerial          String     @unique @default(dbgenerated("(nextval('erp_serial_seq'::regclass))::text")) @db.Char(10) // DB sequence; değişmez (trigger)
+  variantId          String
+  manufacturerSerial String?
+  status             UnitStatus @default(STAGING)
+  locationId         String?
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
+  variant            Variant    @relation(fields: [variantId], references: [id])
+  location           Location?  @relation(fields: [locationId], references: [id])
+  movements          StockMovement[]
+
+  @@index([variantId, manufacturerSerial])
+  @@index([status])
+}
+
+enum MovementType {
+  RECEIPT
+  TRANSFER
+  RETURN_IN
+  SALE_OUT
+  ADJUSTMENT
+  SCRAP
+}
+
+model StockMovement {
+  id             BigInt       @id @default(autoincrement())
+  at             DateTime     @default(now())
+  unitId         String
+  type           MovementType
+  fromLocationId String?
+  toLocationId   String?
+  userId         String?
+  refType        String?
+  refId          String?
+  note           String?
+  unit           Unit         @relation(fields: [unitId], references: [id])
+  from           Location?    @relation("MovementFrom", fields: [fromLocationId], references: [id])
+  to             Location?    @relation("MovementTo", fields: [toLocationId], references: [id])
+
+  @@index([unitId, at])
+}

@@ -1,0 +1,16 @@
+{
+  "name": "techcity-erp",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": ["apps/*", "packages/*"],
+  "scripts": {
+    "dev:api": "npm run start:dev -w @techcity/api",
+    "dev:web": "npm run dev -w @techcity/web",
+    "build": "npm run build -w @techcity/shared && npm run build -w @techcity/api && npm run build -w @techcity/web",
+    "test": "npm run test -w @techcity/api",
+    "db:generate": "npm run prisma:generate -w @techcity/api",
+    "db:migrate": "npm run prisma:migrate -w @techcity/api",
+    "db:seed": "npm run prisma:seed -w @techcity/api"
+  },
+  "engines": { "node": ">=20" }
+}
