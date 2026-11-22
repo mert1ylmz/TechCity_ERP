@@ -8,6 +8,11 @@ import { AuthModule } from './auth/auth.module';
 import { JwtAuthGuard } from './auth/jwt-auth.guard';
 import { PermissionsGuard } from './auth/permissions.guard';
 import { CatalogModule } from './catalog/catalog.module';
+import { ReceivingModule } from './receiving/receiving.module';
+import { QcModule } from './qc/qc.module';
+import { WorkflowModule } from './workflow/workflow.module';
+import { AdminModule } from './admin/admin.module';
+import { DocumentsModule } from './documents/documents.module';
 import { HealthController } from './health.controller';
 
 @Module({
@@ -18,6 +23,11 @@ import { HealthController } from './health.controller';
     AuditModule,
     AuthModule,
     CatalogModule,
+    ReceivingModule,
+    QcModule,
+    WorkflowModule,
+    AdminModule,
+    DocumentsModule,
   ],
   controllers: [HealthController],
   providers: [

@@ -1,0 +1,436 @@
+import { AuthUser } from '../auth/decorators';
+import { WorkflowService } from './workflow.service';
+
+describe('WorkflowService.myTasks (Yönetici Tüm Ekip Takibi vs Personel Görünümü)', () => {
+  const managerUser: AuthUser = {
+    id: 'user-admin',
+    email: 'admin@techcity.local',
+    fullName: 'Mert Yönetici',
+    permissions: ['user.manage', 'batch.assign', 'catalog.read'],
+  };
+
+  const staffUser: AuthUser = {
+    id: 'user-omer',
+    email: 'onkabul@techcity.local',
+    fullName: 'Ömer Önkabul',
+    permissions: ['pre_accept.write'],
+  };
+
+  function makeMockPrisma() {
+    const audit = { log: jest.fn().mockResolvedValue(undefined) };
+    const prisma: any = {
+      purchaseBatch: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      preAcceptTrip: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      qcTransfer: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      qcRelease: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      qcRequest: {
+        findMany: jest.fn().mockResolvedValue([]),
+        count: jest.fn().mockResolvedValue(0),
+      },
+      unit: {
+        groupBy: jest.fn().mockResolvedValue([]),
+        count: jest.fn().mockResolvedValue(0),
+      },
+      user: {
+        findMany: jest.fn().mockResolvedValue([
+          { id: 'user-admin', fullName: 'Mert Yönetici', roles: [{ role: { name: 'Yönetici' } }] },
+          { id: 'user-omer', fullName: 'Ömer Önkabul', roles: [{ role: { name: 'Ön Kabul' } }] },
+          { id: 'user-kemal', fullName: 'Kemal Katalog', roles: [{ role: { name: 'Katalog' } }] },
+        ]),
+      },
+    };
+    return { prisma, audit };
+  }
+
+  it('Normal personel yalnızca kendine atanan görevleri görür', async () => {
+    const { prisma, audit } = makeMockPrisma();
+    prisma.preAcceptTrip.findMany.mockImplementation((args: any) => {
+      const isAssigneeQuery =
+        args.where?.assignedToId === staffUser.id ||
+        args.where?.OR?.some((c: any) => c.assignedToId === staffUser.id || c.assigneeIds?.has === staffUser.id);
+      if (isAssigneeQuery) {
+        return Promise.resolve([
+          {
+            id: 'trip-1',
+            destinationName: 'Kadıköy Şube',
+            status: 'ASSIGNED',
+            assignedAt: new Date(),
+            assignedToId: staffUser.id,
+            batch: { referenceNo: 'ALM-2026-001', supplierName: 'Tedarikçi A' },
+          },
+        ]);
+      }
+      return Promise.resolve([]);
+    });
+
+    const svc = new WorkflowService(prisma, audit as any);
+    const tasks = await svc.myTasks(staffUser);
+
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0].type).toBe('PRE_ACCEPT_TRIP');
+    expect(tasks[0].id).toBe('trip-1');
+    expect(tasks[0].assignee?.id).toBe(staffUser.id);
+  });
+
+  it('Yönetici scope="all" ile tüm ekibin görevlerini ve atanan personelleri görür', async () => {
+    const { prisma, audit } = makeMockPrisma();
+
+    // Katalog kart görevi (Kemal'e atanmış)
+    prisma.purchaseBatch.findMany.mockImplementation((args: any) => {
+      if (args.where?.stage?.in) {
+        return Promise.resolve([
+          {
+            id: 'batch-101',
+            referenceNo: 'ALM-2026-101',
+            supplierName: 'Apple Dağıtım',
+            stage: 'CARD_WORK',
+            assignedAt: new Date(),
+            assignedToId: 'user-kemal',
+            items: [{ expectedQty: 5 }],
+          },
+        ]);
+      }
+      return Promise.resolve([]);
+    });
+
+    // Sefer görevi (Ömer'e atanmış)
+    prisma.preAcceptTrip.findMany.mockImplementation((args: any) => {
+      if (args.where?.status?.notIn) {
+        return Promise.resolve([
+          {
+            id: 'trip-201',
+            destinationName: 'Merkez Depo',
+            status: 'ASSIGNED',
+            assignedAt: new Date(),
+            assignedToId: staffUser.id,
+            batch: { referenceNo: 'ALM-2026-101', supplierName: 'Apple Dağıtım' },
+          },
+        ]);
+      }
+      return Promise.resolve([]);
+    });
+
+    const svc = new WorkflowService(prisma, audit as any);
+    const tasks = await svc.myTasks(managerUser, { scope: 'all' });
+
+    expect(tasks.length).toBeGreaterThanOrEqual(2);
+
+    const cardTask = tasks.find((t) => t.id === 'batch-101');
+    expect(cardTask).toBeDefined();
+    expect(cardTask?.assignee?.fullName).toBe('Kemal Katalog');
+
+    const tripTask = tasks.find((t) => t.id === 'trip-201');
+    expect(tripTask).toBeDefined();
+    expect(tripTask?.assignee?.fullName).toBe('Ömer Önkabul');
+  });
+
+  it('Yönetici belirli bir personele göre filtreleme yapabilir (staffId)', async () => {
+    const { prisma, audit } = makeMockPrisma();
+
+    prisma.purchaseBatch.findMany.mockImplementation((args: any) => {
+      if (args.where?.assignedToId === 'user-kemal') {
+        return Promise.resolve([
+          {
+            id: 'batch-101',
+            referenceNo: 'ALM-2026-101',
+            supplierName: 'Apple Dağıtım',
+            stage: 'CARD_WORK',
+            assignedAt: new Date(),
+            assignedToId: 'user-kemal',
+            items: [{ expectedQty: 5 }],
+          },
+        ]);
+      }
+      return Promise.resolve([]);
+    });
+
+    const svc = new WorkflowService(prisma, audit as any);
+    const tasks = await svc.myTasks(managerUser, { scope: 'all', staffId: 'user-kemal' });
+
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0].id).toBe('batch-101');
+    expect(tasks[0].assignee?.id).toBe('user-kemal');
+  });
+});
+
+describe('WorkflowService Dış Kabul Fazlalık / Alternatif Barkod / İkame / İç Kabul Kilidi', () => {
+  const assigneeUser: AuthUser = {
+    id: 'user-omer',
+    email: 'onkabul@techcity.local',
+    fullName: 'Ömer Dışkabul',
+    permissions: ['preaccept.write', 'catalog.write'],
+  };
+  const ctx = { userId: 'user-omer', ip: '127.0.0.1', userAgent: 'jest' };
+
+  function makeTxMock(overrides?: Partial<Record<string, any>>) {
+    const tx: any = {
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      preAcceptTrip: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'trip-1',
+          batchId: 'batch-1',
+          status: 'PRE_ACCEPTING',
+          assignedToId: 'user-omer',
+          destinationName: 'Tedarikçi Deposu',
+        }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      warehouse: { findFirst: jest.fn().mockResolvedValue({ id: 'wh-1' }), create: jest.fn() },
+      location: { findFirst: jest.fn().mockResolvedValue({ id: 'loc-transit' }), create: jest.fn() },
+      brand: { findFirst: jest.fn().mockResolvedValue({ id: 'brand-1' }), create: jest.fn() },
+      category: { findFirst: jest.fn().mockResolvedValue({ id: 'cat-1' }), create: jest.fn() },
+      product: { create: jest.fn().mockResolvedValue({ id: 'prod-draft', name: 'Kayıtsız Fazlalık Ürün · 999888777' }) },
+      variant: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 'var-draft', sku: 'EXT-999888777' }),
+      },
+      productBarcode: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 'pb-1' }),
+      },
+      purchaseBatchItem: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'item-b',
+          batchId: 'batch-1',
+          variantId: 'var-b',
+          barcodeCode: '1111111111111',
+          expectedQty: 1,
+          receivedQty: 0,
+          goodsReceivedQty: 0,
+          shortageQty: 0,
+          resolutionStatus: 'OPEN',
+          expectedUnitPrice: 2000,
+          variant: { sku: 'SKU-B', salePrice: 2000, listPrice: 2200, product: { name: 'Ürün B' }, barcodes: [] },
+        }),
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 'item-sub', variantId: 'var-draft' }),
+        update: jest.fn().mockResolvedValue({ id: 'item-b' }),
+      },
+      batchSubstitution: {
+        aggregate: jest.fn().mockResolvedValue({ _sum: { qty: 0 } }),
+        create: jest.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'sub-1', ...data })),
+      },
+      unit: {
+        count: jest.fn().mockResolvedValue(0),
+        createManyAndReturn: jest.fn().mockResolvedValue([
+          { id: 'unit-1', erpSerial: '1000000041', barcodeCode: '999888777', status: 'PRE_ACCEPTED', createdAt: new Date() },
+        ]),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+      stockMovement: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      processEvent: { create: jest.fn().mockResolvedValue({ id: BigInt(1) }) },
+      ...overrides,
+    };
+    const prisma: any = {
+      $transaction: jest.fn((fn: any) => fn(tx)),
+    };
+    const audit = { log: jest.fn().mockResolvedValue(undefined) };
+    return { tx, prisma, audit };
+  }
+
+  it('Fazlalık ürün (41. ürün) planlanan receivedQty sayacını artırmadan EXTRA olarak kaydedilir', async () => {
+    const { tx, prisma, audit } = makeTxMock();
+    const svc = new WorkflowService(prisma, audit as any);
+
+    const res = await svc.preAcceptExtra(assigneeUser, ctx, 'trip-1', { barcode: '999888777', qty: 1 });
+
+    expect(res.createdCount).toBe(1);
+    expect(res.createdUnits[0].receiptKind).toBe('EXTRA');
+    expect(res.createdUnits[0].erpSerial).toBe('1000000041');
+    expect(tx.purchaseBatchItem.update).not.toHaveBeenCalled();
+  });
+
+  it('Farklı barkodlu A ürünü beklenen kaleme bağlanır, 40/40 içinde sayılır ve alias kaydedilir', async () => {
+    const { tx, prisma, audit } = makeTxMock();
+    const svc = new WorkflowService(prisma, audit as any);
+
+    const res = await svc.bindAlternateBarcode(assigneeUser, ctx, 'trip-1', {
+      batchItemId: 'item-b',
+      scannedBarcode: '8880001112223',
+      saveAlias: true,
+      qty: 1,
+    });
+
+    expect(res.aliasSaved).toBe(true);
+    expect(tx.productBarcode.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ variantId: 'var-b', code: '8880001112223', isPrimary: false }),
+      }),
+    );
+    expect(tx.purchaseBatchItem.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'item-b' },
+        data: expect.objectContaining({ receivedQty: { increment: 1 } }),
+      }),
+    );
+  });
+
+  it('B ürünü yerine C reddedilip D ikame kabul edildiğinde fiyat farkı hesaplanır ve kart yoksa Taslak açılır', async () => {
+    const { tx, prisma, audit } = makeTxMock();
+    const svc = new WorkflowService(prisma, audit as any);
+
+    const rej = await svc.substituteBatchItem(assigneeUser, ctx, 'trip-1', 'item-b', {
+      offeredBarcode: '333000111',
+      offeredName: 'Ürün C',
+      offeredPrice: 1200,
+      decision: 'REJECTED',
+      qty: 1,
+    });
+    expect(rej.decision).toBe('REJECTED');
+    expect(Number(rej.substitution.priceDiff)).toBe(-800);
+
+    const acc = await svc.substituteBatchItem(assigneeUser, ctx, 'trip-1', 'item-b', {
+      offeredBarcode: '444000111',
+      offeredName: 'Ürün D',
+      offeredPrice: 2100,
+      decision: 'ACCEPTED',
+      qty: 1,
+    });
+    expect(acc.decision).toBe('ACCEPTED');
+    expect(acc.needsProductCard).toBe(true);
+    expect(Number(acc.substitution.priceDiff)).toBe(100);
+    expect(acc.createdUnits).toHaveLength(1);
+    expect(tx.purchaseBatchItem.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ replacesItemId: 'item-b', needsProductCard: true }),
+      }),
+    );
+  });
+
+  it('İç kabul (goodsReceivedQty > 0) başlamış parti kaleminin değiştirilmesi engellenir', async () => {
+    const { tx, prisma, audit } = makeTxMock();
+    tx.purchaseBatchItem.findFirst.mockResolvedValue({
+      id: 'item-b',
+      batchId: 'batch-1',
+      variantId: 'var-b',
+      barcodeCode: '1111111111111',
+      expectedQty: 2,
+      receivedQty: 2,
+      goodsReceivedQty: 1,
+      shortageQty: 0,
+      variant: { product: { id: 'prod-b', name: 'Ürün B' } },
+    });
+    const svc = new WorkflowService(prisma, audit as any);
+
+    await expect(
+      svc.updateBatchItem(assigneeUser, ctx, 'batch-1', 'item-b', { expectedQty: 3 }),
+    ).rejects.toThrow('İç kabul aşamasına geçmiş parti kalemi değiştirilemez');
+  });
+
+  it('goodsReceiptScanAll: bekleyen tüm PRE_ACCEPTED ürünleri tek seferde STAGING yapar', async () => {
+    const { tx, prisma, audit } = makeTxMock();
+    tx.preAcceptTrip.findUnique.mockResolvedValue({
+      id: 'trip-1',
+      batchId: 'batch-1',
+      status: 'RECEIVING',
+      assignedToId: 'u-pre',
+      assigneeIds: ['u-pre'],
+      handedOverToId: 'u-rec',
+      receiverIds: ['u-rec'],
+      goodsReceiveStartedAt: null,
+    });
+    tx.unit = {
+      findMany: jest.fn().mockResolvedValue([
+        { id: 'u1', locationId: 'loc-transit', purchaseBatchItemId: 'item-1' },
+        { id: 'u2', locationId: 'loc-transit', purchaseBatchItemId: 'item-1' },
+      ]),
+      updateMany: jest.fn().mockResolvedValue({ count: 2 }),
+      count: jest.fn().mockResolvedValueOnce(2).mockResolvedValueOnce(0),
+    };
+    tx.warehouse.upsert = jest.fn().mockResolvedValue({ id: 'wh-mk' });
+    tx.location.upsert = jest.fn().mockResolvedValue({ id: 'loc-mk' });
+    tx.stockMovement = { createMany: jest.fn().mockResolvedValue({ count: 2 }) };
+    tx.purchaseBatchItem.update = jest.fn().mockResolvedValue({});
+
+    const svc = new WorkflowService(prisma, audit as any);
+    const receiverUser = { id: 'u-rec', permissions: ['goods_receipt.write'], roles: ['Depo'] } as any;
+    const res = await svc.goodsReceiptScanAll(receiverUser, ctx, 'trip-1');
+
+    expect(res.scannedCount).toBe(2);
+    expect(res.progress).toEqual({ total: 2, received: 2, waiting: 0 });
+    expect(tx.stockMovement.createMany).toHaveBeenCalledTimes(1);
+    expect(tx.purchaseBatchItem.update).toHaveBeenCalledWith({
+      where: { id: 'item-1' },
+      data: { goodsReceivedQty: { increment: 2 } },
+    });
+  });
+
+  it('rejectBatchAssignment & approveBatchRejection: zorunlu neden ve atayan onayı ile görevi sıfırlar', async () => {
+    const { tx, prisma, audit } = makeTxMock();
+    const svc = new WorkflowService(prisma, audit as any);
+
+    await expect(svc.rejectBatchAssignment(assigneeUser, ctx, 'batch-1', 'ab')).rejects.toThrow(
+      'Red nedeni en az 3 karakter olmalıdır',
+    );
+
+    tx.purchaseBatch = {
+      findUnique: jest.fn().mockResolvedValue({
+        id: 'batch-1',
+        assignedToId: assigneeUser.id,
+        assignedById: 'u-assigner',
+        stage: 'ASSIGNED',
+        assignmentAcceptedAt: null,
+        assignmentRejectionStatus: null,
+        items: [],
+      }),
+      update: jest.fn().mockResolvedValue({ id: 'batch-1', assignmentRejectionStatus: 'PENDING_APPROVAL' }),
+    };
+    const rejected = await svc.rejectBatchAssignment(assigneeUser, ctx, 'batch-1', 'Katalog bilgisi eksik');
+    expect(rejected.assignmentRejectionStatus).toBe('PENDING_APPROVAL');
+
+    tx.purchaseBatch.findUnique.mockResolvedValue({
+      id: 'batch-1',
+      assignedToId: assigneeUser.id,
+      assignedById: 'u-assigner',
+      stage: 'ASSIGNED',
+      assignmentRejectionStatus: 'PENDING_APPROVAL',
+      assignmentRejectedById: assigneeUser.id,
+      assignmentRejectionReason: 'Katalog bilgisi eksik',
+      items: [],
+    });
+    tx.purchaseBatch.update.mockResolvedValue({ id: 'batch-1', assignedToId: null, stage: 'IMPORTED' });
+    const assignerUser = { id: 'u-assigner', permissions: ['batch.assign'], roles: ['Satın Alma'] } as any;
+    const approved = await svc.approveBatchRejection(assignerUser, ctx, 'batch-1');
+    expect(approved.stage).toBe('IMPORTED');
+    expect(approved.assignedToId).toBeNull();
+  });
+
+  it('rejectTripTask & approveTripRejection: 2 görevliden 1i reddederse diğer görevli ile sefer devam eder', async () => {
+    const { tx, prisma, audit } = makeTxMock();
+    const svc = new WorkflowService(prisma, audit as any);
+    const assignerUser = { id: 'u-assigner', permissions: ['batch.assign'], roles: ['Yönetici'] } as any;
+
+    tx.preAcceptTrip.findUnique.mockResolvedValue({
+      id: 'trip-1',
+      batchId: 'batch-1',
+      status: 'ASSIGNED',
+      assignedToId: 'u-1',
+      assigneeIds: ['u-1', 'u-2'],
+      assignedById: 'u-assigner',
+      handedOverToId: null,
+      receiverIds: [],
+      rejectionStatus: 'PENDING_APPROVAL',
+      rejectedById: 'u-1',
+      rejectionReason: 'Araç arızası',
+      rejectionTarget: 'PRE_ACCEPT',
+    });
+    tx.preAcceptTrip.update.mockResolvedValue({
+      id: 'trip-1',
+      assignedToId: 'u-2',
+      assigneeIds: ['u-2'],
+      rejectionStatus: null,
+    });
+
+    const updated = await svc.approveTripRejection(assignerUser, ctx, 'trip-1');
+    expect(updated.assignedToId).toBe('u-2');
+    expect(updated.assigneeIds).toEqual(['u-2']);
+  });
+});

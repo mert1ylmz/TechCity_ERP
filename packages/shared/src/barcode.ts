@@ -22,9 +22,16 @@ export const BARCODE_TYPE_TR: Record<BarcodeType, string> = {
   INTERNAL: 'İç / Mağaza Kodu',
 };
 
-/** Barkodlar daima string olarak işlenir; baştaki sıfırlar korunur. */
+/**
+ * Barkodlar daima string olarak işlenir; baştaki sıfırlar korunur.
+ * Ancak başında ekstra 0 bulunan 14 haneli EAN/GTIN-14 kodlarında baştaki 0 kesilerek 13 haneli EAN'a dönüştürülür.
+ */
 export function normalizeBarcode(raw: string): string {
-  return raw.replace(/[\s\r\n\t]/g, '');
+  const cleaned = raw.replace(/[\s\r\n\t]/g, '');
+  if (/^0\d{13}$/.test(cleaned)) {
+    return cleaned.slice(1);
+  }
+  return cleaned;
 }
 
 /** Girilen kod formatından olası kod tipini tahmin eder (kullanıcı onay/değişiklik yapabilir). */
@@ -61,4 +68,50 @@ export function isValidImei(code: string): boolean {
     sum += d;
   }
   return sum % 10 === 0;
+}
+
+export const SUPPLIER_CHANNELS = [
+  'HEPSIBURADA',
+  'AMAZON',
+  'TRENDYOL',
+  'IDEFIX',
+  'PTTAVM',
+  'DIRECT_BRAND',
+  'OTHER',
+] as const;
+
+export type SupplierChannel = (typeof SUPPLIER_CHANNELS)[number];
+
+export const SUPPLIER_CHANNEL_TR: Record<SupplierChannel, string> = {
+  HEPSIBURADA: 'Hepsiburada',
+  AMAZON: 'Amazon',
+  TRENDYOL: 'Trendyol',
+  IDEFIX: 'idefix',
+  PTTAVM: 'PTTAVM',
+  DIRECT_BRAND: 'Marka / Distribütör',
+  OTHER: 'Diğer Tedarikçi',
+};
+
+/** Tedarikçi adından veya koddan tedarikçi kanalını tahmin eder. */
+export function detectSupplierChannel(raw?: string | null): SupplierChannel {
+  const s = (raw ?? '').trim().toLowerCase();
+  if (!s) return 'OTHER';
+  if (/hepsi|\bhb\b|hbcv|hbv0/i.test(s)) return 'HEPSIBURADA';
+  if (/amazon|amzn|\bb0[a-z0-9]{8}\b|\bx00[a-z0-9]{7}\b/i.test(s)) return 'AMAZON';
+  if (/trendyol|\bty\b/i.test(s)) return 'TRENDYOL';
+  if (/idefix/i.test(s)) return 'IDEFIX';
+  if (/ptt/i.test(s)) return 'PTTAVM';
+  if (/distrib|yetkili|resmi|marka/i.test(s)) return 'DIRECT_BRAND';
+  return 'OTHER';
+}
+
+/** Verilen kodun TCH-ALT-XXX alternatif kod grubu formatında olup olmadığını kontrol eder. */
+export function isAltGroupCode(raw?: string | null): boolean {
+  const clean = normalizeBarcode(raw ?? '').toUpperCase();
+  return /^TCH-ALT-\d+$/.test(clean);
+}
+
+/** Alternatif kod grubu kodunu normalize eder (boşlukları temizler ve büyütür). */
+export function normalizeAltCode(raw: string): string {
+  return normalizeBarcode(raw).toUpperCase();
 }

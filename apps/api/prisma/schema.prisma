@@ -39,15 +39,15 @@ model UserRole {
 }
 
 model Session {
-  id          String    @id @default(uuid())
-  userId      String
-  tokenHash   String    @unique
-  expiresAt   DateTime
-  revokedAt   DateTime?
-  createdAt   DateTime  @default(now())
-  ip          String?
-  userAgent   String?
-  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id        String    @id @default(uuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+  ip        String?
+  userAgent String?
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
 }
@@ -95,6 +95,22 @@ enum BarcodeType {
   INTERNAL
 }
 
+enum SupplierChannel {
+  HEPSIBURADA
+  AMAZON
+  TRENDYOL
+  IDEFIX
+  PTTAVM
+  DIRECT_BRAND
+  OTHER
+}
+
+enum EquivalenceGroupStatus {
+  ACTIVE
+  MERGED // İki çatı sonradan birleştirilirse eski TCH-ALT kodu alias olarak yaşamaya devam eder
+  ARCHIVED // Yalnızca yetkili yönetici bilinçli arşivlerse; stok 0'a düştüğünde ASLA değişmez
+}
+
 enum EnrichmentStatus {
   NONE
   PENDING
@@ -104,9 +120,19 @@ enum EnrichmentStatus {
 }
 
 model Brand {
-  id       String    @id @default(uuid())
-  name     String    @unique
-  products Product[]
+  id                String    @id @default(uuid())
+  name              String    @unique
+  logoUrl           String?
+  originCountry     String?   // Menşei (ör. Güney Kore, Çin, Hollanda)
+  warrantyMonths    Int?      // Varsayılan garanti süresi (Ay)
+  serviceInfo       String?   // Yetkili servis / garanti yönlendirme bilgisi
+  website           String?   // Resmi web sitesi
+  description       String?   // Marka genel açıklaması / katalog notu
+  defaultAttributes Json?     // Markaya özel varsayılan teknik özellikler
+  isActive          Boolean   @default(true)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  products          Product[]
 }
 
 model Category {
@@ -125,47 +151,121 @@ model Product {
   name             String
   model            String?
   description      String?
+  imageUrl         String? // Ana ürün görseli (Pazaryeri / manuel)
+  images           String[]         @default([]) // Ek ürün görselleri
+  sourceUrl        String? // Pazaryeri ürün sayfası linki
+  tags             String[]         @default([]) // Ürün etiketleri (Yeni, Outlet, Fırsat vb.)
   brandId          String
   categoryId       String
   status           ProductStatus    @default(DRAFT)
+  archiveReason    String? // Arşivlenme gerekçesi
   serialPolicy     SerialPolicy     @default(REQUIRED)
-  needsEnrichment  Boolean          @default(false)
-  enrichmentStatus EnrichmentStatus @default(NONE)
-  enrichmentData   Json?
-  createdAt        DateTime         @default(now())
-  updatedAt        DateTime         @updatedAt
-  version          Int              @default(1)
-  brand            Brand            @relation(fields: [brandId], references: [id])
-  category         Category         @relation(fields: [categoryId], references: [id])
-  variants         Variant[]
+  needsEnrichment     Boolean          @default(false)
+  intelReviewPending  Boolean          @default(false) // Türkçe Katalog Zekası ile doldurulan kartlar için kontrol uyarısı
+  intelReviewedAt     DateTime?
+  intelReviewedById   String?
+  intelReviewedByName String?
+  enrichmentStatus    EnrichmentStatus @default(NONE)
+  enrichmentData      Json?
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+  version             Int              @default(1)
+  brand               Brand            @relation(fields: [brandId], references: [id])
+  category            Category         @relation(fields: [categoryId], references: [id])
+  variants            Variant[]
+  qcRequests          QcRequest[]
 
   @@index([status])
   @@index([needsEnrichment])
+  @@index([intelReviewPending])
+}
+
+model ProductEquivalenceGroup {
+  id                 String                      @id @default(uuid())
+  altCode            String                      @unique // DB sequence: TCH-ALT-001, TCH-ALT-002...
+  canonicalName      String                      // Grubun ortak görünen ürün adı
+  masterVariantId    String?                     // Grubun vitrin / ana kartı
+  unifiedSalePrice   Decimal?                    @db.Decimal(12, 2)
+  allocationStrategy String                      @default("FIFO") // FIFO | PRIORITY_THEN_FIFO
+  status             EquivalenceGroupStatus      @default(ACTIVE)
+  note               String?
+  createdById        String?
+  createdAt          DateTime                    @default(now())
+  updatedAt          DateTime                    @updatedAt
+  variants           Variant[]
+  channelMappings    EquivalenceChannelMapping[] // Her satış kanalı için listeleme EAN / SKU haritası
+  aliases            EquivalenceCodeAlias[]      // Birleştirilmiş eski TCH-ALT kod yönlendirmeleri
+
+  @@index([status])
+  @@index([altCode])
+}
+
+/// Grubun belirli bir pazaryerinde hangi katalog EAN / SKU koduyla listeleneceğini tutar
+model EquivalenceChannelMapping {
+  id              String                  @id @default(uuid())
+  groupId         String
+  channel         SupplierChannel
+  listingBarcode  String?
+  listingSku      String?
+  sourceVariantId String?
+  note            String?
+  updatedAt       DateTime                @updatedAt
+  group           ProductEquivalenceGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@unique([groupId, channel])
+}
+
+model EquivalenceCodeAlias {
+  id        String                  @id @default(uuid())
+  oldCode   String                  @unique
+  groupId   String
+  createdAt DateTime                @default(now())
+  group     ProductEquivalenceGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
 }
 
 model Variant {
-  id         String              @id @default(uuid())
-  productId  String
-  sku        String              @unique
-  name       String
-  attributes Json                @default("{}") // renk, kapasite, boyut...
-  status     ProductStatus       @default(DRAFT)
-  createdAt  DateTime            @default(now())
-  updatedAt  DateTime            @updatedAt
-  product    Product             @relation(fields: [productId], references: [id])
-  barcodes   ProductBarcode[]
-  units      Unit[]
-  batchItems PurchaseBatchItem[]
+  id                  String                   @id @default(uuid())
+  productId           String
+  sku                 String                   @unique
+  sku2                String? // Stok kodu 2 (Alternatif kod)
+  supplierCode        String? // Tedarikçi kodu
+  sourceChannel       SupplierChannel? // Ana tedarikçi / pazaryeri kanalı
+  equivalenceGroupId  String? // Bağlı olduğu Alternatif Kod Grubu (TCH-ALT-XXX)
+  equivalencePriority Int                      @default(100) // Çıkışta kaynak önceliği
+  name                String
+  attributes          Json                     @default("{}") // renk, kapasite, boyut...
+  listPrice           Decimal?                 @db.Decimal(12, 2) // Liste fiyatı
+  salePrice           Decimal?                 @db.Decimal(12, 2) // Satış fiyatı
+  vatRate             Int                      @default(20) // KDV oranı (%20 varsayılan)
+  status              ProductStatus            @default(DRAFT)
+  createdAt           DateTime                 @default(now())
+  updatedAt           DateTime                 @updatedAt
+  product             Product                  @relation(fields: [productId], references: [id])
+  equivalenceGroup    ProductEquivalenceGroup? @relation(fields: [equivalenceGroupId], references: [id], onDelete: SetNull)
+  barcodes            ProductBarcode[]
+  units               Unit[]
+  batchItems          PurchaseBatchItem[]
+  substitutions       BatchSubstitution[]
+  qcRequests          QcRequest[]
+
+  @@index([sku2])
+  @@index([supplierCode])
+  @@index([equivalenceGroupId])
+  @@index([sourceChannel])
 }
 
 model ProductBarcode {
-  id        String      @id @default(uuid())
-  variantId String
-  codeType  BarcodeType @default(EAN)
-  code      String      // TEXT: baştaki sıfırlar korunur; farklı ürünlerle paylaşılabilir
-  isPrimary Boolean     @default(false)
-  verified  Boolean     @default(false) // insan onayı olmadan doğrulanmış sayılmaz
-  variant   Variant     @relation(fields: [variantId], references: [id])
+  id              String           @id @default(uuid())
+  variantId       String
+  codeType        BarcodeType      @default(EAN)
+  code            String // TEXT: baştaki sıfırlar korunur; farklı ürünlerle paylaşılabilir
+  isPrimary       Boolean          @default(false)
+  verified        Boolean          @default(false) // insan onayı olmadan doğrulanmış sayılmaz
+  supplierChannel SupplierChannel? // Bu barkodun geldiği tedarikçi kanalı
+  supplierName    String?
+  isAutoAbsorbed  Boolean          @default(false) // Aynı tedarikçi + aynı pazaryeri kodu ile otomatik eklenen farklı EAN
+  note            String? // Örn. Dış kabul alternatif barkod
+  variant         Variant          @relation(fields: [variantId], references: [id])
 
   @@unique([variantId, codeType, code])
   @@index([code])
@@ -181,33 +281,102 @@ enum PurchaseBatchStatus {
 }
 
 model PurchaseBatch {
-  id           String              @id @default(uuid())
-  referenceNo  String              @unique
-  supplierName String?
-  waybillNo    String?
-  sourceFile   String?
-  status       PurchaseBatchStatus @default(OPEN)
+  id              String              @id @default(uuid())
+  referenceNo     String              @unique
+  supplierName    String?
+  supplierChannel SupplierChannel     @default(OTHER)
+  waybillNo       String?
+  sourceFile      String?
+  status          PurchaseBatchStatus @default(OPEN)
   createdById  String?
   createdAt    DateTime            @default(now())
   updatedAt    DateTime            @updatedAt
   items        PurchaseBatchItem[]
 
+  // ── Süreç izlenebilirliği (kim / ne zaman) ──
+  stage                 BatchStage      @default(IMPORTED)
+  purchasedById         String? // Satın almayı yapan kişi (varsayılan: belgeyi yükleyen)
+  assignedToId              String? // Belgenin (ürün kartı için) yönlendirildiği kişi
+  assignedById              String?
+  assignedAt                DateTime?
+  assignmentAcceptedAt      DateTime? // Yönlendirilen kişi görevi kabul etti
+  assignmentRejectionStatus TaskRejectionStatus?
+  assignmentRejectedAt      DateTime?
+  assignmentRejectedById    String?
+  assignmentRejectionReason String?
+  cardWorkStartedAt         DateTime?
+  cardWorkStartedById       String?
+  cardWorkCompletedAt       DateTime?
+  cardWorkCompletedById     String?
+  trips                     PreAcceptTrip[]
+  events                ProcessEvent[]
+  documents             Document[]
+
   @@index([status])
+  @@index([stage])
+  @@index([assignedToId])
+}
+
+enum BatchItemResolution {
+  OPEN
+  COMPLETED
+  SHORTAGE
+  SUBSTITUTED
+}
+
+enum SubstitutionDecision {
+  OFFERED
+  REJECTED
+  ACCEPTED
 }
 
 model PurchaseBatchItem {
-  id          String        @id @default(uuid())
-  batchId     String
-  variantId   String
-  barcodeCode String
-  codeType    BarcodeType   @default(EAN)
-  expectedQty Int
-  receivedQty Int           @default(0)
-  batch       PurchaseBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
-  variant     Variant       @relation(fields: [variantId], references: [id])
+  id                String              @id @default(uuid())
+  batchId           String
+  variantId         String
+  barcodeCode       String
+  codeType          BarcodeType         @default(EAN)
+  expectedQty       Int
+  receivedQty       Int                 @default(0) // Ön kabulde okutulup ERP seri verilen adet
+  goodsReceivedQty  Int                 @default(0) // Tech City deposunda Mal Kabul edilen adet
+  shortageQty       Int                 @default(0) // Tedarikçide bulunamayan / alınamayan adet
+  resolutionStatus  BatchItemResolution @default(OPEN)
+  resolutionNote    String?
+  expectedUnitPrice Decimal?            @db.Decimal(12, 2)
+  replacesItemId    String? // İkame kalemi ise hangi eksik kalemin yerine eklendiği
+  needsProductCard  Boolean             @default(false) // Kartı sonradan tamamlanacak ikame/fazlalık
+  batch             PurchaseBatch       @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  variant           Variant             @relation(fields: [variantId], references: [id])
+  substitutions     BatchSubstitution[]
 
   @@unique([batchId, variantId, barcodeCode])
   @@index([variantId])
+  @@index([replacesItemId])
+}
+
+model BatchSubstitution {
+  id               String               @id @default(uuid())
+  batchId          String
+  tripId           String?
+  originalItemId   String
+  offeredVariantId String?
+  offeredBarcode   String
+  offeredName      String
+  originalPrice    Decimal?             @db.Decimal(12, 2)
+  offeredPrice     Decimal?             @db.Decimal(12, 2)
+  priceDiff        Decimal?             @db.Decimal(12, 2)
+  qty              Int                  @default(1)
+  decision         SubstitutionDecision @default(OFFERED)
+  note             String?
+  decidedById      String?
+  decidedAt        DateTime             @default(now())
+  createdAt        DateTime             @default(now())
+  originalItem     PurchaseBatchItem    @relation(fields: [originalItemId], references: [id], onDelete: Cascade)
+  offeredVariant   Variant?             @relation(fields: [offeredVariantId], references: [id], onDelete: SetNull)
+
+  @@index([batchId])
+  @@index([originalItemId])
+  @@index([tripId])
 }
 
 // ───────── Depo çekirdeği (Aşama 3 ile doldurulacak) ─────────
@@ -223,29 +392,65 @@ enum LocationType {
 
 model Warehouse {
   id        String     @id @default(uuid())
+  code      String?    @unique // Depo kodu (ör. ANA, SAGLAM, OUTLET, HASARLI)
   name      String     @unique
+  category  String     @default("GENERAL") // GENERAL | SELLABLE | OUTLET | DAMAGED_BOX | SERVICE
   isActive  Boolean    @default(true)
   locations Location[]
 }
 
 model Location {
-  id          String       @id @default(uuid())
-  warehouseId String
-  code        String
-  type        LocationType
-  isActive    Boolean      @default(true)
-  warehouse   Warehouse    @relation(fields: [warehouseId], references: [id])
-  units       Unit[]
-  movementsTo StockMovement[] @relation("MovementTo")
+  id            String          @id @default(uuid())
+  warehouseId   String
+  code          String // Raf / Göz kodu (ör. SGL-RAF-A01, OUT-RAF-01)
+  type          LocationType
+  isActive      Boolean         @default(true)
+  warehouse     Warehouse       @relation(fields: [warehouseId], references: [id])
+  units         Unit[]
+  movementsTo   StockMovement[] @relation("MovementTo")
   movementsFrom StockMovement[] @relation("MovementFrom")
 
   @@unique([warehouseId, code])
 }
 
+enum QcGrade {
+  A
+  B
+  C
+  D1
+  D2
+  D3
+  E1
+  E2
+  E3
+}
+
+enum ConditionTag {
+  NORMAL // Kusursuz / Sağlam raf kategorisi (barkoda V/K soneki eklenmez)
+  OUTLET // Outlet ürün: KK derecesi ve Outlet rafından izlenir (barkod soneksizdir)
+  DAMAGED_BOX // Kutu hasarlı: KK derecesi ve Kutu Hasarlı raftan izlenir (barkod soneksizdir)
+}
+
+enum ServiceType {
+  INTERNAL
+  EXTERNAL
+}
+
+enum ServiceTicketStatus {
+  OPEN
+  AWAITING_PART
+  IN_PROGRESS
+  EXTERNAL_WAIT
+  RESOLVED
+  SCRAP
+}
+
 enum UnitStatus {
-  STAGING
-  QC_PENDING
-  QC_IN_PROGRESS
+  PRE_ACCEPTED // Ön kabul edildi (ERP seri verildi), yolda / Tech City deposuna ulaşmadı
+  STAGING // Mal Kabul Deposunda (Mal Kabul tamamlandı)
+  QC_PENDING // KK yöneticisi teslim aldı, KK elemanı bekliyor
+  QC_IN_PROGRESS // KK elemanı ERP seri okuttu, muayene sürüyor
+  QC_DONE_AWAITING_RELEASE // Derece + yorum girildi, KK yöneticisinin depoya teslim etmesini bekliyor
   IN_SERVICE
   AWAITING_PART
   EXTERNAL_SERVICE
@@ -257,23 +462,299 @@ enum UnitStatus {
   SOLD
   RETURN_QUARANTINE
   SCRAP
+  CANCELLED
+}
+
+enum UnitReceiptKind {
+  PLANNED
+  EXTRA
+  SUBSTITUTE
 }
 
 model Unit {
-  id                 String     @id @default(uuid())
-  erpSerial          String     @unique @default(dbgenerated("(nextval('erp_serial_seq'::regclass))::text")) @db.Char(10) // DB sequence; değişmez (trigger)
-  variantId          String
-  manufacturerSerial String?
-  status             UnitStatus @default(STAGING)
-  locationId         String?
-  createdAt          DateTime   @default(now())
-  updatedAt          DateTime   @updatedAt
-  variant            Variant    @relation(fields: [variantId], references: [id])
-  location           Location?  @relation(fields: [locationId], references: [id])
-  movements          StockMovement[]
+  id                  String          @id @default(uuid())
+  erpSerial           String          @unique @default(dbgenerated("(nextval('erp_serial_seq'::regclass))::text")) @db.VarChar(32) // DB sequence; değişmez (trigger)
+  variantId           String
+  purchaseBatchId     String?
+  purchaseBatchItemId String?
+  originalBarcodeCode String? // Dış kabulde kutudan okutulan ham orijinal barkod (asla değişmez)
+  barcodeCode         String? // Operasyonel barkod (V/K soneki eklenmez)
+  manufacturerSerial  String?
+  receiptKind         UnitReceiptKind @default(PLANNED)
+  extraNote           String?
+  status              UnitStatus      @default(STAGING)
+  qcGrade             QcGrade?
+  conditionTag        ConditionTag    @default(NORMAL)
+  qcNotes             String?
+  locationId          String?
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+  variant             Variant         @relation(fields: [variantId], references: [id])
+  location            Location?       @relation(fields: [locationId], references: [id])
+  preAcceptedAt       DateTime? // Ön kabulde barkodu okutulduğu an
+  preAcceptedById     String?
+  preAcceptTripId     String?
+  goodsReceivedAt     DateTime? // Mal Kabulde ERP seri okutulduğu an
+  goodsReceivedById   String?
+  qcStartedAt         DateTime? // KK elemanının ERP seri okutup teslim aldığı an
+  qcStartedById       String?
+  qcCompletedAt       DateTime? // KK derece + yorum girildiği an
+  qcCompletedById     String?
+  preAcceptTrip       PreAcceptTrip?  @relation(fields: [preAcceptTripId], references: [id])
+  movements           StockMovement[]
+  inspections         QcInspection[]
+  serviceTickets      ServiceTicket[]
+  qcTransferItems     QcTransferItem[]
+  qcReleaseItems      QcReleaseItem[]
+  serviceDispatchItems ServiceDispatchItem[]
+  processEvents       ProcessEvent[]
 
   @@index([variantId, manufacturerSerial])
   @@index([status])
+  @@index([purchaseBatchId])
+  @@index([preAcceptTripId])
+}
+
+model QcInspection {
+  id                   String       @id @default(uuid())
+  unitId               String
+  inspectorId          String?
+  grade                QcGrade?
+  conditionTag         ConditionTag @default(NORMAL)
+  passed               Boolean      @default(true)
+  relabelRequired      Boolean      @default(false)
+  checklist            Json         @default("{}")
+  notes                String?
+  startedAt            DateTime     @default(now())
+  completedAt          DateTime?
+  isCorrection         Boolean      @default(false)
+  previousInspectionId String?
+  correctionReason     String?
+  createdAt            DateTime     @default(now())
+  unit                 Unit         @relation(fields: [unitId], references: [id], onDelete: Cascade)
+
+  @@index([unitId, createdAt])
+}
+
+enum QcTransferStatus {
+  PENDING_ACCEPTANCE // Depo yöneticisi teslim fişi oluşturdu, KK yöneticisi onay bekliyor
+  ACCEPTED // KK yöneticisi teslim aldı
+  CANCELLED
+}
+
+enum QcReleaseStatus {
+  PENDING_ACCEPTANCE // KK yöneticisi çıkış fişi oluşturdu, Depo yöneticisi onay bekliyor
+  ACCEPTED // Depo yöneticisi teslim aldı
+  CANCELLED
+}
+
+enum QcReleaseDecision {
+  PUTAWAY // Dereceye göre rafa yönlendirilecek
+  SERVICE_INTERNAL // İç Servis
+  SERVICE_EXTERNAL // Dış Servis
+  SCRAP // Hurda
+}
+
+/// Depo yöneticisi → KK yöneticisi teslim fişi
+model QcTransfer {
+  id             String           @id @default(uuid())
+  transferNo     String           @unique
+  status         QcTransferStatus @default(PENDING_ACCEPTANCE)
+  handedOverById String // Depo yöneticisi (Teslim Eden)
+  handedOverToId String // KK yöneticisi (Teslim Alan)
+  handedOverAt   DateTime         @default(now())
+  acceptedAt     DateTime?
+  acceptedById   String?
+  note           String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+  items          QcTransferItem[]
+  events         ProcessEvent[]
+  qcRequests     QcRequest[]
+
+  @@index([status])
+  @@index([handedOverById])
+  @@index([handedOverToId])
+}
+
+model QcTransferItem {
+  id          String         @id @default(uuid())
+  transferId  String
+  unitId      String
+  transfer    QcTransfer     @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  unit        Unit           @relation(fields: [unitId], references: [id])
+  releaseItem QcReleaseItem?
+
+  @@unique([transferId, unitId])
+  @@index([unitId])
+}
+
+/// KK yöneticisi → Depo yöneticisi çıkış / iade teslim fişi (kısmi çıkış destekli)
+model QcRelease {
+  id           String          @id @default(uuid())
+  releaseNo    String          @unique
+  status       QcReleaseStatus @default(PENDING_ACCEPTANCE)
+  releasedById String // KK yöneticisi (Teslim Eden Kişi)
+  receivedById String // Depo yöneticisi (Teslim Alan Kişi)
+  releasedAt   DateTime        @default(now())
+  acceptedAt   DateTime?
+  acceptedById String?
+  note         String?
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+  items        QcReleaseItem[]
+  events       ProcessEvent[]
+
+  @@index([status])
+  @@index([releasedById])
+  @@index([receivedById])
+}
+
+model QcReleaseItem {
+  id               String            @id @default(uuid())
+  releaseId        String
+  unitId           String
+  transferItemId   String?           @unique
+  grade            QcGrade
+  notes            String?
+  decision         QcReleaseDecision @default(PUTAWAY)
+  issueDescription String?
+  externalVendor   String?
+  release          QcRelease         @relation(fields: [releaseId], references: [id], onDelete: Cascade)
+  unit             Unit              @relation(fields: [unitId], references: [id])
+  transferItem     QcTransferItem?   @relation(fields: [transferItemId], references: [id])
+
+  @@unique([releaseId, unitId])
+  @@index([unitId])
+}
+
+enum QcRequestStatus {
+  PENDING
+  ACCEPTED
+  NOT_AVAILABLE
+  CANCELLED
+}
+
+/// Kalite Kontrol Yöneticisi → Depo Yöneticisi ürün kalite kontrol talebi
+model QcRequest {
+  id                      String           @id @default(uuid())
+  requestNo               String           @unique // örn: QCR-2026-000001
+  status                  QcRequestStatus  @default(PENDING)
+  requestedById           String           // KK Yöneticisi
+  assignedWarehouseUserId String?          // Yönlendirilen Depo Yöneticisi (opsiyonel)
+  productId               String?
+  variantId               String?
+  barcodeCode             String?
+  productName             String
+  requestedQty            Int              @default(1)
+  note                    String?          // KK yöneticisinin açıklaması
+  responseNote            String?          // Depo yöneticisinin yanıtı
+  qcTransferId            String?          // Kabul edildiğinde bağlanan transfer
+  respondedById           String?          // Yanıtlayan kullanıcı id
+  respondedAt             DateTime?
+  dismissedByRequester    Boolean          @default(false) // KK yöneticisi bildirimi gördü/kapattı mı
+  createdAt               DateTime         @default(now())
+  updatedAt               DateTime         @updatedAt
+  product                 Product?         @relation(fields: [productId], references: [id])
+  variant                 Variant?         @relation(fields: [variantId], references: [id])
+  qcTransfer              QcTransfer?      @relation(fields: [qcTransferId], references: [id])
+  events                  ProcessEvent[]
+
+  @@index([status])
+  @@index([requestedById])
+  @@index([assignedWarehouseUserId])
+}
+
+model ServiceTicket {
+  id               String                 @id @default(uuid())
+  ticketNo         String?                @unique // SRV-2026-000055 (Görseldeki format)
+  unitId           String
+  type             ServiceType            @default(EXTERNAL)
+  status           ServiceTicketStatus    @default(OPEN)
+  issueDescription String
+  externalVendor   String?
+  vendorId         String?
+  resolutionNotes  String?
+  createdById      String?
+  createdAt        DateTime               @default(now())
+  updatedAt        DateTime               @updatedAt
+  closedAt         DateTime?
+  unit             Unit                   @relation(fields: [unitId], references: [id], onDelete: Cascade)
+  vendor           AuthorizedVendor?      @relation(fields: [vendorId], references: [id])
+  dispatchItems    ServiceDispatchItem[]
+
+  @@index([status])
+  @@index([unitId])
+  @@index([ticketNo])
+  @@index([vendorId])
+}
+
+enum ServiceDispatchStatus {
+  PREPARED   // Sevk formu oluşturuldu, Depoda bekliyor (Şirket İçi Teslim bekliyor)
+  IN_TRANSIT // Şirket İçi Teslim yapıldı, Personel arabaya yükledi / yolda
+  DELIVERED  // Yetkili Servise fiziki teslim edildi (Yetkili Servis imzaladı)
+  COMPLETED  // Servisten tüm ürünler geri döndü / kapatıldı
+  CANCELLED
+}
+
+model AuthorizedVendor {
+  id          String            @id @default(uuid())
+  name        String            // ör. "Philips Yetkili Servisi - Kadıköy"
+  brand       String            // ör. "Philips"
+  contactName String?           // Yetkili Kişi
+  phone       String?           // Telefon
+  email       String?           // E-posta
+  address     String?           // Adres
+  city        String?           // İl / İlçe
+  notes       String?           // Notlar
+  isActive    Boolean           @default(true)
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+  tickets     ServiceTicket[]
+  dispatches  ServiceDispatch[]
+
+  @@index([brand])
+  @@index([isActive])
+}
+
+model ServiceDispatch {
+  id                 String                @id @default(uuid())
+  dispatchNo         String                @unique // SVK-2026-000032 (Görseldeki format)
+  status             ServiceDispatchStatus @default(PREPARED)
+  vendorId           String
+  brand              String?
+  carrierId          String?               // Servise götürecek personel (Şoför / Servis Personeli)
+  warehouseManagerId String?               // Depodan teslim eden Depo Yöneticisi
+  internalHandoverAt DateTime?             // Şirket İçi Teslim tarihi
+  deliveredAt        DateTime?             // Yetkili servise teslim tarihi
+  deliveredToPerson  String?               // Yetkili serviste teslim alan görevli adı
+  notes              String?
+  createdAt          DateTime              @default(now())
+  updatedAt          DateTime              @updatedAt
+
+  vendor             AuthorizedVendor      @relation(fields: [vendorId], references: [id])
+  items              ServiceDispatchItem[]
+  events             ProcessEvent[]
+
+  @@index([status])
+  @@index([vendorId])
+  @@index([dispatchNo])
+}
+
+model ServiceDispatchItem {
+  id               String          @id @default(uuid())
+  dispatchId       String
+  unitId           String
+  serviceTicketId  String?
+  issueDescription String?         // Belgedeki "Arıza" sütunu
+  createdAt        DateTime        @default(now())
+
+  dispatch         ServiceDispatch @relation(fields: [dispatchId], references: [id], onDelete: Cascade)
+  unit             Unit            @relation(fields: [unitId], references: [id])
+  serviceTicket    ServiceTicket?  @relation(fields: [serviceTicketId], references: [id])
+
+  @@unique([dispatchId, unitId])
+  @@index([unitId])
 }
 
 enum MovementType {
@@ -301,4 +782,148 @@ model StockMovement {
   to             Location?    @relation("MovementTo", fields: [toLocationId], references: [id])
 
   @@index([unitId, at])
+}
+
+// ───────── Satın Alma → Ön Kabul → Mal Kabul süreç kayıtları ─────────
+enum BatchStage {
+  IMPORTED // Satın alma belgesi (Excel) sisteme alındı
+  ASSIGNED // Ürün kartları için bir kişiye yönlendirildi
+  CARD_WORK // Ürün kartları hazırlanıyor
+  CARDS_DONE // Ürün kartları tamamlandı
+  PRE_ACCEPT // Ön kabul seferi planlandı / sürüyor
+  IN_TRANSIT // Ürünler araçta, Tech City deposuna geliyor
+  GOODS_RECEIVING // Tech City deposunda Mal Kabul sürüyor
+  GOODS_RECEIVED // Tüm ürünler Mal Kabul Deposunda
+}
+
+enum TripStatus {
+  ASSIGNED // Görevlendirildi
+  ACCEPTED // Görevli görevi kabul etti
+  EN_ROUTE // Tedarikçi deposuna doğru yola çıktı
+  AT_SUPPLIER // Tedarikçi deposuna vardı
+  PRE_ACCEPTING // Ön kabul (okutma) sürüyor
+  PRE_ACCEPT_DONE // Ön kabul bitti
+  IN_TRANSIT // Araca yüklendi, Tech City deposuna dönüyor
+  HANDED_OVER // Tech City deposuna ulaştı, depo elemanına teslim edildi (onay bekliyor)
+  RECEIVING // Depo elemanı teslim aldı, Mal Kabul okutması sürüyor
+  COMPLETED // Mal Kabul tamamlandı
+  CANCELLED
+}
+
+/// Ön kabul seferi: kim, nereye, ne zaman gitti; ürünleri ne zaman getirdi; kime teslim etti.
+enum TaskRejectionStatus {
+  PENDING_APPROVAL
+  APPROVED
+}
+
+model PreAcceptTrip {
+  id                      String               @id @default(uuid())
+  batchId                 String
+  status                  TripStatus           @default(ASSIGNED)
+  assignedToId            String // Ön kabule gidecek ana görevli
+  assigneeIds             String[]             @default([]) // Ön kabule gidecek tüm görevliler
+  assignedById            String?
+  assignedAt              DateTime             @default(now())
+  acceptedAt              DateTime?
+  destinationName         String // Tedarikçi / depo adı
+  destinationNote         String? // Adres / açıklama
+  vehiclePlate            String?
+  driverName              String?
+  departedAt              DateTime? // Tech City'den yola çıktı
+  arrivedAtSupplierAt     DateTime?
+  preAcceptStartedAt      DateTime?
+  preAcceptCompletedAt    DateTime?
+  loadedAt                DateTime? // Araca yüklendi / tedarikçiden ayrıldı
+  arrivedAtWarehouseAt    DateTime? // Tech City deposuna ulaştı
+  handedOverToId          String? // Teslim edilen ana depo elemanı
+  receiverIds             String[]             @default([]) // Teslim edilen tüm depo elemanları
+  handedOverById          String?
+  handedOverAt            DateTime?
+  receiverAcceptedAt      DateTime? // Depo elemanı teslim aldığını onayladı
+  rejectionStatus         TaskRejectionStatus?
+  rejectedAt              DateTime?
+  rejectedById            String?
+  rejectionReason         String?
+  rejectionTarget         String? // 'PRE_ACCEPT' | 'GOODS_RECEIPT'
+  goodsReceiveStartedAt   DateTime?
+  goodsReceiveCompletedAt DateTime?
+  completionNote          String? // Eksik / fazla açıklaması
+  createdAt               DateTime       @default(now())
+  updatedAt               DateTime       @updatedAt
+  batch                   PurchaseBatch  @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  units                   Unit[]
+  events                  ProcessEvent[]
+  documents               Document[]
+
+  @@index([batchId])
+  @@index([assignedToId])
+  @@index([handedOverToId])
+  @@index([status])
+}
+
+/// Süreç olay defteri (append-only; trigger ile korunur). Her adım kim/ne zaman/kime.
+model ProcessEvent {
+  id           BigInt         @id @default(autoincrement())
+  at           DateTime       @default(now())
+  actorId      String?
+  eventType    String
+  batchId      String?
+  tripId       String?
+  unitId       String?
+  qcTransferId      String?
+  qcReleaseId       String?
+  serviceDispatchId String?
+  qcRequestId       String?
+  targetUserId      String?
+  note              String?
+  data              Json?
+  batch             PurchaseBatch?   @relation(fields: [batchId], references: [id])
+  trip              PreAcceptTrip?   @relation(fields: [tripId], references: [id])
+  unit              Unit?            @relation(fields: [unitId], references: [id])
+  qcTransfer        QcTransfer?      @relation(fields: [qcTransferId], references: [id])
+  qcRelease         QcRelease?       @relation(fields: [qcReleaseId], references: [id])
+  serviceDispatch   ServiceDispatch? @relation(fields: [serviceDispatchId], references: [id])
+  qcRequest         QcRequest?       @relation(fields: [qcRequestId], references: [id])
+
+  @@index([batchId, at])
+  @@index([tripId, at])
+  @@index([unitId, at])
+  @@index([qcTransferId, at])
+  @@index([qcReleaseId, at])
+  @@index([serviceDispatchId, at])
+  @@index([qcRequestId, at])
+  @@index([actorId])
+  @@index([targetUserId])
+}
+
+// ───────── Belge arşivi ─────────
+enum DocumentType {
+  WAYBILL // İrsaliye
+  INVOICE // Fatura
+  EXCEL // Excel / CSV alım listesi
+  PHOTO // Fotoğraf
+  OTHER
+}
+
+model Document {
+  id           String         @id @default(uuid())
+  type         DocumentType   @default(OTHER)
+  title        String
+  originalName String
+  mimeType     String
+  sizeBytes    Int
+  storagePath  String // Sunucu diskinde göreli yol
+  sha256       String
+  note         String?
+  batchId      String?
+  tripId       String?
+  uploadedById String?
+  uploadedAt   DateTime       @default(now())
+  batch        PurchaseBatch? @relation(fields: [batchId], references: [id])
+  trip         PreAcceptTrip? @relation(fields: [tripId], references: [id])
+
+  @@index([type])
+  @@index([batchId])
+  @@index([tripId])
+  @@index([uploadedAt])
 }

@@ -1,0 +1,3005 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { randomBytes } from 'crypto';
+import {
+  MovementType,
+  Prisma,
+  QcReleaseDecision,
+  QcRequestStatus,
+  ServiceDispatchStatus,
+  ServiceTicketStatus,
+  UnitStatus,
+} from '@prisma/client';
+import { AuditContext, AuditService } from '../audit/audit.service';
+import { AuthUser } from '../auth/decorators';
+import { loadCategoryPathMap } from '../catalog/category-path';
+import { PrismaService } from '../prisma/prisma.service';
+import {
+  AcceptQcReleaseDto,
+  CompleteQcDto,
+  CorrectQcDto,
+  CreateAuthorizedVendorDto,
+  CreateLocationDto,
+  CreateQcReleaseDto,
+  CreateQcRequestDto,
+  CreateQcTransferDto,
+  CreateServiceDispatchDto,
+  CreateWarehouseDto,
+  DeliverServiceDispatchDto,
+  HandoverServiceDispatchDto,
+  PutawayDto,
+  RespondQcRequestDto,
+  ReturnServiceUnitDto,
+  UpdateAuthorizedVendorDto,
+  UpdateServiceTicketDto,
+} from './dto';
+import {
+  canCompleteQc,
+  canCorrectQc,
+  canHandoverToQc,
+  canPutaway,
+  canReleaseFromQc,
+  canScanForQc,
+  computeTransferCounts,
+  statusForPutawayLocation,
+  suggestWarehouseCategoryForGrade,
+} from './qc-rules';
+
+type Tx = Prisma.TransactionClient;
+
+export function makeDocNo(prefix: string): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  // 8 haneli kriptografik rastgele entropi (4.29 milyar kombinasyon, doğum günü çakışmasını engeller)
+  const entropy = randomBytes(4).toString('hex').toUpperCase();
+  return `${prefix}-${y}${m}${d}-${entropy}`;
+}
+
+@Injectable()
+export class QcService {
+  constructor(private prisma: PrismaService, private audit: AuditService) {}
+
+  private async resolveUserNames(ids: (string | null | undefined)[]): Promise<Map<string, string>> {
+    const unique = [...new Set(ids.filter((x): x is string => Boolean(x)))];
+    if (unique.length === 0) return new Map();
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: unique } },
+      select: { id: true, fullName: true },
+    });
+    return new Map(users.map((u) => [u.id, u.fullName]));
+  }
+
+  private person(names: Map<string, string>, id: string | null | undefined) {
+    return id ? { id, name: names.get(id) ?? 'Bilinmeyen Personel' } : null;
+  }
+
+  async buildHandoverChain(
+    unit: any,
+    currentActor?: { id: string; fullName: string },
+    _prismaClient?: Tx,
+  ) {
+    if (!unit) {
+      return {
+        handoverChain: [],
+        inspectorName: currentActor?.fullName ?? null,
+        inspectionsWithNames: [],
+      };
+    }
+
+    const transfer = unit.qcTransferItems?.[0]?.transfer ?? null;
+    const release = unit.qcReleaseItems?.[0]?.release ?? null;
+    const releaseItem = unit.qcReleaseItems?.[0] ?? null;
+    const inspections = unit.inspections ?? [];
+    const latestInspection = inspections[0] ?? null;
+
+    const idsToResolve = [
+      transfer?.handedOverById,
+      transfer?.handedOverToId,
+      transfer?.acceptedById,
+      unit.qcStartedById,
+      unit.qcCompletedById,
+      latestInspection?.inspectorId,
+      release?.releasedById,
+      release?.receivedById,
+      release?.acceptedById,
+      currentActor?.id,
+      ...inspections.map((i: any) => i.inspectorId),
+    ];
+
+    const names = await this.resolveUserNames(idsToResolve);
+    if (currentActor) {
+      names.set(currentActor.id, currentActor.fullName);
+    }
+
+    const handedOverByName = transfer?.handedOverById ? names.get(transfer.handedOverById) ?? 'Bilinmeyen Personel' : null;
+    const qcEntryAcceptedByName = transfer?.acceptedById
+      ? names.get(transfer.acceptedById) ?? 'Bilinmeyen Personel'
+      : transfer?.handedOverToId
+        ? names.get(transfer.handedOverToId) ?? 'Bilinmeyen Personel'
+        : null;
+
+    const inspectorId = latestInspection?.inspectorId ?? unit.qcCompletedById ?? unit.qcStartedById ?? currentActor?.id ?? null;
+    const inspectorName = inspectorId ? names.get(inspectorId) ?? 'Bilinmeyen Personel' : null;
+
+    const releasedByName = release?.releasedById ? names.get(release.releasedById) ?? 'Bilinmeyen Personel' : null;
+    const depotAcceptedByName = release?.acceptedById
+      ? names.get(release.acceptedById) ?? 'Bilinmeyen Personel'
+      : release?.receivedById
+        ? names.get(release.receivedById) ?? 'Bilinmeyen Personel'
+        : null;
+
+    const handoverChain = [
+      {
+        step: 1,
+        key: 'DEPOT_HANDOVER',
+        title: '1. Depodan KK\'ya Teslim (Giriş Sevk)',
+        roleLabel: 'Depo Sorumlusu (Teslim Eden)',
+        personId: transfer?.handedOverById ?? null,
+        personName: handedOverByName,
+        date: transfer?.handedOverAt ?? null,
+        docNo: transfer?.transferNo ?? null,
+        status: transfer ? 'COMPLETED' : 'PENDING',
+        note: transfer?.note ?? null,
+      },
+      {
+        step: 2,
+        key: 'QC_ACCEPT',
+        title: '2. KK Giriş Kabulü (Depodan Teslim Alma)',
+        roleLabel: 'KK Sorumlusu (Teslim Alan)',
+        personId: transfer?.acceptedById ?? transfer?.handedOverToId ?? null,
+        personName: qcEntryAcceptedByName,
+        date: transfer?.acceptedAt ?? null,
+        status: transfer?.status === 'ACCEPTED' ? 'COMPLETED' : transfer ? 'WAITING' : 'PENDING',
+        note: null,
+      },
+      {
+        step: 3,
+        key: 'QC_INSPECTION',
+        title: '3. Kalite Kontrol Muayenesi',
+        roleLabel: 'KK Muayene Personeli',
+        personId: inspectorId,
+        personName: inspectorName,
+        date: unit.qcCompletedAt ?? latestInspection?.completedAt ?? unit.qcStartedAt ?? null,
+        startedAt: unit.qcStartedAt ?? latestInspection?.startedAt ?? null,
+        completedAt: unit.qcCompletedAt ?? latestInspection?.completedAt ?? null,
+        grade: unit.qcGrade ?? latestInspection?.grade ?? null,
+        notes: unit.qcNotes ?? latestInspection?.notes ?? null,
+        conditionTag: latestInspection?.conditionTag ?? unit.conditionTag ?? 'NORMAL',
+        isCorrection: latestInspection?.isCorrection ?? false,
+        correctionReason: latestInspection?.correctionReason ?? null,
+        status: unit.qcCompletedAt
+          ? 'COMPLETED'
+          : unit.qcStartedAt || unit.status === 'QC_IN_PROGRESS'
+            ? 'IN_PROGRESS'
+            : 'PENDING',
+        note: unit.qcNotes ?? latestInspection?.notes ?? null,
+      },
+      {
+        step: 4,
+        key: 'QC_RELEASE',
+        title: '4. KK\'dan Depoya Çıkış Teslimi (Çıkış Fişi)',
+        roleLabel: 'KK Sorumlusu (Teslim Eden)',
+        personId: release?.releasedById ?? null,
+        personName: releasedByName,
+        date: release?.releasedAt ?? null,
+        docNo: release?.releaseNo ?? null,
+        decision: releaseItem?.decision ?? null,
+        status: release ? 'COMPLETED' : unit.qcCompletedAt ? 'WAITING' : 'PENDING',
+        note: release?.note ?? releaseItem?.notes ?? null,
+      },
+      {
+        step: 5,
+        key: 'DEPOT_RECEIVE',
+        title: '5. Depoda Geri Teslim Alma & Rafa Kabul',
+        roleLabel: 'Depo Sorumlusu (Kabul Eden)',
+        personId: release?.acceptedById ?? release?.receivedById ?? null,
+        personName: depotAcceptedByName,
+        date: release?.acceptedAt ?? null,
+        decision: releaseItem?.decision ?? null,
+        locationCode: unit.location?.code ?? null,
+        warehouseName: unit.location?.warehouse?.name ?? null,
+        status: release?.status === 'ACCEPTED' ? 'COMPLETED' : release ? 'WAITING' : 'PENDING',
+        note: null,
+      },
+    ];
+
+    const inspectionsWithNames = inspections.map((ins: any) => ({
+      ...ins,
+      inspectorName: ins.inspectorId ? names.get(ins.inspectorId) ?? 'Bilinmeyen Personel' : 'Sistem',
+    }));
+
+    return {
+      handoverChain,
+      inspectorName,
+      inspectionsWithNames,
+    };
+  }
+
+  private async requireStaffWithAnyPermission(userId: string, permissions: string[], roleLabel: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: { roles: { include: { role: true } } },
+    });
+    if (!user || !user.isActive) {
+      throw new BadRequestException(`${roleLabel} olarak seçilen kullanıcı bulunamadı veya pasif`);
+    }
+    const perms = new Set(user.roles.flatMap((r) => r.role.permissions));
+    const allowed = perms.has('user.manage') || permissions.some((p) => perms.has(p));
+    if (!allowed) {
+      throw new BadRequestException(`${user.fullName} için ${roleLabel} yetkisi tanımlı değil`);
+    }
+    return user;
+  }
+
+  private event(
+    tx: Tx,
+    e: {
+      actorId?: string | null;
+      eventType: string;
+      unitId?: string | null;
+      qcTransferId?: string | null;
+      qcReleaseId?: string | null;
+      serviceDispatchId?: string | null;
+      qcRequestId?: string | null;
+      targetUserId?: string | null;
+      note?: string | null;
+      data?: unknown;
+    },
+  ) {
+    return tx.processEvent.create({
+      data: {
+        actorId: e.actorId ?? null,
+        eventType: e.eventType,
+        unitId: e.unitId ?? null,
+        qcTransferId: e.qcTransferId ?? null,
+        qcReleaseId: e.qcReleaseId ?? null,
+        serviceDispatchId: e.serviceDispatchId ?? null,
+        qcRequestId: e.qcRequestId ?? null,
+        targetUserId: e.targetUserId ?? null,
+        note: e.note ?? null,
+        data: e.data === undefined ? undefined : (JSON.parse(JSON.stringify(e.data)) as Prisma.InputJsonValue),
+      },
+    });
+  }
+
+  private async userNames(userIds: string[]): Promise<Map<string, string>> {
+    const ids = [...new Set(userIds.filter(Boolean))];
+    if (ids.length === 0) return new Map();
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, fullName: true },
+    });
+    return new Map(users.map((u) => [u.id, u.fullName]));
+  }
+
+  // ── Depolar ve Raf Kodları ──
+  async listWarehouses() {
+    return this.prisma.warehouse.findMany({
+      where: { isActive: true },
+      orderBy: { name: 'asc' },
+      include: {
+        locations: {
+          where: { isActive: true },
+          orderBy: { code: 'asc' },
+          include: {
+            _count: {
+              select: {
+                units: { where: { status: { notIn: ['SOLD', 'SCRAP'] } } },
+              },
+            },
+          },
+        },
+      },
+    });
+  }
+
+  async createWarehouse(ctx: AuditContext, dto: CreateWarehouseDto) {
+    const code = dto.code.trim().toUpperCase();
+    const name = dto.name.trim();
+    const dup = await this.prisma.warehouse.findFirst({ where: { OR: [{ code }, { name }] } });
+    if (dup) throw new ConflictException(`Depo kodu veya adı zaten kayıtlı: ${code}`);
+
+    const wh = await this.prisma.warehouse.create({
+      data: { code, name, category: dto.category?.trim().toUpperCase() || 'SELLABLE' },
+    });
+    await this.audit.log(ctx, 'CREATE', 'Warehouse', wh.id, undefined, wh);
+    return wh;
+  }
+
+  async createLocation(ctx: AuditContext, warehouseId: string, dto: CreateLocationDto) {
+    const wh = await this.prisma.warehouse.findUnique({ where: { id: warehouseId } });
+    if (!wh) throw new NotFoundException('Depo bulunamadı');
+    const code = dto.code.trim().toUpperCase();
+    const dup = await this.prisma.location.findUnique({
+      where: { warehouseId_code: { warehouseId, code } },
+    });
+    if (dup) throw new ConflictException(`Bu depoda raf/lokasyon kodu zaten var: ${code}`);
+
+    const loc = await this.prisma.location.create({
+      data: { warehouseId, code, type: dto.type },
+    });
+    await this.audit.log(ctx, 'CREATE', 'Location', loc.id, undefined, loc);
+    return loc;
+  }
+
+  // ── 1. Depo Yöneticisi → KK Yöneticisi Teslim Fişi (Giriş) ──
+  async listHandoverCandidates() {
+    const [units, categoryPaths] = await Promise.all([
+      this.prisma.unit.findMany({
+        where: {
+          status: { in: ['STAGING', 'RETURN_QUARANTINE'] },
+          qcTransferItems: { none: { transfer: { status: 'PENDING_ACCEPTANCE' } } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 300,
+        include: {
+          location: { include: { warehouse: true } },
+          variant: {
+            include: {
+              product: { select: { id: true, name: true, model: true, categoryId: true } },
+              barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+            },
+          },
+        },
+      }),
+      loadCategoryPathMap(this.prisma),
+    ]);
+
+    return units.map((u) => ({
+      ...u,
+      erpSerial: u.erpSerial.trim(),
+      categoryPath: categoryPaths.get(u.variant.product.categoryId) ?? [],
+    }));
+  }
+
+  async listTransfers() {
+    const [transfers, categoryPaths] = await Promise.all([
+      this.prisma.qcTransfer.findMany({
+        orderBy: { handedOverAt: 'desc' },
+        take: 100,
+        include: {
+          items: {
+            include: {
+              unit: {
+                include: {
+                  variant: {
+                    include: {
+                      product: { select: { id: true, name: true, categoryId: true } },
+                      barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+                    },
+                  },
+                },
+              },
+              releaseItem: {
+                include: {
+                  release: true,
+                },
+              },
+            },
+          },
+        },
+      }),
+      loadCategoryPathMap(this.prisma),
+    ]);
+
+    const userIds = transfers.flatMap((t) => [
+      t.handedOverById,
+      t.handedOverToId,
+      t.acceptedById,
+      ...t.items.flatMap((i) => [
+        i.unit.qcStartedById,
+        i.unit.qcCompletedById,
+        i.releaseItem?.release.releasedById,
+        i.releaseItem?.release.receivedById,
+      ]),
+    ]);
+    const names = await this.resolveUserNames(userIds);
+
+    return transfers.map((t) => {
+      const counts = computeTransferCounts(
+        t.items.map((i) => ({
+          unitStatus: i.unit.status,
+          hasAcceptedRelease: i.releaseItem?.release.status === 'ACCEPTED',
+          hasPendingRelease: i.releaseItem?.release.status === 'PENDING_ACCEPTANCE',
+        })),
+      );
+
+      // Tablo görünümü (fotoğraftaki Google Sheets özeti: Barkod + Grubu + Adet + Teslim Adet + KALAN)
+      const groupMap = new Map<
+        string,
+        {
+          barcodeCode: string;
+          productId: string;
+          productName: string;
+          categoryGroup: string;
+          totalQty: number;
+          releasedQty: number;
+          remainingQty: number;
+          lastReleasedAt: string | null;
+          lastReleasedBy: { id: string; name: string } | null;
+          lastReceivedBy: { id: string; name: string } | null;
+        }
+      >();
+
+      for (const item of t.items) {
+        const u = item.unit;
+        const bc = u.barcodeCode ?? u.variant.barcodes[0]?.code ?? u.variant.sku;
+        const catPath = categoryPaths.get(u.variant.product.categoryId) ?? [];
+        const categoryGroup = catPath[0] ?? 'Diğer';
+        const key = `${u.variant.product.id}::${bc}`;
+
+        let row = groupMap.get(key);
+        if (!row) {
+          row = {
+            barcodeCode: bc,
+            productId: u.variant.product.id,
+            productName: u.variant.product.name,
+            categoryGroup,
+            totalQty: 0,
+            releasedQty: 0,
+            remainingQty: 0,
+            lastReleasedAt: null,
+            lastReleasedBy: null,
+            lastReceivedBy: null,
+          };
+          groupMap.set(key, row);
+        }
+        row.totalQty += 1;
+        const rel = item.releaseItem?.release;
+        if (rel && rel.status === 'ACCEPTED') {
+          row.releasedQty += 1;
+          const relAt = (rel.acceptedAt ?? rel.releasedAt).toISOString();
+          if (!row.lastReleasedAt || relAt > row.lastReleasedAt) {
+            row.lastReleasedAt = relAt;
+            row.lastReleasedBy = this.person(names, rel.releasedById);
+            row.lastReceivedBy = this.person(names, rel.receivedById);
+          }
+        }
+        row.remainingQty = Math.max(0, row.totalQty - row.releasedQty);
+      }
+
+      return {
+        id: t.id,
+        transferNo: t.transferNo,
+        status: t.status,
+        handedOverAt: t.handedOverAt,
+        acceptedAt: t.acceptedAt,
+        note: t.note,
+        handedOverBy: this.person(names, t.handedOverById),
+        handedOverTo: this.person(names, t.handedOverToId),
+        acceptedBy: this.person(names, t.acceptedById),
+        counts,
+        groupedRows: [...groupMap.values()],
+        items: t.items.map((i) => ({
+          id: i.id,
+          unitId: i.unitId,
+          erpSerial: i.unit.erpSerial.trim(),
+          barcodeCode: i.unit.barcodeCode ?? i.unit.variant.barcodes[0]?.code ?? i.unit.variant.sku,
+          productId: i.unit.variant.product.id,
+          productName: i.unit.variant.product.name,
+          categoryPath: categoryPaths.get(i.unit.variant.product.categoryId) ?? [],
+          unitStatus: i.unit.status,
+          qcGrade: i.unit.qcGrade,
+          qcNotes: i.unit.qcNotes,
+          qcStartedAt: i.unit.qcStartedAt,
+          qcStartedBy: this.person(names, i.unit.qcStartedById),
+          qcCompletedAt: i.unit.qcCompletedAt,
+          qcCompletedBy: this.person(names, i.unit.qcCompletedById),
+          release: i.releaseItem
+            ? {
+                releaseId: i.releaseItem.releaseId,
+                releaseNo: i.releaseItem.release.releaseNo,
+                status: i.releaseItem.release.status,
+                decision: i.releaseItem.decision,
+                releasedAt: i.releaseItem.release.releasedAt,
+                acceptedAt: i.releaseItem.release.acceptedAt,
+                releasedBy: this.person(names, i.releaseItem.release.releasedById),
+                receivedBy: this.person(names, i.releaseItem.release.receivedById),
+              }
+            : null,
+        })),
+      };
+    });
+  }
+
+  async createTransfer(user: AuthUser, ctx: AuditContext, dto: CreateQcTransferDto) {
+    const unitIds = [...new Set(dto.unitIds)];
+    await this.requireStaffWithAnyPermission(dto.handedOverToId, ['qc.manage'], 'KK Yöneticisi');
+
+    return this.prisma.$transaction(async (tx) => {
+      const units = await tx.unit.findMany({
+        where: { id: { in: unitIds } },
+        include: {
+          qcTransferItems: {
+            where: { transfer: { status: 'PENDING_ACCEPTANCE' } },
+          },
+        },
+      });
+      if (units.length !== unitIds.length) {
+        throw new NotFoundException('Seçilen cihazlardan biri sistemde bulunamadı');
+      }
+      for (const u of units) {
+        if (!canHandoverToQc(u.status)) {
+          throw new BadRequestException(
+            `${u.erpSerial.trim()} teslim fişine eklenemez (Durum: ${u.status}). Sadece İç Kabul / Karantina cihazları teslim edilebilir.`,
+          );
+        }
+        if (u.qcTransferItems.length > 0) {
+          throw new BadRequestException(`${u.erpSerial.trim()} zaten onay bekleyen bir KK teslim fişinde yer alıyor`);
+        }
+      }
+
+      const transfer = await tx.qcTransfer.create({
+        data: {
+          transferNo: makeDocNo('KKG'),
+          status: 'PENDING_ACCEPTANCE',
+          handedOverById: user.id,
+          handedOverToId: dto.handedOverToId,
+          note: dto.note?.trim() || null,
+          items: {
+            create: unitIds.map((unitId) => ({ unitId })),
+          },
+        },
+        include: { items: true },
+      });
+
+      await this.event(tx, {
+        actorId: user.id,
+        targetUserId: dto.handedOverToId,
+        eventType: 'QC_TRANSFER_CREATED',
+        qcTransferId: transfer.id,
+        note: dto.note?.trim() || `${unitIds.length} adet cihaz KK yöneticisine teslim fişi ile gönderildi`,
+        data: { transferNo: transfer.transferNo, unitCount: unitIds.length },
+      });
+
+      await this.audit.log(
+        ctx,
+        'QC_TRANSFER_CREATE',
+        'QcTransfer',
+        transfer.id,
+        undefined,
+        { transferNo: transfer.transferNo, unitIds, handedOverToId: dto.handedOverToId },
+        tx,
+      );
+
+      return transfer;
+    });
+  }
+
+  async acceptTransfer(user: AuthUser, ctx: AuditContext, transferId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const transfer = await tx.qcTransfer.findUnique({
+        where: { id: transferId },
+        include: { items: { include: { unit: true } } },
+      });
+      if (!transfer) throw new NotFoundException('Teslim fişi bulunamadı');
+      if (transfer.status !== 'PENDING_ACCEPTANCE') {
+        throw new BadRequestException(`Bu teslim fişi onay bekleyen durumda değil (${transfer.status})`);
+      }
+
+      const now = new Date();
+      const updated = await tx.qcTransfer.update({
+        where: { id: transferId },
+        data: { status: 'ACCEPTED', acceptedAt: now, acceptedById: user.id },
+      });
+
+      for (const item of transfer.items) {
+        if (!canHandoverToQc(item.unit.status)) {
+          throw new BadRequestException(
+            `${item.unit.erpSerial.trim()} durumu değişmiş (${item.unit.status}); teslim onaylanamadı`,
+          );
+        }
+        await tx.unit.update({
+          where: { id: item.unitId },
+          data: { status: 'QC_PENDING' },
+        });
+        await this.event(tx, {
+          actorId: user.id,
+          eventType: 'QC_TRANSFER_ACCEPTED',
+          unitId: item.unitId,
+          qcTransferId: transfer.id,
+          note: `KK yöneticisi ${transfer.transferNo} fişini onayladı (QC Bekliyor)`,
+        });
+      }
+
+      await this.audit.log(
+        ctx,
+        'QC_TRANSFER_ACCEPT',
+        'QcTransfer',
+        transfer.id,
+        { status: transfer.status },
+        { status: 'ACCEPTED', acceptedAt: now, unitCount: transfer.items.length },
+        tx,
+      );
+
+      return updated;
+    });
+  }
+
+  async cancelTransfer(user: AuthUser, ctx: AuditContext, transferId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const transfer = await tx.qcTransfer.findUnique({ where: { id: transferId } });
+      if (!transfer) throw new NotFoundException('Teslim fişi bulunamadı');
+      if (transfer.status !== 'PENDING_ACCEPTANCE') {
+        throw new BadRequestException('Yalnızca henüz onaylanmamış teslim fişleri iptal edilebilir');
+      }
+      const updated = await tx.qcTransfer.update({
+        where: { id: transferId },
+        data: { status: 'CANCELLED' },
+      });
+      await this.event(tx, {
+        actorId: user.id,
+        eventType: 'QC_TRANSFER_CANCELLED',
+        qcTransferId: transfer.id,
+        note: `${transfer.transferNo} teslim fişi iptal edildi`,
+      });
+      await this.audit.log(ctx, 'QC_TRANSFER_CANCEL', 'QcTransfer', transfer.id, { status: transfer.status }, { status: 'CANCELLED' }, tx);
+      return updated;
+    });
+  }
+
+  // ── 2. Kalite Kontrol Kuyruğu & Muayene (KK Elemanı + KK Yöneticisi) ──
+  async listQcQueue() {
+    const [units, categoryPaths] = await Promise.all([
+      this.prisma.unit.findMany({
+        where: { status: { in: ['QC_PENDING', 'QC_IN_PROGRESS', 'QC_DONE_AWAITING_RELEASE'] } },
+        orderBy: [{ status: 'asc' }, { updatedAt: 'desc' }],
+        take: 300,
+        include: {
+          location: { include: { warehouse: true } },
+          variant: {
+            include: {
+              product: { select: { id: true, name: true, model: true, categoryId: true } },
+              barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+            },
+          },
+          qcTransferItems: {
+            where: { transfer: { status: 'ACCEPTED' } },
+            orderBy: { transfer: { acceptedAt: 'desc' } },
+            take: 1,
+            include: {
+              transfer: {
+                select: {
+                  id: true,
+                  transferNo: true,
+                  acceptedAt: true,
+                  handedOverAt: true,
+                  handedOverById: true,
+                  acceptedById: true,
+                  handedOverToId: true,
+                },
+              },
+            },
+          },
+          qcReleaseItems: {
+            where: { release: { status: 'PENDING_ACCEPTANCE' } },
+            take: 1,
+            include: {
+              release: {
+                select: {
+                  id: true,
+                  releaseNo: true,
+                  releasedAt: true,
+                  releasedById: true,
+                  receivedById: true,
+                },
+              },
+            },
+          },
+          inspections: {
+            orderBy: { createdAt: 'desc' },
+            take: 5,
+          },
+        },
+      }),
+      loadCategoryPathMap(this.prisma),
+    ]);
+
+    const names = await this.resolveUserNames(
+      units.flatMap((u) => [
+        u.qcStartedById,
+        u.qcCompletedById,
+        ...u.inspections.map((i) => i.inspectorId),
+        u.qcTransferItems[0]?.transfer?.handedOverById,
+        u.qcTransferItems[0]?.transfer?.acceptedById,
+        u.qcTransferItems[0]?.transfer?.handedOverToId,
+        u.qcReleaseItems[0]?.release?.releasedById,
+        u.qcReleaseItems[0]?.release?.receivedById,
+      ]),
+    );
+
+    return units.map((u) => {
+      const tr = u.qcTransferItems[0]?.transfer;
+      const rel = u.qcReleaseItems[0]?.release;
+      return {
+        ...u,
+        erpSerial: u.erpSerial.trim(),
+        categoryPath: categoryPaths.get(u.variant.product.categoryId) ?? [],
+        qcStartedBy: this.person(names, u.qcStartedById),
+        qcCompletedBy: this.person(names, u.qcCompletedById),
+        latestTransfer: tr
+          ? {
+              ...tr,
+              handedOverByName: tr.handedOverById ? names.get(tr.handedOverById) ?? 'Depo' : null,
+              acceptedByName: (tr.acceptedById ? names.get(tr.acceptedById) : null) ??
+                (tr.handedOverToId ? names.get(tr.handedOverToId) : null) ?? 'KK',
+            }
+          : null,
+        pendingRelease: rel
+          ? {
+              ...rel,
+              releasedByName: rel.releasedById ? names.get(rel.releasedById) ?? 'KK' : null,
+              receivedByName: rel.receivedById ? names.get(rel.receivedById) ?? 'Depo' : null,
+            }
+          : null,
+        inspections: u.inspections.map((ins) => ({
+          ...ins,
+          inspectorName: ins.inspectorId ? names.get(ins.inspectorId) ?? 'Bilinmeyen Personel' : 'Sistem',
+        })),
+      };
+    });
+  }
+
+  /** KK Elemanı ERP seri okutur = teslim alma saati kaydedilir */
+  async scanForQc(user: AuthUser, ctx: AuditContext, erpSerialRaw: string) {
+    const clean = erpSerialRaw.trim();
+    const [unitCheck, categoryPaths] = await Promise.all([
+      this.prisma.unit.findUnique({ where: { erpSerial: clean }, select: { id: true } }),
+      loadCategoryPathMap(this.prisma),
+    ]);
+    if (!unitCheck) throw new NotFoundException(`ERP Seri numarası bulunamadı: ${clean}`);
+
+    return this.prisma.$transaction(async (tx) => {
+      const unit = await tx.unit.findUnique({
+        where: { erpSerial: clean },
+        include: {
+          location: { include: { warehouse: true } },
+          variant: {
+            include: {
+              product: { select: { id: true, name: true, model: true, categoryId: true } },
+              barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+            },
+          },
+          inspections: { orderBy: { createdAt: 'desc' }, take: 5 },
+          qcTransferItems: {
+            orderBy: { transfer: { createdAt: 'desc' } },
+            take: 1,
+            include: { transfer: true },
+          },
+          qcReleaseItems: {
+            orderBy: { release: { createdAt: 'desc' } },
+            take: 1,
+            include: { release: true },
+          },
+        },
+      });
+      if (!unit) throw new NotFoundException(`ERP Seri numarası bulunamadı: ${clean}`);
+
+      if (!canScanForQc(unit.status)) {
+        if (unit.status === 'STAGING' || unit.status === 'RETURN_QUARANTINE') {
+          throw new BadRequestException(
+            `Bu cihaz (${clean}) henüz Depo Yöneticisi tarafından KK Yöneticisine teslim edilip onaylanmadı.`,
+          );
+        }
+        throw new BadRequestException(`Bu cihaz şu an kalite kontrol aşamasında değil (Durum: ${unit.status})`);
+      }
+
+      if (unit.status === 'QC_PENDING') {
+        const now = new Date();
+        await tx.qcInspection.create({
+          data: {
+            unitId: unit.id,
+            inspectorId: user.id,
+            startedAt: now,
+          },
+        });
+        const updated = await tx.unit.update({
+          where: { id: unit.id },
+          data: {
+            status: 'QC_IN_PROGRESS',
+            qcStartedAt: now,
+            qcStartedById: user.id,
+          },
+          include: {
+            location: { include: { warehouse: true } },
+            variant: {
+              include: {
+                product: { select: { id: true, name: true, model: true, categoryId: true } },
+                barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+              },
+            },
+            inspections: { orderBy: { createdAt: 'desc' }, take: 5 },
+            qcTransferItems: {
+              orderBy: { transfer: { createdAt: 'desc' } },
+              take: 1,
+              include: { transfer: true },
+            },
+            qcReleaseItems: {
+              orderBy: { release: { createdAt: 'desc' } },
+              take: 1,
+              include: { release: true },
+            },
+          },
+        });
+        await this.event(tx, {
+          actorId: user.id,
+          eventType: 'QC_SCAN_STARTED',
+          unitId: unit.id,
+          note: `KK elemanı ${clean} seri numarasını okutup teslim aldı`,
+        });
+        await this.audit.log(ctx, 'QC_START', 'Unit', unit.id, { status: unit.status }, { status: 'QC_IN_PROGRESS', qcStartedAt: now }, tx);
+
+        const { handoverChain, inspectorName } = await this.buildHandoverChain(
+          updated,
+          { id: user.id, fullName: user.fullName },
+          tx,
+        );
+
+        return {
+          ...updated,
+          erpSerial: updated.erpSerial.trim(),
+          categoryPath: categoryPaths.get(updated.variant.product.categoryId) ?? [],
+          inspectorName,
+          handoverChain,
+        };
+      }
+
+      const { handoverChain, inspectorName } = await this.buildHandoverChain(
+        unit,
+        { id: user.id, fullName: user.fullName },
+        tx,
+      );
+
+      return {
+        ...unit,
+        erpSerial: unit.erpSerial.trim(),
+        categoryPath: categoryPaths.get(unit.variant.product.categoryId) ?? [],
+        inspectorName,
+        handoverChain,
+      };
+    });
+  }
+
+  /** KK Elemanı yalnızca Kalite Derecesi + QC Yorumu girer ve etiket basar (V/K ve hedef raf yok). */
+  async completeQc(user: AuthUser, ctx: AuditContext, unitId: string, dto: CompleteQcDto) {
+    return this.prisma.$transaction(async (tx) => {
+      const unit = await tx.unit.findUnique({
+        where: { id: unitId },
+        include: {
+          variant: {
+            include: {
+              product: { select: { id: true, name: true } },
+              barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+              equivalenceGroup: { select: { altCode: true, status: true } },
+            },
+          },
+          inspections: {
+            where: { completedAt: null },
+            orderBy: { startedAt: 'desc' },
+            take: 1,
+          },
+        },
+      });
+      if (!unit) throw new NotFoundException('Cihaz bulunamadı');
+      if (!canCompleteQc(unit.status)) {
+        throw new BadRequestException(
+          `QC tamamlamak için önce KK elemanı ERP seriyi okutmalıdır (Mevcut durum: ${unit.status})`,
+        );
+      }
+
+      const now = new Date();
+      const notes = dto.notes?.trim() || null;
+      const openInspection = unit.inspections[0];
+
+      if (openInspection) {
+        await tx.qcInspection.update({
+          where: { id: openInspection.id },
+          data: {
+            inspectorId: user.id,
+            grade: dto.grade,
+            notes,
+            passed: true,
+            relabelRequired: true,
+            completedAt: now,
+          },
+        });
+      } else {
+        await tx.qcInspection.create({
+          data: {
+            unitId: unit.id,
+            inspectorId: user.id,
+            grade: dto.grade,
+            notes,
+            passed: true,
+            relabelRequired: true,
+            startedAt: unit.qcStartedAt ?? now,
+            completedAt: now,
+          },
+        });
+      }
+
+      const updated = await tx.unit.update({
+        where: { id: unit.id },
+        data: {
+          status: 'QC_DONE_AWAITING_RELEASE',
+          qcGrade: dto.grade,
+          qcNotes: notes,
+          qcCompletedAt: now,
+          qcCompletedById: user.id,
+        },
+        include: {
+          location: { include: { warehouse: true } },
+          variant: {
+            include: {
+              product: { select: { id: true, name: true } },
+              barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+              equivalenceGroup: { select: { altCode: true, status: true } },
+            },
+          },
+          qcTransferItems: {
+            orderBy: { transfer: { createdAt: 'desc' } },
+            take: 1,
+            include: { transfer: true },
+          },
+          qcReleaseItems: {
+            orderBy: { release: { createdAt: 'desc' } },
+            take: 1,
+            include: { release: true },
+          },
+          inspections: {
+            orderBy: { createdAt: 'desc' },
+            take: 5,
+          },
+        },
+      });
+
+      const barcodeCode = updated.originalBarcodeCode ?? updated.barcodeCode ?? updated.variant.barcodes[0]?.code ?? updated.variant.sku;
+      const altCode =
+        updated.variant.equivalenceGroup?.status === 'ACTIVE' ? updated.variant.equivalenceGroup.altCode : undefined;
+
+      await this.event(tx, {
+        actorId: user.id,
+        eventType: 'QC_COMPLETED',
+        unitId: unit.id,
+        note: `QC tamamlandı: Derece ${dto.grade}${notes ? ` · ${notes}` : ''}`,
+        data: { grade: dto.grade, notes },
+      });
+
+      await this.audit.log(
+        ctx,
+        'QC_COMPLETE',
+        'Unit',
+        unit.id,
+        { status: unit.status, qcGrade: unit.qcGrade, qcNotes: unit.qcNotes },
+        { status: 'QC_DONE_AWAITING_RELEASE', qcGrade: dto.grade, qcNotes: notes },
+        tx,
+      );
+
+      const { handoverChain, inspectorName } = await this.buildHandoverChain(
+        updated,
+        { id: user.id, fullName: user.fullName },
+        tx,
+      );
+
+      return {
+        unit: { ...updated, erpSerial: updated.erpSerial.trim() },
+        relabelRequired: true,
+        labelPayload: {
+          unitId: updated.id,
+          erpSerial: updated.erpSerial.trim(),
+          barcodeCode,
+          ...(altCode ? { altCode } : {}),
+          productName: updated.variant.product.name,
+          grade: dto.grade,
+        },
+        inspectorName,
+        handoverChain,
+      };
+    });
+  }
+
+  /** KK Yöneticisi kaydı günceller — eski kayıt silinmez, düzeltme kaydı eklenir. */
+  async correctQc(user: AuthUser, ctx: AuditContext, unitId: string, dto: CorrectQcDto) {
+    return this.prisma.$transaction(async (tx) => {
+      const unit = await tx.unit.findUnique({
+        where: { id: unitId },
+        include: {
+          variant: {
+            include: {
+              product: { select: { id: true, name: true } },
+              barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+              equivalenceGroup: { select: { altCode: true, status: true } },
+            },
+          },
+          inspections: { orderBy: { createdAt: 'desc' }, take: 1 },
+          qcReleaseItems: {
+            where: { release: { status: 'PENDING_ACCEPTANCE' } },
+          },
+        },
+      });
+      if (!unit) throw new NotFoundException('Cihaz bulunamadı');
+      if (!canCorrectQc(unit.status)) {
+        throw new BadRequestException(
+          `Düzeltme yalnızca QC tamamlanıp çıkış bekleyen cihazlarda yapılabilir (Durum: ${unit.status})`,
+        );
+      }
+
+      const prev = unit.inspections[0];
+      const now = new Date();
+      const notes = dto.notes?.trim() || null;
+      const reason = dto.correctionReason?.trim() || 'KK yöneticisi güncellemesi';
+      const gradeChanged = unit.qcGrade !== dto.grade;
+
+      await tx.qcInspection.create({
+        data: {
+          unitId: unit.id,
+          inspectorId: user.id,
+          grade: dto.grade,
+          notes,
+          passed: true,
+          relabelRequired: gradeChanged,
+          startedAt: prev?.startedAt ?? unit.qcStartedAt ?? now,
+          completedAt: now,
+          isCorrection: true,
+          previousInspectionId: prev?.id ?? null,
+          correctionReason: reason,
+        },
+      });
+
+      const updated = await tx.unit.update({
+        where: { id: unit.id },
+        data: {
+          qcGrade: dto.grade,
+          qcNotes: notes,
+        },
+        include: {
+          location: { include: { warehouse: true } },
+          variant: {
+            include: {
+              product: { select: { id: true, name: true } },
+              barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+              equivalenceGroup: { select: { altCode: true, status: true } },
+            },
+          },
+          qcTransferItems: {
+            orderBy: { transfer: { createdAt: 'desc' } },
+            take: 1,
+            include: { transfer: true },
+          },
+          qcReleaseItems: {
+            orderBy: { release: { createdAt: 'desc' } },
+            take: 1,
+            include: { release: true },
+          },
+          inspections: {
+            orderBy: { createdAt: 'desc' },
+            take: 5,
+          },
+        },
+      });
+
+      // Bekleyen çıkış fişi varsa derece/not senkronize edilir
+      for (const relItem of unit.qcReleaseItems) {
+        await tx.qcReleaseItem.update({
+          where: { id: relItem.id },
+          data: { grade: dto.grade, notes },
+        });
+      }
+
+      const barcodeCode = updated.originalBarcodeCode ?? updated.barcodeCode ?? updated.variant.barcodes[0]?.code ?? updated.variant.sku;
+      const altCode =
+        updated.variant.equivalenceGroup?.status === 'ACTIVE' ? updated.variant.equivalenceGroup.altCode : undefined;
+
+      await this.event(tx, {
+        actorId: user.id,
+        eventType: 'QC_CORRECTED',
+        unitId: unit.id,
+        note: `KK yöneticisi kaydı güncelledi (${unit.qcGrade ?? '—'} → ${dto.grade}): ${reason}`,
+        data: { prevGrade: unit.qcGrade, newGrade: dto.grade, prevNotes: unit.qcNotes, newNotes: notes, reason },
+      });
+
+      await this.audit.log(
+        ctx,
+        'QC_CORRECT',
+        'Unit',
+        unit.id,
+        { qcGrade: unit.qcGrade, qcNotes: unit.qcNotes },
+        { qcGrade: dto.grade, qcNotes: notes, correctionReason: reason },
+        tx,
+      );
+
+      const { handoverChain, inspectorName } = await this.buildHandoverChain(
+        updated,
+        { id: user.id, fullName: user.fullName },
+        tx,
+      );
+
+      return {
+        unit: { ...updated, erpSerial: updated.erpSerial.trim() },
+        gradeChanged,
+        relabelRequired: gradeChanged,
+        labelPayload: {
+          unitId: updated.id,
+          erpSerial: updated.erpSerial.trim(),
+          barcodeCode,
+          ...(altCode ? { altCode } : {}),
+          productName: updated.variant.product.name,
+          grade: dto.grade,
+        },
+        inspectorName,
+        handoverChain,
+      };
+    });
+  }
+
+  // ── 3. KK Yöneticisi → Depo Yöneticisi Çıkış Fişi (Kısmi / Tam İade) ──
+  async listReleases() {
+    const [releases, categoryPaths] = await Promise.all([
+      this.prisma.qcRelease.findMany({
+        orderBy: { releasedAt: 'desc' },
+        take: 100,
+        include: {
+          items: {
+            include: {
+              unit: {
+                include: {
+                  variant: {
+                    include: {
+                      product: { select: { id: true, name: true, categoryId: true } },
+                      barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+                    },
+                  },
+                },
+              },
+              transferItem: {
+                include: {
+                  transfer: { select: { id: true, transferNo: true } },
+                },
+              },
+            },
+          },
+        },
+      }),
+      loadCategoryPathMap(this.prisma),
+    ]);
+
+    const names = await this.resolveUserNames(
+      releases.flatMap((r) => [r.releasedById, r.receivedById, r.acceptedById]),
+    );
+
+    return releases.map((r) => ({
+      id: r.id,
+      releaseNo: r.releaseNo,
+      status: r.status,
+      releasedAt: r.releasedAt,
+      acceptedAt: r.acceptedAt,
+      note: r.note,
+      releasedBy: this.person(names, r.releasedById),
+      receivedBy: this.person(names, r.receivedById),
+      acceptedBy: this.person(names, r.acceptedById),
+      itemCount: r.items.length,
+      items: r.items.map((i) => ({
+        id: i.id,
+        unitId: i.unitId,
+        erpSerial: i.unit.erpSerial.trim(),
+        barcodeCode: i.unit.barcodeCode ?? i.unit.variant.barcodes[0]?.code ?? i.unit.variant.sku,
+        productId: i.unit.variant.product.id,
+        productName: i.unit.variant.product.name,
+        categoryPath: categoryPaths.get(i.unit.variant.product.categoryId) ?? [],
+        grade: i.grade,
+        notes: i.notes,
+        decision: i.decision,
+        issueDescription: i.issueDescription,
+        externalVendor: i.externalVendor,
+        unitStatus: i.unit.status,
+        transferNo: i.transferItem?.transfer.transferNo ?? null,
+      })),
+    }));
+  }
+
+  async createRelease(user: AuthUser, ctx: AuditContext, dto: CreateQcReleaseDto) {
+    const unitIds = [...new Set(dto.items.map((i) => i.unitId))];
+    if (unitIds.length !== dto.items.length) {
+      throw new BadRequestException('Aynı cihaz çıkış fişine birden fazla kez eklenemez');
+    }
+
+    await this.requireStaffWithAnyPermission(dto.receivedById, ['warehouse.handover'], 'Depo Yöneticisi');
+
+    return this.prisma.$transaction(async (tx) => {
+      const units = await tx.unit.findMany({
+        where: { id: { in: unitIds } },
+        include: {
+          qcReleaseItems: { where: { release: { status: 'PENDING_ACCEPTANCE' } } },
+          qcTransferItems: {
+            where: {
+              transfer: { status: 'ACCEPTED' },
+              releaseItem: null,
+            },
+            orderBy: { transfer: { acceptedAt: 'desc' } },
+            take: 1,
+          },
+        },
+      });
+      if (units.length !== unitIds.length) {
+        throw new NotFoundException('Seçilen cihazlardan biri bulunamadı');
+      }
+      const unitMap = new Map(units.map((u) => [u.id, u]));
+
+      for (const itemDto of dto.items) {
+        const u = unitMap.get(itemDto.unitId)!;
+        if (!canReleaseFromQc(u.status) || !u.qcGrade) {
+          throw new BadRequestException(
+            `${u.erpSerial.trim()} çıkış fişine eklenemez (Durum: ${u.status}, Derece: ${u.qcGrade ?? 'Yok'})`,
+          );
+        }
+        if (u.qcReleaseItems.length > 0) {
+          throw new BadRequestException(`${u.erpSerial.trim()} zaten onay bekleyen bir çıkış fişinde yer alıyor`);
+        }
+      }
+
+      const release = await tx.qcRelease.create({
+        data: {
+          releaseNo: makeDocNo('KKC'),
+          status: 'PENDING_ACCEPTANCE',
+          releasedById: user.id,
+          receivedById: dto.receivedById,
+          note: dto.note?.trim() || null,
+          items: {
+            create: dto.items.map((itemDto) => {
+              const u = unitMap.get(itemDto.unitId)!;
+              return {
+                unitId: u.id,
+                transferItemId: u.qcTransferItems[0]?.id ?? null,
+                grade: u.qcGrade!,
+                notes: u.qcNotes,
+                decision: itemDto.decision ?? 'PUTAWAY',
+                issueDescription: itemDto.issueDescription?.trim() || null,
+                externalVendor: itemDto.externalVendor?.trim() || null,
+              };
+            }),
+          },
+        },
+        include: { items: true },
+      });
+
+      await this.event(tx, {
+        actorId: user.id,
+        targetUserId: dto.receivedById,
+        eventType: 'QC_RELEASE_CREATED',
+        qcReleaseId: release.id,
+        note: dto.note?.trim() || `${dto.items.length} adet cihaz Depo yöneticisine çıkış fişi ile sunuldu`,
+        data: { releaseNo: release.releaseNo, unitCount: dto.items.length },
+      });
+
+      await this.audit.log(
+        ctx,
+        'QC_RELEASE_CREATE',
+        'QcRelease',
+        release.id,
+        undefined,
+        { releaseNo: release.releaseNo, unitIds, receivedById: dto.receivedById },
+        tx,
+      );
+
+      return release;
+    });
+  }
+
+  async acceptRelease(user: AuthUser, ctx: AuditContext, releaseId: string, dto: AcceptQcReleaseDto) {
+    const overrideMap = new Map((dto.decisions ?? []).map((d) => [d.unitId, d]));
+
+    return this.prisma.$transaction(async (tx) => {
+      const release = await tx.qcRelease.findUnique({
+        where: { id: releaseId },
+        include: {
+          items: {
+            include: {
+              unit: {
+                include: {
+                  variant: {
+                    include: {
+                      product: {
+                        include: {
+                          brand: true,
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+      if (!release) throw new NotFoundException('Çıkış fişi bulunamadı');
+      if (release.status !== 'PENDING_ACCEPTANCE') {
+        throw new BadRequestException(`Bu çıkış fişi onay bekleyen durumda değil (${release.status})`);
+      }
+
+      const now = new Date();
+      const [srvLoc, extLoc, scrapLoc] = await Promise.all([
+        tx.location.findFirst({ where: { type: 'SERVICE', isActive: true } }),
+        tx.location.findFirst({ where: { type: 'EXTERNAL_SERVICE', isActive: true } }),
+        tx.location.findFirst({ where: { type: 'SCRAP', isActive: true } }),
+      ]);
+
+      const updated = await tx.qcRelease.update({
+        where: { id: releaseId },
+        data: {
+          status: 'ACCEPTED',
+          acceptedAt: now,
+          acceptedById: user.id,
+          note: dto.note?.trim() ? `${release.note ? release.note + ' | ' : ''}${dto.note.trim()}` : release.note,
+        },
+      });
+
+      for (const item of release.items) {
+        const u = item.unit;
+        if (!canReleaseFromQc(u.status)) {
+          throw new BadRequestException(`${u.erpSerial.trim()} çıkış için uygun durumda değil (${u.status})`);
+        }
+        const ov = overrideMap.get(item.unitId);
+        const decision: QcReleaseDecision = ov?.decision ?? item.decision;
+        const issueDescription = ov?.issueDescription?.trim() || item.issueDescription || u.qcNotes || 'QC sonrası servis';
+        const externalVendor = ov?.externalVendor?.trim() || item.externalVendor || null;
+
+        if (ov) {
+          await tx.qcReleaseItem.update({
+            where: { id: item.id },
+            data: { decision, issueDescription, externalVendor },
+          });
+        }
+
+        let nextStatus: UnitStatus = 'SELLABLE_PENDING_PUTAWAY';
+        let nextLocationId = u.locationId;
+        let moveType: MovementType = 'TRANSFER';
+        let moveNote = `KK çıkışı onaylandı (${release.releaseNo} · Derece ${item.grade}) → Rafa yerleştirme bekliyor`;
+
+        if (decision === 'SERVICE_INTERNAL' || decision === 'SERVICE_EXTERNAL') {
+          // Sistemde tek tip teknik servis vardır: Yetkili Servis.
+          // Kalite kontrolde servis kararı alan ürünler sevk için Servis Rafına (SERVIS-01) alınır.
+          nextStatus = 'IN_SERVICE';
+          if (srvLoc) nextLocationId = srvLoc.id;
+
+          const brandName = u.variant?.product?.brand?.name;
+          let matchedVendor: any = null;
+          if (brandName) {
+            matchedVendor = await tx.authorizedVendor.findFirst({
+              where: {
+                brand: { equals: brandName, mode: 'insensitive' },
+                isActive: true,
+              },
+            });
+          }
+
+          const ticketNo = await this.makeServiceTicketNo(tx);
+          const vendorName = matchedVendor?.name || externalVendor || (brandName ? `${brandName} Yetkili Servisi` : null);
+
+          await tx.serviceTicket.create({
+            data: {
+              unitId: u.id,
+              ticketNo,
+              type: 'EXTERNAL',
+              status: 'OPEN',
+              issueDescription,
+              vendorId: matchedVendor?.id ?? null,
+              externalVendor: vendorName,
+              createdById: user.id,
+            },
+          });
+          moveNote = `KK çıkışı → Yetkili Servis Rafı (${release.releaseNo} · Derece ${item.grade} · No: ${ticketNo}): ${issueDescription}`;
+        } else if (decision === 'SCRAP') {
+          nextStatus = 'SCRAP';
+          moveType = 'SCRAP';
+          if (scrapLoc) nextLocationId = scrapLoc.id;
+          moveNote = `KK çıkışı → Hurda (${release.releaseNo} · Derece ${item.grade})`;
+        }
+
+        await tx.unit.update({
+          where: { id: u.id },
+          data: { status: nextStatus, locationId: nextLocationId },
+        });
+
+        await tx.stockMovement.create({
+          data: {
+            unitId: u.id,
+            type: moveType,
+            fromLocationId: u.locationId,
+            toLocationId: nextLocationId,
+            userId: user.id,
+            refType: 'QC_RELEASE',
+            refId: release.id,
+            note: moveNote,
+          },
+        });
+
+        await this.event(tx, {
+          actorId: user.id,
+          eventType: 'QC_RELEASE_ACCEPTED',
+          unitId: u.id,
+          qcReleaseId: release.id,
+          note: moveNote,
+          data: { decision, grade: item.grade },
+        });
+      }
+
+      await this.audit.log(
+        ctx,
+        'QC_RELEASE_ACCEPT',
+        'QcRelease',
+        release.id,
+        { status: release.status },
+        { status: 'ACCEPTED', acceptedAt: now, unitCount: release.items.length },
+        tx,
+      );
+
+      return updated;
+    });
+  }
+
+  async cancelRelease(user: AuthUser, ctx: AuditContext, releaseId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const release = await tx.qcRelease.findUnique({ where: { id: releaseId } });
+      if (!release) throw new NotFoundException('Çıkış fişi bulunamadı');
+      if (release.status !== 'PENDING_ACCEPTANCE') {
+        throw new BadRequestException('Yalnızca henüz onaylanmamış çıkış fişleri iptal edilebilir');
+      }
+      const updated = await tx.qcRelease.update({
+        where: { id: releaseId },
+        data: { status: 'CANCELLED' },
+      });
+      await this.event(tx, {
+        actorId: user.id,
+        eventType: 'QC_RELEASE_CANCELLED',
+        qcReleaseId: release.id,
+        note: `${release.releaseNo} çıkış fişi iptal edildi`,
+      });
+      await this.audit.log(ctx, 'QC_RELEASE_CANCEL', 'QcRelease', release.id, { status: release.status }, { status: 'CANCELLED' }, tx);
+      return updated;
+    });
+  }
+
+  // ── 4. Depo Personeli → Dereceye Göre Rafa Yerleştirme (Putaway) ──
+  async listPutawayQueue() {
+    const [units, categoryPaths] = await Promise.all([
+      this.prisma.unit.findMany({
+        where: { status: 'SELLABLE_PENDING_PUTAWAY' },
+        orderBy: { updatedAt: 'desc' },
+        take: 300,
+        include: {
+          location: { include: { warehouse: true } },
+          variant: {
+            include: {
+              product: { select: { id: true, name: true, model: true, categoryId: true } },
+              barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+              equivalenceGroup: { select: { id: true, altCode: true, status: true } },
+            },
+          },
+          qcReleaseItems: {
+            where: { release: { status: 'ACCEPTED' } },
+            orderBy: { release: { acceptedAt: 'desc' } },
+            take: 1,
+            include: { release: { select: { releaseNo: true, acceptedAt: true } } },
+          },
+        },
+      }),
+      loadCategoryPathMap(this.prisma),
+    ]);
+
+    // Aynı Alternatif Kod Grubundaki mevcut SELLABLE ürünlerin raflarını öneri olarak getir
+    const eqGroupIds = [
+      ...new Set(
+        units
+          .map((u) => (u.variant as any)?.equivalenceGroup)
+          .filter((g): g is { id: string; altCode: string; status: string } => Boolean(g && g.status === 'ACTIVE'))
+          .map((g) => g.id),
+      ),
+    ];
+
+    const shelvesByGroupId = new Map<
+      string,
+      { warehouseName: string; warehouseCategory: string; locationCode: string; count: number }[]
+    >();
+    if (eqGroupIds.length > 0 && typeof this.prisma.unit.findMany === 'function') {
+      const siblingSellable = await this.prisma.unit.findMany({
+        where: {
+          status: 'SELLABLE',
+          locationId: { not: null },
+          variant: { equivalenceGroupId: { in: eqGroupIds } },
+        },
+        select: {
+          variant: { select: { equivalenceGroupId: true } },
+          location: { select: { code: true, warehouse: { select: { name: true, category: true } } } },
+        },
+        take: 500,
+      });
+      const shelfAgg = new Map<
+        string,
+        Map<string, { warehouseName: string; warehouseCategory: string; locationCode: string; count: number }>
+      >();
+      for (const su of siblingSellable ?? []) {
+        const gid = (su as any)?.variant?.equivalenceGroupId;
+        const loc = (su as any)?.location;
+        if (!gid || !loc?.warehouse) continue;
+        const gm = shelfAgg.get(gid) ?? new Map();
+        const key = `${loc.warehouse.name}::${loc.code}`;
+        const cur = gm.get(key) ?? {
+          warehouseName: loc.warehouse.name,
+          warehouseCategory: loc.warehouse.category,
+          locationCode: loc.code,
+          count: 0,
+        };
+        cur.count += 1;
+        gm.set(key, cur);
+        shelfAgg.set(gid, gm);
+      }
+      for (const [gid, gm] of shelfAgg.entries()) {
+        shelvesByGroupId.set(gid, [...gm.values()].sort((a, b) => b.count - a.count).slice(0, 5));
+      }
+    }
+
+    return units.map((u) => {
+      const eq = (u.variant as any)?.equivalenceGroup;
+      const activeEq = eq && eq.status === 'ACTIVE' ? eq : null;
+      return {
+        ...u,
+        erpSerial: u.erpSerial.trim(),
+        originalBarcodeCode: (u as any).originalBarcodeCode ?? u.barcodeCode,
+        altCode: activeEq?.altCode ?? null,
+        suggestedShelves: activeEq ? shelvesByGroupId.get(activeEq.id) ?? [] : [],
+        categoryPath: categoryPaths.get(u.variant.product.categoryId) ?? [],
+        suggestedWarehouseCategory: suggestWarehouseCategoryForGrade(u.qcGrade),
+        latestRelease: u.qcReleaseItems[0]?.release ?? null,
+      };
+    });
+  }
+
+  async putawayUnits(user: AuthUser, ctx: AuditContext, dto: PutawayDto) {
+    const canAct =
+      user.permissions.includes('user.manage') ||
+      user.permissions.includes('goods_receipt.write') ||
+      user.permissions.includes('warehouse.handover') ||
+      user.permissions.includes('warehouse.manage');
+    if (!canAct) {
+      throw new ForbiddenException('Rafa yerleştirme için depo yetkisi gerekir');
+    }
+
+    const unitIds = [...new Set(dto.unitIds)];
+    return this.prisma.$transaction(async (tx) => {
+      const loc = await tx.location.findUnique({
+        where: { id: dto.targetLocationId },
+        include: { warehouse: true },
+      });
+      if (!loc || !loc.isActive) {
+        throw new BadRequestException('Hedef raf / lokasyon bulunamadı veya pasif');
+      }
+
+      const units = await tx.unit.findMany({ where: { id: { in: unitIds } } });
+      if (units.length !== unitIds.length) {
+        throw new NotFoundException('Seçilen cihazlardan biri bulunamadı');
+      }
+
+      const nextStatus = statusForPutawayLocation(loc.type);
+      const moveType: MovementType = nextStatus === 'SCRAP' ? 'SCRAP' : 'TRANSFER';
+
+      for (const u of units) {
+        if (!canPutaway(u.status)) {
+          throw new BadRequestException(
+            `${u.erpSerial.trim()} rafa yerleştirme için uygun durumda değil (Durum: ${u.status})`,
+          );
+        }
+
+        await tx.unit.update({
+          where: { id: u.id },
+          data: { status: nextStatus, locationId: loc.id },
+        });
+
+        const note =
+          dto.note?.trim() ||
+          `Rafa yerleştirildi (Derece ${u.qcGrade ?? '—'}) → ${loc.warehouse.code ?? loc.warehouse.name} / ${loc.code}`;
+
+        await tx.stockMovement.create({
+          data: {
+            unitId: u.id,
+            type: moveType,
+            fromLocationId: u.locationId,
+            toLocationId: loc.id,
+            userId: user.id,
+            refType: 'PUTAWAY',
+            note,
+          },
+        });
+
+        await this.event(tx, {
+          actorId: user.id,
+          eventType: 'UNIT_PUTAWAY',
+          unitId: u.id,
+          note,
+          data: { locationId: loc.id, locationCode: loc.code, warehouseName: loc.warehouse.name, nextStatus },
+        });
+      }
+
+      await this.audit.log(
+        ctx,
+        'UNIT_PUTAWAY',
+        'Location',
+        loc.id,
+        undefined,
+        { unitIds, targetLocationId: loc.id, nextStatus },
+        tx,
+      );
+
+      return { ok: true, count: units.length, locationCode: loc.code, warehouseName: loc.warehouse.name, nextStatus };
+    });
+  }
+
+  // ── Geçmiş QC Muayeneleri & Süreç Olayları ──
+  async listInspections() {
+    const rows = await this.prisma.qcInspection.findMany({
+      where: { completedAt: { not: null } },
+      orderBy: { completedAt: 'desc' },
+      take: 150,
+      include: {
+        unit: {
+          include: {
+            location: { include: { warehouse: true } },
+            variant: {
+              include: {
+                product: { select: { id: true, name: true } },
+                barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+              },
+            },
+            qcTransferItems: {
+              take: 1,
+              orderBy: { transfer: { createdAt: 'desc' } },
+              include: {
+                transfer: {
+                  select: {
+                    transferNo: true,
+                    handedOverById: true,
+                    acceptedById: true,
+                    handedOverToId: true,
+                    handedOverAt: true,
+                    acceptedAt: true,
+                  },
+                },
+              },
+            },
+            qcReleaseItems: {
+              take: 1,
+              orderBy: { release: { createdAt: 'desc' } },
+              include: {
+                release: {
+                  select: {
+                    releaseNo: true,
+                    releasedById: true,
+                    acceptedById: true,
+                    receivedById: true,
+                    releasedAt: true,
+                    acceptedAt: true,
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const userIds = rows.flatMap((r) => [
+      r.inspectorId,
+      r.unit.qcTransferItems[0]?.transfer?.handedOverById,
+      r.unit.qcTransferItems[0]?.transfer?.acceptedById,
+      r.unit.qcTransferItems[0]?.transfer?.handedOverToId,
+      r.unit.qcReleaseItems[0]?.release?.releasedById,
+      r.unit.qcReleaseItems[0]?.release?.acceptedById,
+      r.unit.qcReleaseItems[0]?.release?.receivedById,
+    ]);
+    const names = await this.resolveUserNames(userIds);
+
+    return rows.map((r) => {
+      const tr = r.unit.qcTransferItems[0]?.transfer;
+      const rel = r.unit.qcReleaseItems[0]?.release;
+      return {
+        ...r,
+        unit: { ...r.unit, erpSerial: r.unit.erpSerial.trim() },
+        inspectorName: r.inspectorId ? names.get(r.inspectorId) ?? 'Bilinmeyen Personel' : 'Sistem',
+        transfer: tr
+          ? {
+              transferNo: tr.transferNo,
+              handedOverByName: tr.handedOverById ? names.get(tr.handedOverById) ?? 'Depo' : null,
+              acceptedByName: (tr.acceptedById ? names.get(tr.acceptedById) : null) ??
+                (tr.handedOverToId ? names.get(tr.handedOverToId) : null) ?? 'KK',
+              acceptedAt: tr.acceptedAt,
+            }
+          : null,
+        release: rel
+          ? {
+              releaseNo: rel.releaseNo,
+              releasedByName: rel.releasedById ? names.get(rel.releasedById) ?? 'KK' : null,
+              acceptedByName: (rel.acceptedById ? names.get(rel.acceptedById) : null) ??
+                (rel.receivedById ? names.get(rel.receivedById) : null) ?? 'Depo',
+              acceptedAt: rel.acceptedAt,
+            }
+          : null,
+      };
+    });
+  }
+
+  /** Bir cihazın (veya ERP serisinin) tam Kalite Kontrol Muayene Kartı & Personel Teslim Zinciri */
+  async getUnitQcCard(identifier: string) {
+    const clean = identifier.trim();
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean);
+
+    const [unit, categoryPaths] = await Promise.all([
+      this.prisma.unit.findFirst({
+        where: isUuid ? { id: clean } : { erpSerial: clean },
+        include: {
+          location: { include: { warehouse: true } },
+          variant: {
+            include: {
+              product: { select: { id: true, name: true, model: true, categoryId: true } },
+              barcodes: { orderBy: { isPrimary: 'desc' }, take: 2 },
+            },
+          },
+          inspections: {
+            orderBy: { createdAt: 'desc' },
+          },
+          qcTransferItems: {
+            orderBy: { transfer: { createdAt: 'desc' } },
+            take: 1,
+            include: { transfer: true },
+          },
+          qcReleaseItems: {
+            orderBy: { release: { createdAt: 'desc' } },
+            take: 1,
+            include: { release: true },
+          },
+        },
+      }),
+      loadCategoryPathMap(this.prisma),
+    ]);
+
+    if (!unit) {
+      throw new NotFoundException(`Cihaz bulunamadı: ${clean}`);
+    }
+
+    const { handoverChain, inspectorName, inspectionsWithNames } = await this.buildHandoverChain(unit);
+
+    return {
+      unit: {
+        ...unit,
+        erpSerial: unit.erpSerial.trim(),
+        categoryPath: categoryPaths.get(unit.variant.product.categoryId) ?? [],
+      },
+      inspectorName,
+      handoverChain,
+      inspections: inspectionsWithNames,
+    };
+  }
+
+  // ── Teknik Servis Kayıtları ──
+  async listServiceTickets(status?: ServiceTicketStatus) {
+    const rows = await this.prisma.serviceTicket.findMany({
+      where: status ? { status } : undefined,
+      orderBy: { createdAt: 'desc' },
+      take: 200,
+      include: {
+        vendor: true,
+        unit: {
+          include: {
+            location: { include: { warehouse: true } },
+            variant: {
+              include: {
+                product: {
+                  select: {
+                    id: true,
+                    name: true,
+                    model: true,
+                    brand: { select: { id: true, name: true } },
+                  },
+                },
+                barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+              },
+            },
+          },
+        },
+      },
+    });
+    const names = await this.resolveUserNames(rows.map((r) => r.createdById));
+    return rows.map((r) => ({
+      ...r,
+      staffName: r.createdById ? names.get(r.createdById) ?? 'Bilinmeyen Personel' : 'Sistem',
+      brandName: r.unit.variant.product.brand?.name ?? r.vendor?.brand ?? '-',
+      modelName: r.unit.variant.product.model ?? r.unit.variant.product.name,
+      barcodeCode: r.unit.barcodeCode || r.unit.variant.barcodes[0]?.code || r.unit.variant.sku,
+    }));
+  }
+
+  async updateServiceTicket(ctx: AuditContext, ticketId: string, dto: UpdateServiceTicketDto) {
+    return this.prisma.$transaction(async (tx) => {
+      const ticket = await tx.serviceTicket.findUnique({
+        where: { id: ticketId },
+        include: {
+          unit: {
+            include: {
+              variant: {
+                include: {
+                  product: { select: { name: true } },
+                  barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+                  equivalenceGroup: { select: { altCode: true, status: true } },
+                },
+              },
+            },
+          },
+        },
+      });
+      if (!ticket) throw new NotFoundException('Servis kaydı bulunamadı');
+      if (ticket.status === 'RESOLVED' || ticket.status === 'SCRAP') {
+        throw new BadRequestException('Kapatılmış servis kaydı güncellenemez');
+      }
+
+      const isClosing = dto.status === 'RESOLVED' || dto.status === 'SCRAP';
+      const updatedTicket = await tx.serviceTicket.update({
+        where: { id: ticketId },
+        data: {
+          status: dto.status,
+          externalVendor: dto.externalVendor !== undefined ? dto.externalVendor.trim() || null : ticket.externalVendor,
+          resolutionNotes: dto.resolutionNotes?.trim() || ticket.resolutionNotes,
+          closedAt: isClosing ? new Date() : null,
+        },
+      });
+
+      const unit = ticket.unit;
+      const barcodeCode = unit.originalBarcodeCode ?? unit.barcodeCode ?? unit.variant.barcodes[0]?.code ?? unit.variant.sku;
+
+      let nextUnitStatus: UnitStatus = unit.status;
+      let nextLocationId = unit.locationId;
+      let moveType: MovementType = 'TRANSFER';
+
+      if (dto.status === 'AWAITING_PART') nextUnitStatus = 'AWAITING_PART';
+      else if (dto.status === 'IN_PROGRESS') nextUnitStatus = 'IN_SERVICE';
+      else if (dto.status === 'EXTERNAL_WAIT') {
+        nextUnitStatus = 'EXTERNAL_SERVICE';
+        const extLoc = await tx.location.findFirst({ where: { type: 'EXTERNAL_SERVICE', isActive: true } });
+        if (extLoc) nextLocationId = extLoc.id;
+      } else if (dto.status === 'RESOLVED') {
+        // Servis bitti -> Tekrar QC'ye (QC_PENDING) döner
+        nextUnitStatus = 'QC_PENDING';
+        const stgLoc = await tx.location.findFirst({ where: { type: 'STAGING', isActive: true } });
+        if (stgLoc) nextLocationId = stgLoc.id;
+      } else if (dto.status === 'SCRAP') {
+        nextUnitStatus = 'SCRAP';
+        moveType = 'SCRAP';
+        const scrapLoc = await tx.location.findFirst({ where: { type: 'SCRAP', isActive: true } });
+        if (scrapLoc) nextLocationId = scrapLoc.id;
+      }
+
+      const updatedUnit = await tx.unit.update({
+        where: { id: unit.id },
+        data: {
+          status: nextUnitStatus,
+          locationId: nextLocationId,
+        },
+      });
+
+      if (nextLocationId !== unit.locationId || dto.status === 'RESOLVED' || dto.status === 'SCRAP') {
+        await tx.stockMovement.create({
+          data: {
+            unitId: unit.id,
+            type: moveType,
+            fromLocationId: unit.locationId,
+            toLocationId: nextLocationId,
+            userId: ctx.userId,
+            refType: 'SERVICE_TICKET',
+            refId: ticket.id,
+            note: `Servis güncelleme (${dto.status})${dto.resolutionNotes ? ': ' + dto.resolutionNotes.trim() : ''}`,
+          },
+        });
+      }
+
+      await this.audit.log(
+        ctx,
+        'SERVICE_UPDATE',
+        'ServiceTicket',
+        ticket.id,
+        { status: ticket.status },
+        { status: dto.status },
+        tx,
+      );
+
+      return {
+        ticket: updatedTicket,
+        unit: updatedUnit,
+        relabelRequired: dto.status === 'RESOLVED',
+        labelPayload: {
+          unitId: updatedUnit.id,
+          erpSerial: updatedUnit.erpSerial.trim(),
+          barcodeCode,
+          productName: unit.variant.product.name,
+          grade: updatedUnit.qcGrade ?? undefined,
+          altCode:
+            unit.variant.equivalenceGroup?.status === 'ACTIVE' ? unit.variant.equivalenceGroup.altCode : undefined,
+        },
+      };
+    });
+  }
+
+  // ── Sevk ve Bilet Numara Üreticileri (PostgreSQL Sequence) ──
+  async makeServiceDispatchNo(tx: Tx): Promise<string> {
+    const year = new Date().getFullYear();
+    const res = await tx.$queryRawUnsafe<{ val: string }[]>(
+      `SELECT nextval('service_dispatch_seq')::text AS val`,
+    );
+    const num = res?.[0]?.val ?? '1';
+    const padded = String(num).padStart(6, '0');
+    return `SVK-${year}-${padded}`;
+  }
+
+  async makeServiceTicketNo(tx: Tx): Promise<string> {
+    const year = new Date().getFullYear();
+    const res = await tx.$queryRawUnsafe<{ val: string }[]>(
+      `SELECT nextval('service_ticket_seq')::text AS val`,
+    );
+    const num = res?.[0]?.val ?? '1';
+    const padded = String(num).padStart(6, '0');
+    return `SRV-${year}-${padded}`;
+  }
+
+  // ── Yetkili Servisler (Authorized Vendors) ──
+  async listAuthorizedVendors(brand?: string) {
+    return this.prisma.authorizedVendor.findMany({
+      where: brand
+        ? {
+            brand: { equals: brand, mode: 'insensitive' },
+            isActive: true,
+          }
+        : undefined,
+      orderBy: [{ brand: 'asc' }, { name: 'asc' }],
+    });
+  }
+
+  async createAuthorizedVendor(ctx: AuditContext, dto: CreateAuthorizedVendorDto) {
+    const vendor = await this.prisma.authorizedVendor.create({
+      data: {
+        name: dto.name.trim(),
+        brand: dto.brand.trim(),
+        contactName: dto.contactName?.trim() || null,
+        phone: dto.phone?.trim() || null,
+        email: dto.email?.trim() || null,
+        address: dto.address?.trim() || null,
+        city: dto.city?.trim() || null,
+        notes: dto.notes?.trim() || null,
+      },
+    });
+    await this.audit.log(ctx, 'VENDOR_CREATE', 'AuthorizedVendor', vendor.id, null, vendor);
+    return vendor;
+  }
+
+  async updateAuthorizedVendor(ctx: AuditContext, id: string, dto: UpdateAuthorizedVendorDto) {
+    const existing = await this.prisma.authorizedVendor.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('Yetkili servis bulunamadı');
+
+    const updated = await this.prisma.authorizedVendor.update({
+      where: { id },
+      data: {
+        ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
+        ...(dto.brand !== undefined ? { brand: dto.brand.trim() } : {}),
+        ...(dto.contactName !== undefined ? { contactName: dto.contactName.trim() || null } : {}),
+        ...(dto.phone !== undefined ? { phone: dto.phone.trim() || null } : {}),
+        ...(dto.email !== undefined ? { email: dto.email.trim() || null } : {}),
+        ...(dto.address !== undefined ? { address: dto.address.trim() || null } : {}),
+        ...(dto.city !== undefined ? { city: dto.city.trim() || null } : {}),
+        ...(dto.notes !== undefined ? { notes: dto.notes.trim() || null } : {}),
+        ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+      },
+    });
+    await this.audit.log(ctx, 'VENDOR_UPDATE', 'AuthorizedVendor', id, existing, updated);
+    return updated;
+  }
+
+  // ── Servis Rafındaki Ürünler (Sevk Edilmeyi Bekleyenler) ──
+  async listServiceShelfUnits(brand?: string) {
+    const units = await this.prisma.unit.findMany({
+      where: {
+        status: 'IN_SERVICE',
+        serviceDispatchItems: {
+          none: {
+            dispatch: {
+              status: { in: ['PREPARED', 'IN_TRANSIT'] },
+            },
+          },
+        },
+        ...(brand
+          ? {
+              variant: {
+                product: {
+                  brand: {
+                    name: { equals: brand, mode: 'insensitive' },
+                  },
+                },
+              },
+            }
+          : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+      include: {
+        location: { include: { warehouse: true } },
+        serviceTickets: {
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          include: { vendor: true },
+        },
+        variant: {
+          include: {
+            barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+            product: {
+              include: {
+                brand: true,
+                category: true,
+              },
+            },
+          },
+        },
+      },
+    });
+
+    return units.map((u) => {
+      const ticket = u.serviceTickets[0] ?? null;
+      return {
+        id: u.id,
+        erpSerial: u.erpSerial.trim(),
+        manufacturerSerial: u.manufacturerSerial?.trim() || null,
+        barcodeCode: u.barcodeCode || u.variant.barcodes[0]?.code || u.variant.sku,
+        qcGrade: u.qcGrade,
+        conditionTag: u.conditionTag,
+        qcNotes: u.qcNotes,
+        status: u.status,
+        brand: u.variant.product.brand?.name ?? 'Diğer',
+        model: u.variant.product.model ?? u.variant.name,
+        productName: u.variant.product.name,
+        sku: u.variant.sku,
+        locationCode: u.location?.code ?? '-',
+        warehouseName: u.location?.warehouse?.name ?? '-',
+        serviceTicket: ticket
+          ? {
+              id: ticket.id,
+              ticketNo: ticket.ticketNo,
+              issueDescription: ticket.issueDescription,
+              status: ticket.status,
+              vendorId: ticket.vendorId,
+              vendorName: ticket.vendor?.name ?? ticket.externalVendor,
+            }
+          : null,
+      };
+    });
+  }
+
+  // ── Servis Sevk Formları (Service Dispatches) ──
+  async listServiceDispatches(brand?: string, status?: ServiceDispatchStatus) {
+    const dispatches = await this.prisma.serviceDispatch.findMany({
+      where: {
+        ...(brand ? { brand: { equals: brand, mode: 'insensitive' } } : {}),
+        ...(status ? { status } : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+      include: {
+        vendor: true,
+        _count: { select: { items: true } },
+      },
+    });
+
+    const userIds = dispatches.flatMap((d) => [d.carrierId, d.warehouseManagerId]);
+    const names = await this.resolveUserNames(userIds);
+
+    return dispatches.map((d) => ({
+      ...d,
+      itemCount: d._count.items,
+      carrierName: d.carrierId ? names.get(d.carrierId) ?? 'Bilinmeyen Personel' : null,
+      warehouseManagerName: d.warehouseManagerId
+        ? names.get(d.warehouseManagerId) ?? 'Bilinmeyen Personel'
+        : null,
+    }));
+  }
+
+  async getServiceDispatch(id: string, client?: Tx) {
+    const db = client ?? this.prisma;
+    const dispatch = await db.serviceDispatch.findUnique({
+      where: { id },
+      include: {
+        vendor: true,
+        items: {
+          include: {
+            serviceTicket: true,
+            unit: {
+              include: {
+                location: { include: { warehouse: true } },
+                variant: {
+                  include: {
+                    barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+                    product: { include: { brand: true } },
+                  },
+                },
+              },
+            },
+          },
+          orderBy: { createdAt: 'asc' },
+        },
+      },
+    });
+
+    if (!dispatch) throw new NotFoundException('Servis sevk formu bulunamadı');
+
+    const names = await this.resolveUserNames([dispatch.carrierId, dispatch.warehouseManagerId]);
+    const carrierName = dispatch.carrierId ? names.get(dispatch.carrierId) ?? 'Bilinmeyen Personel' : null;
+    const warehouseManagerName = dispatch.warehouseManagerId
+      ? names.get(dispatch.warehouseManagerId) ?? 'Bilinmeyen Personel'
+      : null;
+
+    // Tablo satırlarını resimdeki form formatına uyarla:
+    // No | Servis No | Marka | Model | Barkod | Pixa Seri | Orijinal Seri | Arıza
+    const formattedItems = dispatch.items.map((item, index) => {
+      const u = item.unit;
+      return {
+        id: item.id,
+        index: index + 1,
+        unitId: u.id,
+        serviceNo: item.serviceTicket?.ticketNo ?? '-',
+        brand: u.variant?.product?.brand?.name ?? dispatch.brand ?? '-',
+        model: u.variant?.product?.model ?? u.variant?.name ?? '-',
+        barcode: u.barcodeCode || u.variant?.barcodes?.[0]?.code || u.variant?.sku || '-',
+        pixaSeri: u.erpSerial.trim(),
+        originalSeri: u.manufacturerSerial?.trim() || '',
+        issueDescription:
+          item.issueDescription ||
+          item.serviceTicket?.issueDescription ||
+          u.qcNotes ||
+          'Arızalı / Parça Eksik',
+        qcGrade: u.qcGrade,
+        status: u.status,
+      };
+    });
+
+    return {
+      ...dispatch,
+      carrier: dispatch.carrierId ? { id: dispatch.carrierId, fullName: carrierName } : null,
+      warehouseManager: dispatch.warehouseManagerId
+        ? { id: dispatch.warehouseManagerId, fullName: warehouseManagerName }
+        : null,
+      totalUnits: formattedItems.length,
+      formattedItems,
+    };
+  }
+
+  async createServiceDispatch(user: AuthUser, ctx: AuditContext, dto: CreateServiceDispatchDto) {
+    if (!dto.unitIds || dto.unitIds.length === 0) {
+      throw new BadRequestException('Sevk formu oluşturmak için en az 1 ürün seçilmelidir');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const vendor = await tx.authorizedVendor.findUnique({
+        where: { id: dto.vendorId },
+      });
+      if (!vendor || !vendor.isActive) {
+        throw new BadRequestException('Seçilen yetkili servis bulunamadı veya pasif');
+      }
+
+      // Servise götürecek personel (carrier)
+      const carrierId = dto.carrierId || user.id;
+      const carrier = await tx.user.findUnique({ where: { id: carrierId } });
+      if (!carrier || !carrier.isActive) {
+        throw new BadRequestException('Servise götürecek personel bulunamadı veya pasif');
+      }
+
+      const warehouseManagerId = dto.warehouseManagerId || user.id;
+
+      // Ürünleri ve biletleri getir
+      const units = await tx.unit.findMany({
+        where: { id: { in: dto.unitIds } },
+        include: {
+          variant: {
+            include: {
+              product: { include: { brand: true } },
+              barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+            },
+          },
+          serviceTickets: {
+            where: { status: { in: ['OPEN', 'IN_PROGRESS', 'AWAITING_PART', 'EXTERNAL_WAIT'] } },
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+          },
+          serviceDispatchItems: {
+            where: {
+              dispatch: {
+                status: { in: ['PREPARED', 'IN_TRANSIT'] },
+              },
+            },
+          },
+        },
+      });
+
+      if (units.length !== dto.unitIds.length) {
+        throw new BadRequestException('Seçilen bazı ürünler veritabanında bulunamadı');
+      }
+
+      for (const u of units) {
+        if (u.serviceDispatchItems.length > 0) {
+          throw new BadRequestException(`${u.erpSerial.trim()} ürünü zaten aktif bir sevk formunda yer alıyor`);
+        }
+        // Marka kontrolü (Yetkili servis markası ile ürün markası uyumlu olmalı)
+        const unitBrand = u.variant?.product?.brand?.name?.trim().toLowerCase();
+        const vendorBrand = vendor.brand.trim().toLowerCase();
+        if (unitBrand && !vendorBrand.includes(unitBrand) && !unitBrand.includes(vendorBrand)) {
+          throw new BadRequestException(
+            `"${u.erpSerial.trim()}" (${u.variant.product.brand?.name}) ürünü ${vendor.name} (${vendor.brand}) yetkili servisine sevk edilemez. Tüm ürünler ${vendor.brand} markasına ait olmalıdır!`,
+          );
+        }
+      }
+
+      const dispatchNo = await this.makeServiceDispatchNo(tx);
+
+      const dispatch = await tx.serviceDispatch.create({
+        data: {
+          dispatchNo,
+          status: 'PREPARED',
+          vendorId: vendor.id,
+          brand: vendor.brand,
+          carrierId,
+          warehouseManagerId,
+          notes: dto.notes?.trim() || null,
+        },
+      });
+
+      for (const u of units) {
+        let ticket = u.serviceTickets[0];
+        if (!ticket) {
+          const ticketNo = await this.makeServiceTicketNo(tx);
+          ticket = await tx.serviceTicket.create({
+            data: {
+              unitId: u.id,
+              ticketNo,
+              type: 'EXTERNAL',
+              status: 'EXTERNAL_WAIT',
+              issueDescription: u.qcNotes || 'Yetkili servis sevk',
+              vendorId: vendor.id,
+              externalVendor: vendor.name,
+              createdById: user.id,
+            },
+          });
+        } else {
+          let ticketNo = ticket.ticketNo;
+          if (!ticketNo) {
+            ticketNo = await this.makeServiceTicketNo(tx);
+          }
+          ticket = await tx.serviceTicket.update({
+            where: { id: ticket.id },
+            data: {
+              ticketNo,
+              vendorId: vendor.id,
+              externalVendor: vendor.name,
+              type: 'EXTERNAL',
+              status: 'EXTERNAL_WAIT',
+            },
+          });
+        }
+
+        await tx.serviceDispatchItem.create({
+          data: {
+            dispatchId: dispatch.id,
+            unitId: u.id,
+            serviceTicketId: ticket.id,
+            issueDescription: ticket.issueDescription || u.qcNotes || 'Arızalı / Parça Eksik',
+          },
+        });
+
+        await this.event(tx, {
+          actorId: user.id,
+          eventType: 'SERVICE_DISPATCH_ITEM_ADDED',
+          unitId: u.id,
+          serviceDispatchId: dispatch.id,
+          note: `Sevk Formu #${dispatchNo} (${vendor.name}) içine eklendi`,
+        });
+      }
+
+      await this.audit.log(
+        ctx,
+        'DISPATCH_CREATE',
+        'ServiceDispatch',
+        dispatch.id,
+        null,
+        {
+          dispatchNo,
+          vendorId: vendor.id,
+          itemCount: units.length,
+        },
+        tx,
+      );
+
+      return this.getServiceDispatch(dispatch.id, tx);
+    });
+  }
+
+  // Şirket İçi Teslim Onayı: Depo Yöneticisi -> Servis Personeli
+  async handoverServiceDispatch(user: AuthUser, ctx: AuditContext, id: string, dto: HandoverServiceDispatchDto) {
+    return this.prisma.$transaction(async (tx) => {
+      const dispatch = await tx.serviceDispatch.findUnique({
+        where: { id },
+        include: { items: true },
+      });
+      if (!dispatch) throw new NotFoundException('Sevk formu bulunamadı');
+      if (dispatch.status !== 'PREPARED') {
+        throw new BadRequestException(`Sevk formu şirket içi teslim için uygun durumda değil (${dispatch.status})`);
+      }
+
+      const carrierId = dto.carrierId || dispatch.carrierId;
+      const warehouseManagerId = dto.warehouseManagerId || dispatch.warehouseManagerId || user.id;
+
+      await tx.serviceDispatch.update({
+        where: { id },
+        data: {
+          status: 'IN_TRANSIT',
+          internalHandoverAt: new Date(),
+          carrierId,
+          warehouseManagerId,
+          notes: dto.notes?.trim() ? `${dispatch.notes ? dispatch.notes + ' | ' : ''}${dto.notes.trim()}` : dispatch.notes,
+        },
+      });
+
+      for (const item of dispatch.items) {
+        await this.event(tx, {
+          actorId: user.id,
+          eventType: 'SERVICE_DISPATCH_HANDOVER',
+          unitId: item.unitId,
+          serviceDispatchId: dispatch.id,
+          note: 'Şirket içi teslim onaylandı -> Servis personeli araca yükledi',
+        });
+      }
+
+      await this.audit.log(
+        ctx,
+        'DISPATCH_HANDOVER',
+        'ServiceDispatch',
+        id,
+        { status: dispatch.status },
+        { status: 'IN_TRANSIT' },
+        tx,
+      );
+
+      return this.getServiceDispatch(id, tx);
+    });
+  }
+
+  // Yetkili Servise Fiziki Teslimat Onayı: Servis Personeli -> Yetkili Servis Personeli
+  async deliverServiceDispatch(user: AuthUser, ctx: AuditContext, id: string, dto: DeliverServiceDispatchDto) {
+    return this.prisma.$transaction(async (tx) => {
+      const dispatch = await tx.serviceDispatch.findUnique({
+        where: { id },
+        include: {
+          vendor: true,
+          items: { include: { unit: true } },
+        },
+      });
+      if (!dispatch) throw new NotFoundException('Sevk formu bulunamadı');
+      if (dispatch.status !== 'IN_TRANSIT' && dispatch.status !== 'PREPARED') {
+        throw new BadRequestException(`Sevk formu yetkili servise teslimat için uygun durumda değil (${dispatch.status})`);
+      }
+
+      const extLoc = await tx.location.findFirst({ where: { type: 'EXTERNAL_SERVICE', isActive: true } });
+
+      await tx.serviceDispatch.update({
+        where: { id },
+        data: {
+          status: 'DELIVERED',
+          deliveredAt: new Date(),
+          deliveredToPerson: dto.deliveredToPerson.trim(),
+          notes: dto.notes?.trim() ? `${dispatch.notes ? dispatch.notes + ' | ' : ''}${dto.notes.trim()}` : dispatch.notes,
+        },
+      });
+
+      for (const item of dispatch.items) {
+        const u = item.unit;
+        const nextLocId = extLoc ? extLoc.id : u.locationId;
+
+        await tx.unit.update({
+          where: { id: u.id },
+          data: {
+            status: 'EXTERNAL_SERVICE',
+            locationId: nextLocId,
+          },
+        });
+
+        await tx.stockMovement.create({
+          data: {
+            unitId: u.id,
+            type: 'TRANSFER',
+            fromLocationId: u.locationId,
+            toLocationId: nextLocId,
+            userId: user.id,
+            refType: 'SERVICE_DISPATCH',
+            refId: dispatch.id,
+            note: `Yetkili servise teslim edildi (${dispatch.vendor.name} · Teslim Alan: ${dto.deliveredToPerson})`,
+          },
+        });
+
+        await this.event(tx, {
+          actorId: user.id,
+          eventType: 'SERVICE_DISPATCH_DELIVERED',
+          unitId: u.id,
+          serviceDispatchId: dispatch.id,
+          note: `Yetkili servise (${dispatch.vendor.name}) teslim edildi. İmzalı Teslim Alan: ${dto.deliveredToPerson}`,
+        });
+      }
+
+      await this.audit.log(
+        ctx,
+        'DISPATCH_DELIVER',
+        'ServiceDispatch',
+        id,
+        { status: dispatch.status },
+        { status: 'DELIVERED', deliveredToPerson: dto.deliveredToPerson },
+        tx,
+      );
+
+      return this.getServiceDispatch(id, tx);
+    });
+  }
+
+  // Yetkili Servisten Geri Gelen Ürünün Depoya Kabulü -> KK'ya Yönlendirilir
+  async returnServiceUnit(user: AuthUser, ctx: AuditContext, dto: ReturnServiceUnitDto) {
+    return this.prisma.$transaction(async (tx) => {
+      const unit = await tx.unit.findUnique({
+        where: { id: dto.unitId },
+        include: {
+          serviceTickets: {
+            where: { status: { in: ['OPEN', 'IN_PROGRESS', 'AWAITING_PART', 'EXTERNAL_WAIT'] } },
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+          },
+          serviceDispatchItems: {
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            include: { dispatch: true },
+          },
+        },
+      });
+      if (!unit) throw new NotFoundException('Ürün bulunamadı');
+
+      const ticket = unit.serviceTickets[0];
+      const dispatchItem = unit.serviceDispatchItems[0];
+      const stgLoc = await tx.location.findFirst({ where: { type: 'STAGING', isActive: true } });
+
+      // Servisten dönen ürün tekrar kalite kontrol muayenesine gitmelidir
+      const nextLocId = stgLoc ? stgLoc.id : unit.locationId;
+      await tx.unit.update({
+        where: { id: unit.id },
+        data: {
+          status: 'QC_PENDING',
+          locationId: nextLocId,
+        },
+      });
+
+      if (ticket) {
+        await tx.serviceTicket.update({
+          where: { id: ticket.id },
+          data: {
+            status: dto.isResolved === false ? 'AWAITING_PART' : 'RESOLVED',
+            resolutionNotes:
+              dto.resolutionNotes?.trim() ||
+              'Yetkili servisten depoya geri teslim alındı -> KK yeniden muayene bekliyor',
+            closedAt: dto.isResolved === false ? null : new Date(),
+          },
+        });
+      }
+
+      await tx.stockMovement.create({
+        data: {
+          unitId: unit.id,
+          type: 'TRANSFER',
+          fromLocationId: unit.locationId,
+          toLocationId: nextLocId,
+          userId: user.id,
+          refType: 'SERVICE_RETURN',
+          refId: ticket?.id ?? dispatchItem?.dispatchId ?? null,
+          note: `Yetkili servisten depoya döndü -> KK Alanına alındı (${dto.resolutionNotes || 'Tamir/Tedarik tamamlandı'})`,
+        },
+      });
+
+      await this.event(tx, {
+        actorId: user.id,
+        eventType: 'SERVICE_UNIT_RETURNED',
+        unitId: unit.id,
+        serviceDispatchId: dispatchItem?.dispatchId ?? null,
+        note: 'Yetkili servisten depoya döndü -> Tekrar KK Giriş bekliyor',
+      });
+
+      if (dispatchItem?.dispatchId) {
+        const remainingItems = await tx.serviceDispatchItem.count({
+          where: {
+            dispatchId: dispatchItem.dispatchId,
+            unit: { status: 'EXTERNAL_SERVICE' },
+          },
+        });
+        if (remainingItems === 0) {
+          await tx.serviceDispatch.update({
+            where: { id: dispatchItem.dispatchId },
+            data: { status: 'COMPLETED' },
+          });
+        }
+      }
+
+      await this.audit.log(
+        ctx,
+        'SERVICE_RETURN',
+        'Unit',
+        unit.id,
+        { status: unit.status },
+        { status: 'QC_PENDING' },
+        tx,
+      );
+
+      return {
+        unitId: unit.id,
+        erpSerial: unit.erpSerial.trim(),
+        status: 'QC_PENDING',
+        locationCode: stgLoc?.code ?? '-',
+        message: 'Ürün yetkili servisten depoya kabul edildi ve KK yeniden muayene kuyruğuna alındı',
+      };
+    });
+  }
+
+  // ── 6. Kalite Kontrol Ürün Talepleri (KK Yöneticisi -> Depo Yöneticisi) ──
+
+  /** Talebin ilişkili olduğu Alternatif Kod Grubu varsa gruptaki tüm varyant ID'lerini döndürür. */
+  private async resolveRequestGroupVariantIds(
+    db: any,
+    r: { variantId?: string | null; productId?: string | null; barcodeCode?: string | null },
+  ): Promise<string[] | null> {
+    if (!db?.variant?.findMany) return null;
+
+    if (r.variantId && typeof db.variant.findUnique === 'function') {
+      const v = await db.variant.findUnique({
+        where: { id: r.variantId },
+        select: { equivalenceGroupId: true },
+      });
+      if (v?.equivalenceGroupId) {
+        const members = await db.variant.findMany({
+          where: { equivalenceGroupId: v.equivalenceGroupId },
+          select: { id: true },
+        });
+        if (members?.length) return members.map((m: { id: string }) => m.id);
+      }
+    }
+
+    if (r.productId) {
+      const pVars = await db.variant.findMany({
+        where: { productId: r.productId },
+        select: { id: true, equivalenceGroupId: true },
+      });
+      const grpId = pVars?.find((x: { equivalenceGroupId?: string | null }) => x.equivalenceGroupId)?.equivalenceGroupId;
+      if (grpId) {
+        const members = await db.variant.findMany({
+          where: { equivalenceGroupId: grpId },
+          select: { id: true },
+        });
+        if (members?.length) return members.map((m: { id: string }) => m.id);
+      }
+    }
+
+    if (r.barcodeCode && typeof db?.productEquivalenceGroup?.findFirst === 'function') {
+      const upper = r.barcodeCode.trim().toUpperCase();
+      if (/^TCH-ALT-\d+$/i.test(upper)) {
+        const g = await db.productEquivalenceGroup.findFirst({
+          where: { altCode: { equals: upper, mode: 'insensitive' }, status: 'ACTIVE' },
+          include: { variants: { select: { id: true } } },
+        });
+        if (g?.variants?.length) return g.variants.map((v: { id: string }) => v.id);
+      }
+    }
+
+    return null;
+  }
+
+  async createRequest(user: AuthUser, ctx: AuditContext, dto: CreateQcRequestDto) {
+    const qty = Math.max(1, Number(dto.requestedQty) || 1);
+    const productName = dto.productName?.trim();
+    if (!productName) {
+      throw new BadRequestException('Ürün adı veya tanımı zorunludur');
+    }
+
+    if (dto.assignedWarehouseUserId) {
+      await this.requireStaffWithAnyPermission(
+        dto.assignedWarehouseUserId,
+        ['warehouse.manage', 'warehouse.handover', 'goods_receipt.write'],
+        'Depo Sorumlusu',
+      );
+    }
+
+    let resolvedVariantId = dto.variantId || null;
+    let resolvedProductId = dto.productId || null;
+    const rawBarcode = dto.barcodeCode?.trim() || null;
+
+    if (!resolvedVariantId && rawBarcode && /^TCH-ALT-\d+$/i.test(rawBarcode) && (this.prisma as any).productEquivalenceGroup?.findFirst) {
+      const g = await this.prisma.productEquivalenceGroup.findFirst({
+        where: { altCode: { equals: rawBarcode.toUpperCase(), mode: 'insensitive' }, status: 'ACTIVE' },
+        include: { variants: { take: 1, select: { id: true, productId: true } } },
+      });
+      if (g?.variants?.[0]) {
+        resolvedVariantId = g.masterVariantId ?? g.variants[0].id;
+        resolvedProductId = g.variants[0].productId;
+      }
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const request = await tx.qcRequest.create({
+        data: {
+          requestNo: makeDocNo('QCR'),
+          status: 'PENDING',
+          requestedById: user.id,
+          assignedWarehouseUserId: dto.assignedWarehouseUserId || null,
+          productId: resolvedProductId,
+          variantId: resolvedVariantId,
+          barcodeCode: rawBarcode,
+          productName,
+          requestedQty: qty,
+          note: dto.note?.trim() || null,
+        },
+        include: {
+          product: true,
+          variant: true,
+        },
+      });
+
+      await this.event(tx, {
+        actorId: user.id,
+        targetUserId: dto.assignedWarehouseUserId || null,
+        eventType: 'QC_REQUEST_CREATED',
+        qcRequestId: request.id,
+        note: `${user.fullName} (${qty} adet) "${productName}" için kalite kontrol talebi oluşturdu`,
+        data: {
+          requestNo: request.requestNo,
+          productName,
+          requestedQty: qty,
+          barcodeCode: dto.barcodeCode,
+        },
+      });
+
+      await this.audit.log(
+        ctx,
+        'QC_REQUEST_CREATE',
+        'QcRequest',
+        request.id,
+        undefined,
+        {
+          requestNo: request.requestNo,
+          productName,
+          requestedQty: qty,
+          assignedWarehouseUserId: dto.assignedWarehouseUserId,
+        },
+        tx,
+      );
+
+      return request;
+    });
+  }
+
+  async listRequests(user: AuthUser, query?: { status?: QcRequestStatus; scope?: 'all' | 'me' }) {
+    const isManager = user.permissions.includes('user.manage') || user.permissions.includes('qc.manage');
+    const scopeMe = query?.scope === 'me' || (!isManager && !user.permissions.includes('warehouse.manage'));
+
+    const where: Prisma.QcRequestWhereInput = {
+      ...(query?.status ? { status: query.status } : {}),
+      ...(scopeMe
+        ? {
+            OR: [
+              { requestedById: user.id },
+              { assignedWarehouseUserId: user.id },
+            ],
+          }
+        : {}),
+    };
+
+    const requests = await this.prisma.qcRequest.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      include: {
+        product: { select: { id: true, name: true, model: true, imageUrl: true } },
+        variant: { select: { id: true, name: true, sku: true } },
+        qcTransfer: { select: { id: true, transferNo: true, status: true } },
+      },
+      take: 100,
+    });
+
+    const userIds = [
+      ...requests.map((r) => r.requestedById),
+      ...requests.map((r) => r.assignedWarehouseUserId),
+      ...requests.map((r) => r.respondedById),
+    ].filter((id): id is string => Boolean(id));
+
+    const usersMap = await this.userNames(userIds);
+
+    const results = await Promise.all(
+      requests.map(async (r) => {
+        let availableCount = 0;
+        const groupVariantIds = await this.resolveRequestGroupVariantIds(this.prisma, r);
+        if (groupVariantIds && groupVariantIds.length > 0) {
+          availableCount = await this.prisma.unit.count({
+            where: {
+              variantId: { in: groupVariantIds },
+              status: { in: ['STAGING', 'SELLABLE', 'SELLABLE_PENDING_PUTAWAY', 'RETURN_QUARANTINE'] },
+              qcTransferItems: { none: { transfer: { status: 'PENDING_ACCEPTANCE' } } },
+            },
+          });
+        } else if (r.variantId) {
+          availableCount = await this.prisma.unit.count({
+            where: {
+              variantId: r.variantId,
+              status: { in: ['STAGING', 'SELLABLE', 'SELLABLE_PENDING_PUTAWAY', 'RETURN_QUARANTINE'] },
+              qcTransferItems: { none: { transfer: { status: 'PENDING_ACCEPTANCE' } } },
+            },
+          });
+        } else if (r.productId) {
+          availableCount = await this.prisma.unit.count({
+            where: {
+              variant: { productId: r.productId },
+              status: { in: ['STAGING', 'SELLABLE', 'SELLABLE_PENDING_PUTAWAY', 'RETURN_QUARANTINE'] },
+              qcTransferItems: { none: { transfer: { status: 'PENDING_ACCEPTANCE' } } },
+            },
+          });
+        } else if (r.barcodeCode) {
+          availableCount = await this.prisma.unit.count({
+            where: {
+              barcodeCode: r.barcodeCode,
+              status: { in: ['STAGING', 'SELLABLE', 'SELLABLE_PENDING_PUTAWAY', 'RETURN_QUARANTINE'] },
+              qcTransferItems: { none: { transfer: { status: 'PENDING_ACCEPTANCE' } } },
+            },
+          });
+        }
+
+        return {
+          ...r,
+          requestedByName: usersMap.get(r.requestedById) ?? 'KK Sorumlusu',
+          assignedWarehouseUserName: r.assignedWarehouseUserId ? usersMap.get(r.assignedWarehouseUserId) ?? null : null,
+          respondedByName: r.respondedById ? usersMap.get(r.respondedById) ?? null : null,
+          availableCount,
+        };
+      }),
+    );
+
+    return results;
+  }
+
+  async getRequestCandidates(requestId: string) {
+    const request = await this.prisma.qcRequest.findUnique({
+      where: { id: requestId },
+    });
+    if (!request) throw new NotFoundException('Kalite kontrol talebi bulunamadı');
+
+    const groupVariantIds = await this.resolveRequestGroupVariantIds(this.prisma, request);
+
+    const whereClause: Prisma.UnitWhereInput = {
+      status: { in: ['STAGING', 'SELLABLE', 'SELLABLE_PENDING_PUTAWAY', 'RETURN_QUARANTINE'] },
+      qcTransferItems: { none: { transfer: { status: 'PENDING_ACCEPTANCE' } } },
+      ...(groupVariantIds && groupVariantIds.length > 0
+        ? { variantId: { in: groupVariantIds } }
+        : request.variantId
+          ? { variantId: request.variantId }
+          : request.productId
+            ? { variant: { productId: request.productId } }
+            : request.barcodeCode
+              ? { barcodeCode: request.barcodeCode }
+              : {}),
+    };
+
+    const units = await this.prisma.unit.findMany({
+      where: whereClause,
+      include: {
+        variant: { include: { product: true } },
+        location: true,
+      },
+      take: 50,
+      orderBy: { createdAt: 'asc' },
+    });
+
+    return {
+      request,
+      availableUnits: units.map((u) => ({
+        id: u.id,
+        erpSerial: u.erpSerial.trim(),
+        productName: u.variant?.product?.name ?? request.productName,
+        variantName: u.variant?.name ?? '-',
+        barcodeCode: u.barcodeCode ?? '-',
+        status: u.status,
+        location: u.location ? `${u.location.code} (${u.location.type})` : 'Geçici / Giriş Alanı',
+      })),
+    };
+  }
+
+  async respondRequest(user: AuthUser, ctx: AuditContext, requestId: string, dto: RespondQcRequestDto) {
+    return this.prisma.$transaction(async (tx) => {
+      const request = await tx.qcRequest.findUnique({
+        where: { id: requestId },
+      });
+      if (!request) throw new NotFoundException('Talep bulunamadı');
+      if (request.status !== 'PENDING') {
+        throw new BadRequestException(`Bu talep zaten "${request.status}" durumunda`);
+      }
+
+      const now = new Date();
+
+      if (dto.decision === 'NOT_AVAILABLE') {
+        const updated = await tx.qcRequest.update({
+          where: { id: requestId },
+          data: {
+            status: 'NOT_AVAILABLE',
+            responseNote: dto.responseNote?.trim() || 'Depo stoğunda uygun ürün bulunamadı.',
+            respondedById: user.id,
+            respondedAt: now,
+            dismissedByRequester: false,
+          },
+        });
+
+        await this.event(tx, {
+          actorId: user.id,
+          targetUserId: request.requestedById,
+          eventType: 'QC_REQUEST_NOT_AVAILABLE',
+          qcRequestId: request.id,
+          note: `${user.fullName} talep edilen ürünün depoda olmadığını bildirdi: ${updated.responseNote}`,
+          data: { requestNo: request.requestNo, productName: request.productName },
+        });
+
+        await this.audit.log(
+          ctx,
+          'QC_REQUEST_RESPOND',
+          'QcRequest',
+          request.id,
+          { status: request.status },
+          { status: 'NOT_AVAILABLE', responseNote: updated.responseNote },
+          tx,
+        );
+
+        return {
+          request: updated,
+          transfer: null,
+          message: 'Ürünün depoda olmadığı bildirimi KK yöneticisine iletildi.',
+        };
+      }
+
+      // decision === 'ACCEPT'
+      let targetUnitIds: string[] = [];
+
+      if (dto.unitIds && dto.unitIds.length > 0) {
+        targetUnitIds = [...new Set(dto.unitIds)];
+        const units = await tx.unit.findMany({
+          where: { id: { in: targetUnitIds } },
+          include: {
+            qcTransferItems: {
+              where: { transfer: { status: 'PENDING_ACCEPTANCE' } },
+            },
+          },
+        });
+        if (units.length !== targetUnitIds.length) {
+          throw new NotFoundException('Seçilen cihazlardan bazıları bulunamadı');
+        }
+        for (const u of units) {
+          if (!canHandoverToQc(u.status)) {
+            throw new BadRequestException(`${u.erpSerial.trim()} teslim fişine eklenemez (Durum: ${u.status})`);
+          }
+          if (u.qcTransferItems.length > 0) {
+            throw new BadRequestException(`${u.erpSerial.trim()} zaten başka bir onay bekleyen fişte yer alıyor`);
+          }
+        }
+      } else {
+        const groupVariantIds = await this.resolveRequestGroupVariantIds(tx, request);
+        const whereClause: Prisma.UnitWhereInput = {
+          status: { in: ['STAGING', 'SELLABLE', 'SELLABLE_PENDING_PUTAWAY', 'RETURN_QUARANTINE'] },
+          qcTransferItems: { none: { transfer: { status: 'PENDING_ACCEPTANCE' } } },
+          ...(groupVariantIds && groupVariantIds.length > 0
+            ? { variantId: { in: groupVariantIds } }
+            : request.variantId
+              ? { variantId: request.variantId }
+              : request.productId
+                ? { variant: { productId: request.productId } }
+                : request.barcodeCode
+                  ? { barcodeCode: request.barcodeCode }
+                  : {}),
+        };
+
+        const matchingUnits = await tx.unit.findMany({
+          where: whereClause,
+          take: request.requestedQty,
+          orderBy: { createdAt: 'asc' },
+        });
+
+        if (matchingUnits.length === 0) {
+          throw new BadRequestException(
+            'Depoda bu ürüne ait uygun birim bulunamadı. Lütfen "Depoda Ürün Yok" seçeneğini kullanın.',
+          );
+        }
+
+        targetUnitIds = matchingUnits.map((u) => u.id);
+      }
+
+      const transfer = await tx.qcTransfer.create({
+        data: {
+          transferNo: makeDocNo('KKG'),
+          status: 'PENDING_ACCEPTANCE',
+          handedOverById: user.id,
+          handedOverToId: request.requestedById,
+          note: dto.responseNote?.trim() || `KK Talebi (${request.requestNo}) karşılığı depodan teslim edildi`,
+          items: {
+            create: targetUnitIds.map((unitId) => ({ unitId })),
+          },
+        },
+        include: { items: true },
+      });
+
+      const updated = await tx.qcRequest.update({
+        where: { id: requestId },
+        data: {
+          status: 'ACCEPTED',
+          qcTransferId: transfer.id,
+          responseNote: dto.responseNote?.trim() || `${targetUnitIds.length} adet cihaz KK'ya teslim fişine aktarıldı`,
+          respondedById: user.id,
+          respondedAt: now,
+        },
+      });
+
+      await this.event(tx, {
+        actorId: user.id,
+        targetUserId: request.requestedById,
+        eventType: 'QC_REQUEST_ACCEPTED',
+        qcRequestId: request.id,
+        qcTransferId: transfer.id,
+        note: `${user.fullName} talebi kabul etti ve ${transfer.transferNo} nolu KK teslim fişini oluşturdu (${targetUnitIds.length} adet)`,
+        data: { requestNo: request.requestNo, transferNo: transfer.transferNo, unitCount: targetUnitIds.length },
+      });
+
+      await this.audit.log(
+        ctx,
+        'QC_REQUEST_RESPOND',
+        'QcRequest',
+        request.id,
+        { status: request.status },
+        { status: 'ACCEPTED', qcTransferId: transfer.id, unitCount: targetUnitIds.length },
+        tx,
+      );
+
+      return {
+        request: updated,
+        transfer,
+        message: `${targetUnitIds.length} adet ürün seçildi ve ${transfer.transferNo} teslim fişi oluşturuldu.`,
+      };
+    });
+  }
+
+  async dismissRequestAlert(user: AuthUser, ctx: AuditContext, requestId: string) {
+    const request = await this.prisma.qcRequest.findUnique({ where: { id: requestId } });
+    if (!request) throw new NotFoundException('Talep bulunamadı');
+    const updated = await this.prisma.qcRequest.update({
+      where: { id: requestId },
+      data: { dismissedByRequester: true },
+    });
+    return updated;
+  }
+
+  async cancelRequest(user: AuthUser, ctx: AuditContext, requestId: string) {
+    const request = await this.prisma.qcRequest.findUnique({ where: { id: requestId } });
+    if (!request) throw new NotFoundException('Talep bulunamadı');
+    if (request.status !== 'PENDING') {
+      throw new BadRequestException('Yalnızca onay bekleyen talepler iptal edilebilir');
+    }
+    const updated = await this.prisma.qcRequest.update({
+      where: { id: requestId },
+      data: { status: 'CANCELLED' },
+    });
+    return updated;
+  }
+}

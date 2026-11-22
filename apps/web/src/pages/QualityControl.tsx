@@ -1,0 +1,2527 @@
+import { FormEvent, Fragment, useEffect, useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { api } from '../api';
+import { Me } from '../App';
+import { useTabItem } from '../context/TabContext';
+import { CategoryPath } from '../components/CategoryPath';
+import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
+import { QcCardModal } from '../components/QcCardModal';
+import {
+  PersonRef,
+  QC_GRADES,
+  QC_RELEASE_DECISION_TR,
+  QC_RELEASE_STATUS_TR,
+  QC_TRANSFER_STATUS_TR,
+  UNIT_STATUS_TR,
+} from '../types';
+
+interface StaffMember {
+  id: string;
+  fullName: string;
+  roles: string[];
+}
+
+interface CandidateUnit {
+  id: string;
+  erpSerial: string;
+  barcodeCode: string | null;
+  status: string;
+  goodsReceivedAt: string | null;
+  createdAt: string;
+  categoryPath?: string[];
+  location: { id: string; code: string; warehouse: { name: string; code: string | null } } | null;
+  variant: {
+    sku: string;
+    product: { id: string; name: string; model: string | null };
+    barcodes: { code: string }[];
+  };
+}
+
+interface TransferGroupedRow {
+  barcodeCode: string;
+  productId: string;
+  productName: string;
+  categoryGroup: string;
+  totalQty: number;
+  releasedQty: number;
+  remainingQty: number;
+  lastReleasedAt: string | null;
+  lastReleasedBy: PersonRef | null;
+  lastReceivedBy: PersonRef | null;
+}
+
+interface TransferItemRow {
+  id: string;
+  unitId: string;
+  erpSerial: string;
+  barcodeCode: string;
+  productId: string;
+  productName: string;
+  categoryPath: string[];
+  unitStatus: string;
+  qcGrade: string | null;
+  qcNotes: string | null;
+  qcStartedAt: string | null;
+  qcStartedBy: PersonRef | null;
+  qcCompletedAt: string | null;
+  qcCompletedBy: PersonRef | null;
+  release: {
+    releaseId: string;
+    releaseNo: string;
+    status: string;
+    decision: string;
+    releasedAt: string;
+    acceptedAt: string | null;
+    releasedBy: PersonRef | null;
+    receivedBy: PersonRef | null;
+  } | null;
+}
+
+interface QcTransferRow {
+  id: string;
+  transferNo: string;
+  status: string;
+  handedOverAt: string;
+  acceptedAt: string | null;
+  note: string | null;
+  handedOverBy: PersonRef | null;
+  handedOverTo: PersonRef | null;
+  acceptedBy: PersonRef | null;
+  counts: {
+    total: number;
+    released: number;
+    remaining: number;
+    pendingRelease: number;
+    qcPending: number;
+    qcInProgress: number;
+    awaitingRelease: number;
+  };
+  groupedRows: TransferGroupedRow[];
+  items: TransferItemRow[];
+}
+
+interface QueueUnit {
+  id: string;
+  erpSerial: string;
+  barcodeCode: string | null;
+  status: string;
+  qcGrade: string | null;
+  qcNotes: string | null;
+  qcStartedAt: string | null;
+  qcCompletedAt: string | null;
+  qcStartedBy: PersonRef | null;
+  qcCompletedBy: PersonRef | null;
+  inspectorName?: string | null;
+  createdAt: string;
+  categoryPath?: string[];
+  latestTransfer?: {
+    id: string;
+    transferNo: string;
+    acceptedAt: string | null;
+    handedOverByName?: string | null;
+    acceptedByName?: string | null;
+  } | null;
+  pendingRelease?: {
+    id: string;
+    releaseNo: string;
+    releasedByName?: string | null;
+    receivedByName?: string | null;
+  } | null;
+  location: { id: string; code: string; warehouse: { name: string; code: string | null } } | null;
+  variant: {
+    sku: string;
+    product: { id: string; name: string; model: string | null };
+    barcodes: { code: string }[];
+  };
+}
+
+interface QcReleaseItemRow {
+  id: string;
+  unitId: string;
+  erpSerial: string;
+  barcodeCode: string;
+  productId: string;
+  productName: string;
+  categoryPath: string[];
+  grade: string;
+  notes: string | null;
+  decision: string;
+  issueDescription: string | null;
+  externalVendor: string | null;
+  unitStatus: string;
+  transferNo: string | null;
+}
+
+interface QcReleaseRow {
+  id: string;
+  releaseNo: string;
+  status: string;
+  releasedAt: string;
+  acceptedAt: string | null;
+  note: string | null;
+  releasedBy: PersonRef | null;
+  receivedBy: PersonRef | null;
+  acceptedBy: PersonRef | null;
+  itemCount: number;
+  items: QcReleaseItemRow[];
+}
+
+interface InspectionRow {
+  id: string;
+  grade: string | null;
+  notes: string | null;
+  startedAt: string;
+  completedAt: string | null;
+  isCorrection: boolean;
+  correctionReason: string | null;
+  inspectorName: string;
+  transfer?: {
+    transferNo: string;
+    handedOverByName?: string | null;
+    acceptedByName?: string | null;
+    acceptedAt?: string | null;
+  } | null;
+  release?: {
+    releaseNo: string;
+    releasedByName?: string | null;
+    acceptedByName?: string | null;
+    acceptedAt?: string | null;
+  } | null;
+  unit: {
+    id: string;
+    erpSerial: string;
+    barcodeCode: string | null;
+    variant: {
+      sku: string;
+      product: { id: string; name: string };
+      barcodes: { code: string }[];
+    };
+  };
+}
+
+interface CompleteRes {
+  unit: QueueUnit;
+  relabelRequired: boolean;
+  labelPayload: PrintableLabel;
+}
+
+function fmt(iso?: string | null) {
+  if (!iso) return '—';
+  return new Date(iso).toLocaleString('tr-TR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function playBeep(ok: boolean) {
+  try {
+    const AudioCtx =
+      window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = ok ? 'sine' : 'square';
+    osc.frequency.value = ok ? 1200 : 320;
+    gain.gain.value = 0.08;
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + (ok ? 0.08 : 0.18));
+  } catch {
+    // sessiz geç
+  }
+}
+
+interface QcRequestItem {
+  id: string;
+  requestNo: string;
+  status: 'PENDING' | 'ACCEPTED' | 'NOT_AVAILABLE' | 'CANCELLED';
+  requestedById: string;
+  requestedByName: string;
+  assignedWarehouseUserId: string | null;
+  assignedWarehouseUserName: string | null;
+  productId: string | null;
+  variantId: string | null;
+  barcodeCode: string | null;
+  productName: string;
+  requestedQty: number;
+  note: string | null;
+  responseNote: string | null;
+  qcTransferId: string | null;
+  respondedById: string | null;
+  respondedByName: string | null;
+  respondedAt: string | null;
+  dismissedByRequester: boolean;
+  availableCount: number;
+  createdAt: string;
+  updatedAt: string;
+  product?: { id: string; name: string; model: string | null; imageUrl: string | null } | null;
+  variant?: { id: string; name: string; sku: string } | null;
+  qcTransfer?: { id: string; transferNo: string; status: string } | null;
+}
+
+type TabKey = 'handover' | 'requests' | 'inspect' | 'release' | 'history';
+
+export function QualityControl({ me }: { me: Me }) {
+  const qc = useQueryClient();
+  const { isActive } = useTabItem();
+  const perms = new Set(me.permissions);
+  const canHandover = perms.has('warehouse.handover') || perms.has('user.manage');
+  const canWriteQc = perms.has('qc.write') || perms.has('user.manage');
+  const canManageQc = perms.has('qc.manage') || perms.has('user.manage');
+
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlTab = searchParams.get('tab') as TabKey | null;
+
+  const defaultTab: TabKey = canWriteQc && !canManageQc && !canHandover ? 'inspect' : canHandover && !canManageQc ? 'handover' : 'inspect';
+  const [tab, setTab] = useState<TabKey>(urlTab && ['handover', 'requests', 'inspect', 'release', 'history'].includes(urlTab) ? urlTab : defaultTab);
+
+  useEffect(() => {
+    if (urlTab && ['handover', 'requests', 'inspect', 'release', 'history'].includes(urlTab)) {
+      setTab(urlTab);
+    }
+  }, [urlTab]);
+
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  const [printLabels, setPrintLabels] = useState<PrintableLabel[] | null>(null);
+  const [selectedCardSerial, setSelectedCardSerial] = useState<string | null>(null);
+
+  // Tab: Ürün Talepleri State
+  const [showNewReqModal, setShowNewReqModal] = useState(false);
+  const [reqSearch, setReqSearch] = useState('');
+  const [reqSearching, setReqSearching] = useState(false);
+  const [reqSearchResults, setReqSearchResults] = useState<any[]>([]);
+  const [reqSelectedProduct, setReqSelectedProduct] = useState<any | null>(null);
+  const [reqProductName, setReqProductName] = useState('');
+  const [reqBarcode, setReqBarcode] = useState('');
+  const [reqQty, setReqQty] = useState(1);
+  const [reqWarehouseUserId, setReqWarehouseUserId] = useState('');
+  const [reqNote, setReqNote] = useState('');
+
+  // Talep Karşılama (Depo Sorumlusu) Modal State
+  const [respondingReq, setRespondingReq] = useState<QcRequestItem | null>(null);
+  const [candUnitsForReq, setCandUnitsForReq] = useState<any[]>([]);
+  const [selectedUnitIdsForReq, setSelectedUnitIdsForReq] = useState<string[]>([]);
+  const [reqResponseNote, setReqResponseNote] = useState('');
+  const [reqLoadingCand, setReqLoadingCand] = useState(false);
+
+  const [reqStatusFilter, setReqStatusFilter] = useState<string>('ALL');
+
+  // Tab 1: Depo → KK Teslim
+  const [handoverSerial, setHandoverSerial] = useState('');
+  const [selectedCandidateIds, setSelectedCandidateIds] = useState<string[]>([]);
+  const [handedOverToId, setHandedOverToId] = useState('');
+  const [transferNote, setTransferNote] = useState('');
+  const [expandedTransferId, setExpandedTransferId] = useState<string | null>(null);
+
+  // Tab 2: KK Elemanı Muayene
+  const [scanSerial, setScanSerial] = useState('');
+  const [activeUnit, setActiveUnit] = useState<QueueUnit | null>(null);
+  const [grade, setGrade] = useState<string>('A');
+  const [notes, setNotes] = useState('');
+
+  // Tab 3: KK Yönetici Düzeltme & Depo Çıkış
+  const [correctingUnit, setCorrectingUnit] = useState<QueueUnit | null>(null);
+  const [corrGrade, setCorrGrade] = useState('A');
+  const [corrNotes, setCorrNotes] = useState('');
+  const [corrReason, setCorrReason] = useState('');
+
+  const [selectedReleaseIds, setSelectedReleaseIds] = useState<string[]>([]);
+  const [releaseScanSerial, setReleaseScanSerial] = useState('');
+  const [releaseDecisions, setReleaseDecisions] = useState<
+    Record<string, { decision: string; issueDescription: string; externalVendor: string }>
+  >({});
+  const [receivedById, setReceivedById] = useState('');
+  const [releaseNote, setReleaseNote] = useState('');
+
+  const [expandedReleaseId, setExpandedReleaseId] = useState<string | null>(null);
+  const [acceptOverrides, setAcceptOverrides] = useState<
+    Record<string, { decision: string; issueDescription: string; externalVendor: string }>
+  >({});
+
+  const candidatesQ = useQuery({
+    queryKey: ['qc-candidates'],
+    queryFn: () => api<CandidateUnit[]>('/qc/transfers/candidates'),
+    enabled: canHandover,
+  });
+
+  const transfersQ = useQuery({
+    queryKey: ['qc-transfers'],
+    queryFn: () => api<QcTransferRow[]>('/qc/transfers'),
+  });
+
+  const queueQ = useQuery({
+    queryKey: ['qc-queue'],
+    queryFn: () => api<QueueUnit[]>('/qc/queue'),
+  });
+
+  const releasesQ = useQuery({
+    queryKey: ['qc-releases'],
+    queryFn: () => api<QcReleaseRow[]>('/qc/releases'),
+  });
+
+  const inspQ = useQuery({
+    queryKey: ['qc-inspections'],
+    queryFn: () => api<InspectionRow[]>('/qc/inspections'),
+    enabled: tab === 'history',
+  });
+
+  const qcManagersQ = useQuery({
+    queryKey: ['staff-qc-manage'],
+    queryFn: () => api<StaffMember[]>('/workflow/staff?permission=qc.manage'),
+    enabled: canHandover,
+  });
+
+  const whManagersQ = useQuery({
+    queryKey: ['staff-wh-handover'],
+    queryFn: () => api<StaffMember[]>('/workflow/staff?permission=warehouse.handover'),
+    enabled: canManageQc || canHandover,
+  });
+
+  const requestsQ = useQuery<QcRequestItem[]>({
+    queryKey: ['qc-requests'],
+    queryFn: () => api<QcRequestItem[]>('/qc/requests'),
+    refetchInterval: isActive ? 15_000 : false,
+  });
+
+  const invalidateAll = () => {
+    qc.invalidateQueries({ queryKey: ['qc-candidates'] });
+    qc.invalidateQueries({ queryKey: ['qc-transfers'] });
+    qc.invalidateQueries({ queryKey: ['qc-queue'] });
+    qc.invalidateQueries({ queryKey: ['qc-releases'] });
+    qc.invalidateQueries({ queryKey: ['qc-requests'] });
+    qc.invalidateQueries({ queryKey: ['qc-inspections'] });
+    qc.invalidateQueries({ queryKey: ['qc-putaway'] });
+    qc.invalidateQueries({ queryKey: ['my-tasks'] });
+    qc.invalidateQueries({ queryKey: ['units'] });
+    qc.invalidateQueries({ queryKey: ['service-tickets'] });
+  };
+
+  const searchProductsForReq = async (query: string) => {
+    setReqSearch(query);
+    if (!query.trim()) {
+      setReqSearchResults([]);
+      return;
+    }
+    setReqSearching(true);
+    try {
+      const res = await api<{ items: any[] }>(`/catalog/products?search=${encodeURIComponent(query.trim())}&limit=8`);
+      setReqSearchResults(res.items ?? []);
+    } catch {
+      setReqSearchResults([]);
+    } finally {
+      setReqSearching(false);
+    }
+  };
+
+  const handleCreateRequest = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!reqProductName.trim()) {
+      setError('Lütfen talep edilecek ürün adını belirtin');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      await api('/qc/requests', {
+        method: 'POST',
+        body: JSON.stringify({
+          productId: reqSelectedProduct?.id || undefined,
+          variantId: reqSelectedProduct?.variants?.[0]?.id || undefined,
+          barcodeCode: reqBarcode.trim() || undefined,
+          productName: reqProductName.trim(),
+          requestedQty: Math.max(1, reqQty),
+          assignedWarehouseUserId: reqWarehouseUserId || undefined,
+          note: reqNote.trim() || undefined,
+        }),
+      });
+      setShowNewReqModal(false);
+      setReqSelectedProduct(null);
+      setReqProductName('');
+      setReqBarcode('');
+      setReqQty(1);
+      setReqWarehouseUserId('');
+      setReqNote('');
+      setSuccess('Ürün talebi başarıyla oluşturuldu ve depo yöneticisine iletildi');
+      await requestsQ.refetch();
+      await qc.invalidateQueries({ queryKey: ['my-tasks'] });
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openRespondModal = async (req: QcRequestItem) => {
+    setRespondingReq(req);
+    setReqResponseNote('');
+    setSelectedUnitIdsForReq([]);
+    setReqLoadingCand(true);
+    try {
+      const res = await api<{ availableUnits: any[] }>(`/qc/requests/${req.id}/candidates`);
+      setCandUnitsForReq(res.availableUnits ?? []);
+      if (res.availableUnits && res.availableUnits.length > 0) {
+        setSelectedUnitIdsForReq(res.availableUnits.slice(0, req.requestedQty).map((u) => u.id));
+      }
+    } catch {
+      setCandUnitsForReq([]);
+    } finally {
+      setReqLoadingCand(false);
+    }
+  };
+
+  const handleRespondRequest = async (decision: 'ACCEPT' | 'NOT_AVAILABLE') => {
+    if (!respondingReq) return;
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await api<{ message: string }>(`/qc/requests/${respondingReq.id}/respond`, {
+        method: 'POST',
+        body: JSON.stringify({
+          decision,
+          unitIds: decision === 'ACCEPT' && selectedUnitIdsForReq.length > 0 ? selectedUnitIdsForReq : undefined,
+          responseNote: reqResponseNote.trim() || undefined,
+        }),
+      });
+      setRespondingReq(null);
+      setSuccess(res.message);
+      await requestsQ.refetch();
+      await transfersQ.refetch();
+      await candidatesQ.refetch();
+      await qc.invalidateQueries({ queryKey: ['my-tasks'] });
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDismissReqAlert = async (id: string) => {
+    setBusy(true);
+    setError('');
+    try {
+      await api(`/qc/requests/${id}/dismiss`, { method: 'POST' });
+      await requestsQ.refetch();
+      await qc.invalidateQueries({ queryKey: ['my-tasks'] });
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelReq = async (id: string) => {
+    if (!window.confirm('Bu ürün talebini iptal etmek istediğinize emin misiniz?')) return;
+    setBusy(true);
+    setError('');
+    try {
+      await api(`/qc/requests/${id}/cancel`, { method: 'POST' });
+      await requestsQ.refetch();
+      await qc.invalidateQueries({ queryKey: ['my-tasks'] });
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // ── Tab 1 Handlers ──
+  const addCandidateBySerial = (e: FormEvent) => {
+    e.preventDefault();
+    const clean = handoverSerial.trim();
+    if (!clean) return;
+    setError('');
+    const found = candidatesQ.data?.find((u) => u.erpSerial.trim() === clean);
+    if (!found) {
+      playBeep(false);
+      setError(`İç Kabul deposunda bu ERP seri numarası bulunamadı: ${clean}`);
+      return;
+    }
+    if (selectedCandidateIds.includes(found.id)) {
+      playBeep(false);
+      setError(`${clean} zaten teslim listesinde seçili.`);
+      setHandoverSerial('');
+      return;
+    }
+    playBeep(true);
+    setSelectedCandidateIds((prev) => [found.id, ...prev]);
+    setHandoverSerial('');
+  };
+
+  const toggleCandidate = (id: string) => {
+    setSelectedCandidateIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const submitTransfer = async (e: FormEvent) => {
+    e.preventDefault();
+    if (selectedCandidateIds.length === 0 || !handedOverToId) return;
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await api<{ transferNo: string }>('/qc/transfers', {
+        method: 'POST',
+        body: JSON.stringify({
+          handedOverToId,
+          unitIds: selectedCandidateIds,
+          note: transferNote || undefined,
+        }),
+      });
+      setSelectedCandidateIds([]);
+      setTransferNote('');
+      setSuccess(`${res.transferNo} numaralı KK teslim fişi oluşturuldu. KK Yöneticisinin onayı bekleniyor.`);
+      invalidateAll();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAcceptTransfer = async (t: QcTransferRow) => {
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      await api(`/qc/transfers/${t.id}/accept`, { method: 'POST' });
+      setSuccess(`${t.transferNo} teslim fişi onaylandı. ${t.counts.total} cihaz QC kuyruğuna alındı.`);
+      invalidateAll();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelTransfer = async (t: QcTransferRow) => {
+    setBusy(true);
+    setError('');
+    try {
+      await api(`/qc/transfers/${t.id}/cancel`, { method: 'POST' });
+      setSuccess(`${t.transferNo} teslim fişi iptal edildi.`);
+      invalidateAll();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // ── Tab 2 Handlers (KK Elemanı) ──
+  const startInspection = async (serial: string) => {
+    if (!serial.trim()) return;
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      const unit = await api<QueueUnit>('/qc/scan', {
+        method: 'POST',
+        body: JSON.stringify({ erpSerial: serial.trim() }),
+      });
+      playBeep(true);
+      setActiveUnit(unit);
+      setGrade(unit.qcGrade || 'A');
+      setNotes(unit.qcNotes || '');
+      setScanSerial('');
+      invalidateAll();
+    } catch (err) {
+      playBeep(false);
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleComplete = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!activeUnit) return;
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await api<CompleteRes>(`/qc/units/${activeUnit.id}/complete`, {
+        method: 'POST',
+        body: JSON.stringify({
+          grade,
+          notes: notes || undefined,
+        }),
+      });
+      setActiveUnit(null);
+      setSuccess(
+        `${res.labelPayload.erpSerial} (${res.labelPayload.productName}) için Derece ${grade} kaydedildi. KK Yöneticisi çıkış onayı bekliyor.`,
+      );
+      invalidateAll();
+      setPrintLabels([res.labelPayload]);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // ── Tab 3 Handlers (KK Yönetici & Depo Çıkış) ──
+  const openCorrect = (u: QueueUnit) => {
+    setCorrectingUnit(u);
+    setCorrGrade(u.qcGrade || 'A');
+    setCorrNotes(u.qcNotes || '');
+    setCorrReason('');
+    setError('');
+  };
+
+  const submitCorrection = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!correctingUnit) return;
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await api<{ gradeChanged: boolean; labelPayload: PrintableLabel }>(
+        `/qc/units/${correctingUnit.id}/correct`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            grade: corrGrade,
+            notes: corrNotes || undefined,
+            correctionReason: corrReason || undefined,
+          }),
+        },
+      );
+      setCorrectingUnit(null);
+      setSuccess(
+        `${res.labelPayload.erpSerial} için düzeltme kaydı eklendi (Derece: ${corrGrade}). Eski muayene kaydı korundu.`,
+      );
+      invalidateAll();
+      if (res.gradeChanged) {
+        setPrintLabels([res.labelPayload]);
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleReleaseUnit = (id: string) => {
+    setSelectedReleaseIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const getDecision = (unitId: string) =>
+    releaseDecisions[unitId] ?? { decision: 'PUTAWAY', issueDescription: '', externalVendor: '' };
+
+  const setDecisionField = (
+    unitId: string,
+    patch: Partial<{ decision: string; issueDescription: string; externalVendor: string }>,
+  ) => {
+    setReleaseDecisions((prev) => ({
+      ...prev,
+      [unitId]: { ...getDecision(unitId), ...patch },
+    }));
+  };
+
+  const submitRelease = async (e: FormEvent) => {
+    e.preventDefault();
+    if (selectedReleaseIds.length === 0 || !receivedById) return;
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await api<{ releaseNo: string }>('/qc/releases', {
+        method: 'POST',
+        body: JSON.stringify({
+          receivedById,
+          note: releaseNote || undefined,
+          items: selectedReleaseIds.map((unitId) => {
+            const d = getDecision(unitId);
+            return {
+              unitId,
+              decision: d.decision,
+              issueDescription: d.issueDescription || undefined,
+              externalVendor: d.externalVendor || undefined,
+            };
+          }),
+        }),
+      });
+      setSelectedReleaseIds([]);
+      setReleaseNote('');
+      setSuccess(`${res.releaseNo} numaralı çıkış fişi oluşturuldu. Depo Yöneticisinin onayı bekleniyor.`);
+      invalidateAll();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const addReleaseBySerial = (e: FormEvent) => {
+    e.preventDefault();
+    const clean = releaseScanSerial.trim().toUpperCase();
+    if (!clean) return;
+    setError('');
+    setSuccess('');
+
+    const found = releasableUnits.find(
+      (u) =>
+        u.erpSerial.trim().toUpperCase() === clean ||
+        u.barcodeCode?.trim().toUpperCase() === clean ||
+        u.variant.barcodes.some((b) => b.code.trim().toUpperCase() === clean),
+    );
+
+    if (!found) {
+      playBeep(false);
+      setError(`Çıkış bekleyen cihazlar arasında bu seri/barkod bulunamadı: "${clean}"`);
+      return;
+    }
+
+    playBeep(true);
+    if (!selectedReleaseIds.includes(found.id)) {
+      setSelectedReleaseIds((prev) => [found.id, ...prev]);
+      setSuccess(`✓ ${found.erpSerial} (${found.variant.product.name}) çıkış fişi listesine eklendi.`);
+    } else {
+      setSuccess(`ℹ️ ${found.erpSerial} zaten seçili.`);
+    }
+    setReleaseScanSerial('');
+  };
+
+  const printSelectedReleaseLabels = () => {
+    const unitsToPrint = awaitingReleaseQueue.filter((u) => selectedReleaseIds.includes(u.id));
+    if (unitsToPrint.length === 0) return;
+    setPrintLabels(
+      unitsToPrint.map((u) => ({
+        unitId: u.id,
+        erpSerial: u.erpSerial,
+        barcodeCode: u.barcodeCode ?? u.variant.barcodes[0]?.code ?? u.variant.sku,
+        productName: u.variant.product.name,
+        grade: u.qcGrade ?? undefined,
+      })),
+    );
+  };
+
+  const handleAcceptRelease = async (rel: QcReleaseRow) => {
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      const decisions = rel.items
+        .filter((i) => acceptOverrides[i.unitId])
+        .map((i) => ({
+          unitId: i.unitId,
+          decision: acceptOverrides[i.unitId].decision,
+          issueDescription: acceptOverrides[i.unitId].issueDescription || undefined,
+          externalVendor: acceptOverrides[i.unitId].externalVendor || undefined,
+        }));
+      await api(`/qc/releases/${rel.id}/accept`, {
+        method: 'POST',
+        body: JSON.stringify({ decisions: decisions.length > 0 ? decisions : undefined }),
+      });
+      setSuccess(`${rel.releaseNo} çıkış fişi onaylandı. Cihazlar rafa yerleştirme / servis kuyruğuna aktarıldı.`);
+      invalidateAll();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelRelease = async (rel: QcReleaseRow) => {
+    setBusy(true);
+    setError('');
+    try {
+      await api(`/qc/releases/${rel.id}/cancel`, { method: 'POST' });
+      setSuccess(`${rel.releaseNo} çıkış fişi iptal edildi.`);
+      invalidateAll();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const inspectingQueue = useMemo(
+    () => (queueQ.data ?? []).filter((u) => u.status === 'QC_PENDING' || u.status === 'QC_IN_PROGRESS'),
+    [queueQ.data],
+  );
+  const awaitingReleaseQueue = useMemo(
+    () => (queueQ.data ?? []).filter((u) => u.status === 'QC_DONE_AWAITING_RELEASE'),
+    [queueQ.data],
+  );
+  const releasableUnits = useMemo(
+    () => awaitingReleaseQueue.filter((u) => !u.pendingRelease),
+    [awaitingReleaseQueue],
+  );
+
+  const pendingTransfersCount = (transfersQ.data ?? []).filter((t) => t.status === 'PENDING_ACCEPTANCE').length;
+  const pendingReleasesCount = (releasesQ.data ?? []).filter((r) => r.status === 'PENDING_ACCEPTANCE').length;
+  const pendingRequestsCount = (requestsQ.data ?? []).filter((r) => r.status === 'PENDING').length;
+  const notAvailableRequestsCount = (requestsQ.data ?? []).filter(
+    (r) => r.status === 'NOT_AVAILABLE' && !r.dismissedByRequester,
+  ).length;
+
+  return (
+    <>
+      <div className="page-header">
+        <div>
+          <h1>Kalite Kontrol (QC) &amp; Teslim Zinciri</h1>
+          <p className="page-subtitle">
+            Depo Yöneticisi → KK Yöneticisi teslim fişi, KK elemanı ERP seri okutarak teslim alma saati + kalite derecesi &amp; yorum etiketi, kısmi/tam depo çıkışı.
+          </p>
+        </div>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <Link to="/depolar">
+            <button>Depolar &amp; Rafa Yerleştir →</button>
+          </Link>
+          <Link to="/teknik-servis">
+            <button>Teknik Servis</button>
+          </Link>
+        </div>
+      </div>
+
+      {/* Sekme Çubuğu */}
+      <div className="card" style={{ padding: '10px 14px', marginBottom: 16 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className={tab === 'handover' ? 'primary' : ''} onClick={() => setTab('handover')}>
+            1. Depo → KK Teslim (Giriş)
+            {pendingTransfersCount > 0 && <span className="nav-badge" style={{ marginLeft: 6 }}>{pendingTransfersCount}</span>}
+          </button>
+          <button className={tab === 'inspect' ? 'primary' : ''} onClick={() => setTab('inspect')}>
+            2. KK Muayene (Eleman)
+            {inspectingQueue.length > 0 && <span className="nav-badge" style={{ marginLeft: 6 }}>{inspectingQueue.length}</span>}
+          </button>
+          <button className={tab === 'release' ? 'primary' : ''} onClick={() => setTab('release')}>
+            3. KK Yönetici &amp; Depoya Çıkış
+            {awaitingReleaseQueue.length + pendingReleasesCount > 0 && (
+              <span className="nav-badge" style={{ marginLeft: 6 }}>{awaitingReleaseQueue.length + pendingReleasesCount}</span>
+            )}
+          </button>
+          <button className={tab === 'history' ? 'primary' : ''} onClick={() => setTab('history')}>
+            4. Muayene Geçmişi
+          </button>
+          <button className={tab === 'requests' ? 'primary' : ''} onClick={() => setTab('requests')}>
+            5. 📦 Depo Ürün Talepleri (KK ↔ Depo)
+            {pendingRequestsCount + notAvailableRequestsCount > 0 && (
+              <span
+                className="nav-badge"
+                style={{
+                  marginLeft: 6,
+                  backgroundColor: notAvailableRequestsCount > 0 ? '#ef4444' : undefined,
+                  color: '#fff',
+                }}
+              >
+                {pendingRequestsCount + notAvailableRequestsCount}
+              </span>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {error && <div className="error">{error}</div>}
+      {success && <div className="success">{success}</div>}
+
+      {/* ═══════════════ TAB 1: DEPO -> KK TESLİM (GİRİŞ) ═══════════════ */}
+      {tab === 'handover' && (
+        <>
+          {canHandover && (
+            <div className="card flush">
+              <div className="card-header">
+                <h2>Depo Yöneticisi → KK Yöneticisi Teslim Fişi Oluştur</h2>
+                <span className="badge neutral">{selectedCandidateIds.length} cihaz seçili</span>
+              </div>
+              <div style={{ padding: '16px 20px' }}>
+                <form onSubmit={addCandidateBySerial} className="toolbar" style={{ marginBottom: 14 }}>
+                  <input
+                    placeholder="ERP Seri No okutarak teslim listesine ekle (ör. 1000000001)…"
+                    value={handoverSerial}
+                    onChange={(e) => setHandoverSerial(e.target.value)}
+                    style={{ flex: 1, fontSize: 14, padding: '8px 12px' }}
+                  />
+                  <button type="submit" disabled={!handoverSerial.trim()}>
+                    Listeye Ekle
+                  </button>
+                </form>
+
+                <form onSubmit={submitTransfer} className="row" style={{ alignItems: 'flex-end', marginBottom: 14 }}>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Teslim Alan (KK Yöneticisi) *</label>
+                    <select value={handedOverToId} onChange={(e) => setHandedOverToId(e.target.value)} required>
+                      <option value="">KK Yöneticisi seçin…</option>
+                      {qcManagersQ.data?.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.fullName} ({s.roles.join(', ')})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Teslim Notu (Opsiyonel)</label>
+                    <input
+                      value={transferNote}
+                      onChange={(e) => setTransferNote(e.target.value)}
+                      placeholder="Örn. PC grubu günlük KK teslimi…"
+                    />
+                  </div>
+                  <div>
+                    <button
+                      className="primary"
+                      disabled={busy || selectedCandidateIds.length === 0 || !handedOverToId}
+                    >
+                      KK Yöneticisine Teslim Et ({selectedCandidateIds.length})
+                    </button>
+                  </div>
+                </form>
+
+                <div style={{ maxHeight: 280, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 8 }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th style={{ width: 34 }}>
+                          <input
+                            type="checkbox"
+                            checked={
+                              (candidatesQ.data?.length ?? 0) > 0 &&
+                              selectedCandidateIds.length === (candidatesQ.data?.length ?? 0)
+                            }
+                            onChange={(e) =>
+                              setSelectedCandidateIds(
+                                e.target.checked ? (candidatesQ.data ?? []).map((u) => u.id) : [],
+                              )
+                            }
+                          />
+                        </th>
+                        <th>ERP Seri</th>
+                        <th>Ürün &amp; Kategori</th>
+                        <th>Barkod</th>
+                        <th>Konum</th>
+                        <th>İç Kabul Saati</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {candidatesQ.data?.map((u) => (
+                        <tr key={u.id}>
+                          <td>
+                            <input
+                              type="checkbox"
+                              checked={selectedCandidateIds.includes(u.id)}
+                              onChange={() => toggleCandidate(u.id)}
+                            />
+                          </td>
+                          <td><span className="code-pill">{u.erpSerial}</span></td>
+                          <td>
+                            <Link to={`/urunler/${u.variant.product.id}`}>{u.variant.product.name}</Link>
+                            {u.categoryPath && u.categoryPath.length > 0 && (
+                              <CategoryPath categoryPath={u.categoryPath} style={{ marginTop: 2 }} />
+                            )}
+                          </td>
+                          <td><span className="code-pill">{u.barcodeCode ?? u.variant.barcodes[0]?.code ?? u.variant.sku}</span></td>
+                          <td>{u.location ? `${u.location.warehouse.code ?? u.location.warehouse.name} / ${u.location.code}` : '—'}</td>
+                          <td className="muted" style={{ fontSize: 12 }}>{fmt(u.goodsReceivedAt ?? u.createdAt)}</td>
+                        </tr>
+                      ))}
+                      {!candidatesQ.isLoading && (candidatesQ.data?.length ?? 0) === 0 && (
+                        <tr>
+                          <td colSpan={6} className="muted">
+                            Teslime hazır cihaz yok (İç Kabul Deposunda bekleyen cihaz bulunmuyor).
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Teslim Fişleri Defteri (Google Sheets Kalite Kontrol Ürün Giriş-Çıkış eşleniği) */}
+          <div className="card flush">
+            <div className="card-header">
+              <h2>Kalite Kontrol Ürün Giriş-Çıkış Fişleri</h2>
+              <span className="muted" style={{ fontSize: 12.5 }}>
+                Her fişin Teslim Adet / Çıkış Yapılan / KALAN özeti ve seri bazlı detayı
+              </span>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th>Fiş No</th>
+                  <th>Teslim Tarihi &amp; Saati</th>
+                  <th>Teslim Eden</th>
+                  <th>Teslim Alan</th>
+                  <th>Durum</th>
+                  <th>Adet</th>
+                  <th>Teslim Adet (Çıkan)</th>
+                  <th>KALAN</th>
+                  <th>İşlem</th>
+                </tr>
+              </thead>
+              <tbody>
+                {transfersQ.data?.map((t) => {
+                  const isExpanded = expandedTransferId === t.id;
+                  return (
+                    <Fragment key={t.id}>
+                      <tr>
+                        <td><span className="code-pill">{t.transferNo}</span></td>
+                        <td className="muted" style={{ fontSize: 12.5 }}>{fmt(t.handedOverAt)}</td>
+                        <td><strong>{t.handedOverBy?.name ?? '—'}</strong></td>
+                        <td><strong>{t.handedOverTo?.name ?? '—'}</strong></td>
+                        <td>
+                          <span
+                            className={`badge ${
+                              t.status === 'ACCEPTED' ? 'ACTIVE' : t.status === 'PENDING_ACCEPTANCE' ? 'DRAFT' : 'neutral'
+                            }`}
+                          >
+                            {QC_TRANSFER_STATUS_TR[t.status] ?? t.status}
+                          </span>
+                        </td>
+                        <td><strong>{t.counts.total}</strong></td>
+                        <td>{t.counts.released}</td>
+                        <td>
+                          <span
+                            className="badge"
+                            style={{
+                              background: t.counts.remaining > 0 ? '#fee2e2' : '#dcfce7',
+                              color: t.counts.remaining > 0 ? '#991b1b' : '#166534',
+                              fontWeight: 700,
+                            }}
+                          >
+                            {t.counts.remaining}
+                          </span>
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="sm"
+                              onClick={() => setExpandedTransferId(isExpanded ? null : t.id)}
+                            >
+                              {isExpanded ? 'Gizle' : 'Detay'}
+                            </button>
+                            {t.status === 'PENDING_ACCEPTANCE' && canManageQc && (
+                              <button
+                                type="button"
+                                className="sm primary"
+                                disabled={busy}
+                                onClick={() => handleAcceptTransfer(t)}
+                              >
+                                Teslim Aldım (Onayla)
+                              </button>
+                            )}
+                            {t.status === 'PENDING_ACCEPTANCE' && canHandover && (
+                              <button
+                                type="button"
+                                className="sm"
+                                disabled={busy}
+                                onClick={() => handleCancelTransfer(t)}
+                              >
+                                İptal
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                      {isExpanded && (
+                        <tr key={`${t.id}-detail`}>
+                          <td colSpan={9} style={{ background: '#f8fafc', padding: '14px 18px' }}>
+                            <div style={{ fontWeight: 600, marginBottom: 8 }}>
+                              Barkod / Grup Özeti {t.note ? `— Not: ${t.note}` : ''}
+                            </div>
+                            <table style={{ marginBottom: 14, background: '#fff' }}>
+                              <thead>
+                                <tr>
+                                  <th>Barkod</th>
+                                  <th>Ürün</th>
+                                  <th>Grubu</th>
+                                  <th>Adet</th>
+                                  <th>Teslim Adet</th>
+                                  <th>KALAN</th>
+                                  <th>Son Teslimat</th>
+                                  <th>Teslim Eden → Alan</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {t.groupedRows.map((g) => (
+                                  <tr key={`${g.productId}-${g.barcodeCode}`}>
+                                    <td><span className="code-pill">{g.barcodeCode}</span></td>
+                                    <td>{g.productName}</td>
+                                    <td><span className="badge neutral">{g.categoryGroup}</span></td>
+                                    <td>{g.totalQty}</td>
+                                    <td>{g.releasedQty}</td>
+                                    <td><strong>{g.remainingQty}</strong></td>
+                                    <td className="muted" style={{ fontSize: 12 }}>{fmt(g.lastReleasedAt)}</td>
+                                    <td style={{ fontSize: 12 }}>
+                                      {g.lastReleasedBy || g.lastReceivedBy
+                                        ? `${g.lastReleasedBy?.name ?? '—'} → ${g.lastReceivedBy?.name ?? '—'}`
+                                        : '—'}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+
+                            <div style={{ fontWeight: 600, marginBottom: 8 }}>ERP Seri Bazlı İzleme ({t.items.length} cihaz)</div>
+                            <table style={{ background: '#fff' }}>
+                              <thead>
+                                <tr>
+                                  <th>ERP Seri</th>
+                                  <th>Ürün</th>
+                                  <th>Durum</th>
+                                  <th>KK Teslim Alma Saati</th>
+                                  <th>Derece / Yorum</th>
+                                  <th>Çıkış Fişi</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {t.items.map((item) => (
+                                  <tr key={item.id}>
+                                    <td><span className="code-pill">{item.erpSerial}</span></td>
+                                    <td>{item.productName}</td>
+                                    <td><span className="badge neutral">{UNIT_STATUS_TR[item.unitStatus] ?? item.unitStatus}</span></td>
+                                    <td className="muted" style={{ fontSize: 12 }}>
+                                      {fmt(item.qcStartedAt)}
+                                      {item.qcStartedBy ? ` (${item.qcStartedBy.name})` : ''}
+                                    </td>
+                                    <td>
+                                      {item.qcGrade ? <strong>Derece {item.qcGrade}</strong> : '—'}
+                                      {item.qcNotes ? <span className="muted"> · {item.qcNotes}</span> : null}
+                                    </td>
+                                    <td>
+                                      {item.release ? (
+                                        <span>
+                                          <span className="code-pill">{item.release.releaseNo}</span>{' '}
+                                          <span className="muted" style={{ fontSize: 12 }}>
+                                            ({QC_RELEASE_STATUS_TR[item.release.status] ?? item.release.status})
+                                          </span>
+                                        </span>
+                                      ) : (
+                                        <span className="muted">KK'da</span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
+                {!transfersQ.isLoading && (transfersQ.data?.length ?? 0) === 0 && (
+                  <tr>
+                    <td colSpan={9} className="muted">Henüz KK teslim fişi oluşturulmamış.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {/* ═══════════════ TAB: ÜRÜN TALEPLERİ (KK ↔ DEPO) ═══════════════ */}
+      {tab === 'requests' && (
+        <>
+          <div className="card flush" style={{ marginBottom: 16 }}>
+            <div
+              className="card-header"
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 12,
+              }}
+            >
+              <div>
+                <h2>Kalite Kontrol Ürün Talepleri</h2>
+                <p className="page-subtitle" style={{ margin: 0 }}>
+                  Kalite Kontrol Yöneticisi depodan test &amp; muayene için ürün talep edebilir. Depo yöneticisi onaylayınca ürün KK teslimatına sevk edilir; depoda ürün yok ise KK yöneticisine bildirim düşer.
+                </p>
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  className="primary"
+                  onClick={() => {
+                    setReqSelectedProduct(null);
+                    setReqProductName('');
+                    setReqBarcode('');
+                    setReqQty(1);
+                    setReqNote('');
+                    setShowNewReqModal(true);
+                  }}
+                >
+                  + Depodan Ürün Talep Et
+                </button>
+                <button onClick={() => requestsQ.refetch()}>🔄 Yenile</button>
+              </div>
+            </div>
+
+            {/* Filtreler */}
+            <div style={{ padding: '10px 16px', borderBottom: '1px solid var(--border)', display: 'flex', gap: 8, alignItems: 'center' }}>
+              <span className="muted" style={{ fontSize: 13, fontWeight: 500 }}>Durum Filtresi:</span>
+              <button
+                type="button"
+                className={`sm ${reqStatusFilter === 'ALL' ? 'primary' : ''}`}
+                onClick={() => setReqStatusFilter('ALL')}
+              >
+                Tümü ({requestsQ.data?.length ?? 0})
+              </button>
+              <button
+                type="button"
+                className={`sm ${reqStatusFilter === 'PENDING' ? 'primary' : ''}`}
+                onClick={() => setReqStatusFilter('PENDING')}
+              >
+                ⏳ Depo Onayı Bekleyen ({requestsQ.data?.filter((r) => r.status === 'PENDING').length ?? 0})
+              </button>
+              <button
+                type="button"
+                className={`sm ${reqStatusFilter === 'ACCEPTED' ? 'primary' : ''}`}
+                onClick={() => setReqStatusFilter('ACCEPTED')}
+              >
+                ✓ Kabul Edilen ({requestsQ.data?.filter((r) => r.status === 'ACCEPTED').length ?? 0})
+              </button>
+              <button
+                type="button"
+                className={`sm ${reqStatusFilter === 'NOT_AVAILABLE' ? 'primary' : ''}`}
+                style={{ borderColor: reqStatusFilter === 'NOT_AVAILABLE' ? '#ef4444' : undefined }}
+                onClick={() => setReqStatusFilter('NOT_AVAILABLE')}
+              >
+                ✕ Depoda Ürün Yok ({requestsQ.data?.filter((r) => r.status === 'NOT_AVAILABLE').length ?? 0})
+              </button>
+            </div>
+
+            {requestsQ.isLoading && <div style={{ padding: 16 }} className="muted">Talepler yükleniyor…</div>}
+
+            {!requestsQ.isLoading && (requestsQ.data?.length ?? 0) === 0 && (
+              <div style={{ padding: 24, textAlign: 'center' }} className="muted">
+                Henüz herhangi bir kalite kontrol ürün talebi oluşturulmamış. Yukarıdaki "+ Depodan Ürün Talep Et" butonunu kullanarak depodan ürün isteyebilirsiniz.
+              </div>
+            )}
+
+            {!requestsQ.isLoading && (requestsQ.data?.length ?? 0) > 0 && (
+              <div style={{ overflowX: 'auto' }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Talep No</th>
+                      <th>Talep Edilen Ürün</th>
+                      <th>Barkod</th>
+                      <th>Miktar</th>
+                      <th>Depo Stok Durumu</th>
+                      <th>Talep Eden</th>
+                      <th>Depo Sorumlusu</th>
+                      <th>Durum</th>
+                      <th>Depo Yanıtı / Not</th>
+                      <th>İşlemler</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(requestsQ.data ?? [])
+                      .filter((r) => (reqStatusFilter === 'ALL' ? true : r.status === reqStatusFilter))
+                      .map((req) => {
+                        const isPending = req.status === 'PENDING';
+                        const isAccepted = req.status === 'ACCEPTED';
+                        const isNotAvail = req.status === 'NOT_AVAILABLE';
+                        const isCancelled = req.status === 'CANCELLED';
+
+                        return (
+                          <tr
+                            key={req.id}
+                            style={{
+                              backgroundColor: isNotAvail && !req.dismissedByRequester ? '#fff1f2' : undefined,
+                            }}
+                          >
+                            <td style={{ fontWeight: 600 }}>{req.requestNo}</td>
+                            <td>
+                              <div style={{ fontWeight: 600 }}>{req.productName}</div>
+                              {req.product?.model && (
+                                <div className="muted" style={{ fontSize: 12 }}>Model: {req.product.model}</div>
+                              )}
+                              {req.note && (
+                                <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
+                                  📝 <em>KK Notu: {req.note}</em>
+                                </div>
+                              )}
+                            </td>
+                            <td>
+                              <code>{req.barcodeCode || '—'}</code>
+                            </td>
+                            <td style={{ textAlign: 'center', fontWeight: 600 }}>{req.requestedQty} adet</td>
+                            <td>
+                              {req.availableCount > 0 ? (
+                                <span
+                                  className="badge ACTIVE"
+                                  title="Depoda serbest/uygun durumdaki birim sayısı"
+                                >
+                                  ✓ {req.availableCount} adet mevcut
+                                </span>
+                              ) : (
+                                <span className="badge neutral" title="Depoda uygun serbest birim bulunmuyor">
+                                  0 adet
+                                </span>
+                              )}
+                            </td>
+                            <td>
+                              <div style={{ fontWeight: 500 }}>{req.requestedByName}</div>
+                              <div className="muted" style={{ fontSize: 11 }}>{fmt(req.createdAt)}</div>
+                            </td>
+                            <td>
+                              <div>{req.respondedByName || req.assignedWarehouseUserName || 'Depo Birimi'}</div>
+                              {req.respondedAt && (
+                                <div className="muted" style={{ fontSize: 11 }}>{fmt(req.respondedAt)}</div>
+                              )}
+                            </td>
+                            <td>
+                              {isPending && <span className="badge DRAFT">⏳ Depo Onayı Bekliyor</span>}
+                              {isAccepted && <span className="badge ACTIVE">✓ Kabul Edildi</span>}
+                              {isNotAvail && <span className="badge FAIL">✕ Depoda Ürün Yok</span>}
+                              {isCancelled && <span className="badge neutral">İptal Edildi</span>}
+                            </td>
+                            <td style={{ maxWidth: 220 }}>
+                              {req.responseNote ? (
+                                <div style={{ fontSize: 12, color: isNotAvail ? '#b91c1c' : 'inherit' }}>
+                                  {req.responseNote}
+                                </div>
+                              ) : (
+                                <span className="muted">—</span>
+                              )}
+                            </td>
+                            <td>
+                              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                {isPending && canHandover && (
+                                  <button
+                                    type="button"
+                                    className="sm primary"
+                                    onClick={() => openRespondModal(req)}
+                                    title="Depodaki cihazları seçerek KK'ya sevk et veya ürün yok olarak bildir"
+                                  >
+                                    Yanıtla / Karşıla
+                                  </button>
+                                )}
+                                {isPending && canManageQc && (
+                                  <button
+                                    type="button"
+                                    className="sm"
+                                    onClick={() => handleCancelReq(req.id)}
+                                    disabled={busy}
+                                  >
+                                    İptal
+                                  </button>
+                                )}
+                                {isAccepted && req.qcTransfer && (
+                                  <button
+                                    type="button"
+                                    className="sm"
+                                    onClick={() => {
+                                      setTab('handover');
+                                      setExpandedTransferId(req.qcTransferId);
+                                    }}
+                                  >
+                                    Fiş: {req.qcTransfer.transferNo} →
+                                  </button>
+                                )}
+                                {isNotAvail && !req.dismissedByRequester && (
+                                  <button
+                                    type="button"
+                                    className="sm"
+                                    onClick={() => handleDismissReqAlert(req.id)}
+                                    disabled={busy}
+                                  >
+                                    ✓ Bildirimi Kapat
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* ── MODAL: YENİ ÜRÜN TALEBİ OLUŞTURMA ── */}
+          {showNewReqModal && (
+            <div
+              style={{
+                position: 'fixed',
+                inset: 0,
+                backgroundColor: 'rgba(0,0,0,0.5)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                zIndex: 1000,
+                padding: 16,
+              }}
+            >
+              <div
+                className="card"
+                style={{
+                  width: '100%',
+                  maxWidth: 580,
+                  maxHeight: '90vh',
+                  overflowY: 'auto',
+                  background: '#fff',
+                  borderRadius: 12,
+                  boxShadow: '0 20px 25px -5px rgba(0,0,0,0.2)',
+                  padding: 24,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+                  <h3 style={{ margin: 0, fontSize: 18 }}>Depodan Kalite Kontrol İçin Ürün Talep Et</h3>
+                  <button
+                    type="button"
+                    className="sm"
+                    onClick={() => setShowNewReqModal(false)}
+                    style={{ border: 'none', background: 'transparent', fontSize: 18, cursor: 'pointer' }}
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                <form onSubmit={handleCreateRequest} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 4 }}>
+                      Katalogdan Ürün Ara (Opsiyonel):
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Ürün adı, model veya barkod yazarak arayın…"
+                      value={reqSearch}
+                      onChange={(e) => searchProductsForReq(e.target.value)}
+                    />
+                    {reqSearching && <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>Aranıyor…</div>}
+                    {reqSearchResults.length > 0 && (
+                      <div
+                        style={{
+                          maxHeight: 160,
+                          overflowY: 'auto',
+                          border: '1px solid var(--border)',
+                          borderRadius: 6,
+                          marginTop: 4,
+                          background: '#fff',
+                        }}
+                      >
+                        {reqSearchResults.map((p) => {
+                          const primaryBarcode = p.variants?.[0]?.barcodes?.[0]?.code || '';
+                          return (
+                            <div
+                              key={p.id}
+                              onClick={() => {
+                                setReqSelectedProduct(p);
+                                setReqProductName(p.name);
+                                setReqBarcode(primaryBarcode);
+                                setReqSearchResults([]);
+                                setReqSearch(p.name);
+                              }}
+                              style={{
+                                padding: '8px 12px',
+                                borderBottom: '1px solid #f1f5f9',
+                                cursor: 'pointer',
+                                fontSize: 13,
+                              }}
+                              onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#f8fafc')}
+                              onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
+                            >
+                              <div style={{ fontWeight: 600 }}>{p.name}</div>
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                {p.model ? `Model: ${p.model} · ` : ''}
+                                Barkod: {primaryBarcode || 'Barkodsuz'}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 4 }}>
+                      Talep Edilen Ürün Adı <span style={{ color: 'red' }}>*</span>:
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="Örn: Samsung Galaxy S24 128GB Siyah"
+                      value={reqProductName}
+                      onChange={(e) => setReqProductName(e.target.value)}
+                    />
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                    <div>
+                      <label style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 4 }}>
+                        Barkod (Opsiyonel):
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Örn: 8806094000764"
+                        value={reqBarcode}
+                        onChange={(e) => setReqBarcode(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 4 }}>
+                        İstenen Adet <span style={{ color: 'red' }}>*</span>:
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        required
+                        value={reqQty}
+                        onChange={(e) => setReqQty(Math.max(1, parseInt(e.target.value) || 1))}
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 4 }}>
+                      Yönlendirilecek Depo Sorumlusu:
+                    </label>
+                    <select
+                      value={reqWarehouseUserId}
+                      onChange={(e) => setReqWarehouseUserId(e.target.value)}
+                    >
+                      <option value="">Tüm Depo Yöneticileri (Genel Havuz)</option>
+                      {whManagersQ.data?.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.fullName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 4 }}>
+                      Talep Gerekçesi / Muayene Notu (Opsiyonel):
+                    </label>
+                    <textarea
+                      rows={3}
+                      placeholder="Örn: Müşteri iadesi numunesi incelenecek / Kasa ve ekran kozmetik durumu test edilecek"
+                      value={reqNote}
+                      onChange={(e) => setReqNote(e.target.value)}
+                    />
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 8 }}>
+                    <button type="button" onClick={() => setShowNewReqModal(false)} disabled={busy}>
+                      Vazgeç
+                    </button>
+                    <button type="submit" className="primary" disabled={busy || !reqProductName.trim()}>
+                      {busy ? 'Gönderiliyor…' : '✓ Talebi Gönder'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {/* ── MODAL: DEPO YÖNETİCİSİ TALEBİ YANITLAMA ── */}
+          {respondingReq && (
+            <div
+              style={{
+                position: 'fixed',
+                inset: 0,
+                backgroundColor: 'rgba(0,0,0,0.5)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                zIndex: 1000,
+                padding: 16,
+              }}
+            >
+              <div
+                className="card"
+                style={{
+                  width: '100%',
+                  maxWidth: 680,
+                  maxHeight: '90vh',
+                  overflowY: 'auto',
+                  background: '#fff',
+                  borderRadius: 12,
+                  boxShadow: '0 20px 25px -5px rgba(0,0,0,0.2)',
+                  padding: 24,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: 18 }}>Kalite Kontrol Ürün Talebini Karşıla</h3>
+                    <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                      Talep No: <strong>{respondingReq.requestNo}</strong> · Talep Eden: {respondingReq.requestedByName}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="sm"
+                    onClick={() => setRespondingReq(null)}
+                    style={{ border: 'none', background: 'transparent', fontSize: 18, cursor: 'pointer' }}
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                <div
+                  style={{
+                    backgroundColor: '#f8fafc',
+                    padding: '12px 16px',
+                    borderRadius: 8,
+                    marginBottom: 16,
+                    border: '1px solid #e2e8f0',
+                  }}
+                >
+                  <div style={{ fontSize: 15, fontWeight: 600 }}>{respondingReq.productName}</div>
+                  <div className="muted" style={{ fontSize: 13, marginTop: 4 }}>
+                    İstenen Miktar: <strong>{respondingReq.requestedQty} adet</strong>
+                    {respondingReq.barcodeCode ? ` · Barkod: ${respondingReq.barcodeCode}` : ''}
+                  </div>
+                  {respondingReq.note && (
+                    <div style={{ fontSize: 13, marginTop: 6, color: '#334155' }}>
+                      💬 <em>KK Açıklaması: {respondingReq.note}</em>
+                    </div>
+                  )}
+                </div>
+
+                {/* Depo Stok Kontrolü & Birim Listesi */}
+                <div style={{ marginBottom: 16 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                    <div style={{ fontSize: 14, fontWeight: 600 }}>
+                      Depodaki Uygun Cihazlar ({candUnitsForReq.length} adet):
+                    </div>
+                    {candUnitsForReq.length > 0 && (
+                      <span className="muted" style={{ fontSize: 12 }}>
+                        Seçilen: {selectedUnitIdsForReq.length} / {respondingReq.requestedQty} adet
+                      </span>
+                    )}
+                  </div>
+
+                  {reqLoadingCand && <div className="muted" style={{ fontSize: 13 }}>Depo stoğu taranıyor…</div>}
+
+                  {!reqLoadingCand && candUnitsForReq.length === 0 && (
+                    <div
+                      style={{
+                        padding: '14px 16px',
+                        backgroundColor: '#fff1f2',
+                        color: '#991b1b',
+                        borderRadius: 8,
+                        fontSize: 13,
+                        border: '1px solid #fecdd3',
+                      }}
+                    >
+                      ⚠️ <strong>Depoda bu ürüne ait serbest uygun birim bulunamadı.</strong>
+                      <div style={{ marginTop: 4 }}>
+                        Lütfen aşağıdan <strong>"Depoda Ürün Yok"</strong> seçeneğini kullanarak KK yöneticisine bildirim gönderin.
+                      </div>
+                    </div>
+                  )}
+
+                  {!reqLoadingCand && candUnitsForReq.length > 0 && (
+                    <div style={{ maxHeight: 200, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 6 }}>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th style={{ width: 40, textAlign: 'center' }}>Seç</th>
+                            <th>ERP Seri No</th>
+                            <th>Varyant</th>
+                            <th>Barkod</th>
+                            <th>Lokasyon / Raf</th>
+                            <th>Durum</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {candUnitsForReq.map((u) => {
+                            const isSelected = selectedUnitIdsForReq.includes(u.id);
+                            return (
+                              <tr
+                                key={u.id}
+                                style={{ backgroundColor: isSelected ? '#eff6ff' : undefined, cursor: 'pointer' }}
+                                onClick={() => {
+                                  if (isSelected) {
+                                    setSelectedUnitIdsForReq(selectedUnitIdsForReq.filter((id) => id !== u.id));
+                                  } else {
+                                    setSelectedUnitIdsForReq([...selectedUnitIdsForReq, u.id]);
+                                  }
+                                }}
+                              >
+                                <td style={{ textAlign: 'center' }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={isSelected}
+                                    onChange={() => {}}
+                                  />
+                                </td>
+                                <td style={{ fontWeight: 600 }}>
+                                  <code>{u.erpSerial}</code>
+                                </td>
+                                <td>{u.variantName}</td>
+                                <td>{u.barcodeCode}</td>
+                                <td>{u.location}</td>
+                                <td>
+                                  <span className="badge neutral">{UNIT_STATUS_TR[u.status] ?? u.status}</span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                <div style={{ marginBottom: 16 }}>
+                  <label style={{ display: 'block', fontSize: 13, fontWeight: 600, marginBottom: 4 }}>
+                    Depo Yanıt Açıklaması (Opsiyonel):
+                  </label>
+                  <textarea
+                    rows={2}
+                    placeholder="Örn: 1 adet cihaz raftan alınıp KK için hazırlandı / Depo stoğunda bulunamadı..."
+                    value={reqResponseNote}
+                    onChange={(e) => setReqResponseNote(e.target.value)}
+                  />
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 12,
+                    borderTop: '1px solid var(--border)',
+                    paddingTop: 16,
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleRespondRequest('NOT_AVAILABLE')}
+                    disabled={busy}
+                    style={{
+                      color: '#b91c1c',
+                      borderColor: '#fca5a5',
+                      backgroundColor: '#fef2f2',
+                    }}
+                    title="Depoda ürün olmadığını bildirir ve KK yöneticisine bildirim düşürür"
+                  >
+                    ✕ Ürün Depoda Yok (Bildir)
+                  </button>
+
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button type="button" onClick={() => setRespondingReq(null)} disabled={busy}>
+                      Kapat
+                    </button>
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() => handleRespondRequest('ACCEPT')}
+                      disabled={busy || (candUnitsForReq.length > 0 && selectedUnitIdsForReq.length === 0)}
+                      title="Seçilen cihazlarla KK teslim fişi oluşturur"
+                    >
+                      {busy ? 'İşleniyor…' : '✓ Kabul Et & KK\'ya Gönder'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* ═══════════════ TAB 2: KK MUAYENE İSTASYONU (ELEMAN) ═══════════════ */}
+      {tab === 'inspect' && (
+        <>
+          {canWriteQc && (
+            <form
+              className="card"
+              onSubmit={(e) => {
+                e.preventDefault();
+                startInspection(scanSerial);
+              }}
+            >
+              <h2 style={{ marginTop: 0 }}>ERP Seri Numarası Okut (Teslim Al &amp; Muayene Başlat)</h2>
+              <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
+                KK elemanı cihazın ERP serisini okuttuğunda teslim alma saati sunucu saatiyle kaydedilir.
+              </p>
+              <div className="toolbar" style={{ marginBottom: 0 }}>
+                <input
+                  autoFocus
+                  placeholder="10 haneli ERP Seri No okutun (ör. 1000000001)…"
+                  value={scanSerial}
+                  onChange={(e) => setScanSerial(e.target.value)}
+                  style={{ flex: 1, fontSize: 15, padding: '10px 12px' }}
+                />
+                <button className="primary" disabled={busy || !scanSerial.trim()}>
+                  Teslim Al &amp; Başlat
+                </button>
+              </div>
+            </form>
+          )}
+
+          {activeUnit && (
+            <form className="card flush" onSubmit={handleComplete} style={{ borderLeft: '4px solid var(--accent)' }}>
+              <div className="card-header">
+                <h2>
+                  Aktif QC Muayenesi — <span className="code-pill">{activeUnit.erpSerial}</span>
+                </h2>
+                <button type="button" className="sm" onClick={() => setActiveUnit(null)}>
+                  Kapat
+                </button>
+              </div>
+              <div style={{ padding: '18px 20px' }}>
+                <div className="meta-grid" style={{ marginBottom: 16 }}>
+                  <div className="meta-item">
+                    <label>Ürün Adı</label>
+                    <div className="meta-value">{activeUnit.variant.product.name}</div>
+                    {activeUnit.categoryPath && activeUnit.categoryPath.length > 0 && (
+                      <CategoryPath categoryPath={activeUnit.categoryPath} style={{ marginTop: 4 }} />
+                    )}
+                  </div>
+                  <div className="meta-item">
+                    <label>SKU / Barkod</label>
+                    <div className="meta-value">
+                      <span className="code-pill">{activeUnit.variant.sku}</span>{' '}
+                      <span className="code-pill">
+                        {activeUnit.barcodeCode ?? activeUnit.variant.barcodes[0]?.code ?? activeUnit.variant.sku}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="meta-item">
+                    <label>Muayeneyi Yapan KK Personeli</label>
+                    <div className="meta-value">
+                      <strong>{activeUnit.inspectorName || me?.fullName || 'Kalite Kontrol Personeli'}</strong>
+                    </div>
+                  </div>
+                  <div className="meta-item">
+                    <label>Teslim Alma Saati (KK Elemanı)</label>
+                    <div className="meta-value">{fmt(activeUnit.qcStartedAt)}</div>
+                  </div>
+                  {activeUnit.latestTransfer && (
+                    <div className="meta-item" style={{ gridColumn: '1 / -1' }}>
+                      <label>Depodan Teslim Eden → KK Teslim Alan</label>
+                      <div className="meta-value" style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                        <span>👤 Depo: <strong>{activeUnit.latestTransfer.handedOverByName ?? 'Depo Sorumlusu'}</strong></span>
+                        <span>➔</span>
+                        <span>👤 KK: <strong>{activeUnit.latestTransfer.acceptedByName ?? 'KK Sorumlusu'}</strong></span>
+                        <span className="muted">({activeUnit.latestTransfer.transferNo})</span>
+                        <button
+                          type="button"
+                          className="sm secondary"
+                          style={{ marginLeft: 'auto' }}
+                          onClick={() => setSelectedCardSerial(activeUnit.erpSerial)}
+                        >
+                          📋 Detaylı Muayene Kartı &amp; Teslim Zinciri
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="row">
+                  <div className="field">
+                    <label>Kalite Derecesi *</label>
+                    <select value={grade} onChange={(e) => setGrade(e.target.value)}>
+                      {QC_GRADES.map((g) => (
+                        <option key={g} value={g}>
+                          Derece {g}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field" style={{ flex: 2 }}>
+                    <label>QC Yorumu</label>
+                    <input
+                      value={notes}
+                      onChange={(e) => setNotes(e.target.value)}
+                      placeholder="Kozmetik, kutu, aksesuar veya arıza/servis gözlemi…"
+                    />
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                  <button className="primary" disabled={busy}>
+                    {busy ? 'Kaydediliyor…' : `QC Tamamla & Derece ${grade} Etiketi Bas`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPrintLabels([
+                        {
+                          unitId: activeUnit.id,
+                          erpSerial: activeUnit.erpSerial,
+                          barcodeCode:
+                            activeUnit.barcodeCode ?? activeUnit.variant.barcodes[0]?.code ?? activeUnit.variant.sku,
+                          productName: activeUnit.variant.product.name,
+                          grade,
+                        },
+                      ])
+                    }
+                  >
+                    Etiketi Önizle (50×30 mm)
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+
+          <div className="card flush">
+            <div className="card-header">
+              <h2>QC Bekleyen / İşlemdeki Cihazlar ({inspectingQueue.length})</h2>
+              <span className="muted" style={{ fontSize: 12.5 }}>
+                Yalnızca KK Yöneticisinin teslim aldığı cihazlar burada listelenir.
+              </span>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th>ERP Seri No</th>
+                  <th>Ürün &amp; Kategori</th>
+                  <th>Barkod</th>
+                  <th>Teslim Eden → Alan</th>
+                  <th>Teslim Alma Saati</th>
+                  <th>Durum</th>
+                  <th>İşlem</th>
+                </tr>
+              </thead>
+              <tbody>
+                {inspectingQueue.map((u) => (
+                  <tr key={u.id}>
+                    <td><span className="code-pill">{u.erpSerial}</span></td>
+                    <td>
+                      <Link to={`/urunler/${u.variant.product.id}`}>{u.variant.product.name}</Link>
+                      {u.categoryPath && u.categoryPath.length > 0 && (
+                        <CategoryPath categoryPath={u.categoryPath} style={{ marginTop: 2 }} />
+                      )}
+                    </td>
+                    <td><span className="code-pill">{u.barcodeCode ?? u.variant.barcodes[0]?.code ?? u.variant.sku}</span></td>
+                    <td style={{ fontSize: 12 }}>
+                      {u.latestTransfer ? (
+                        <div>
+                          <strong>{u.latestTransfer.handedOverByName ?? 'Depo'}</strong> ➔{' '}
+                          <strong>{u.latestTransfer.acceptedByName ?? 'KK'}</strong>
+                          <div className="muted" style={{ fontSize: 11 }}>{u.latestTransfer.transferNo}</div>
+                        </div>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                    <td className="muted" style={{ fontSize: 12 }}>
+                      {fmt(u.qcStartedAt)}
+                      {u.qcStartedBy ? ` · ${u.qcStartedBy.name}` : ''}
+                    </td>
+                    <td><span className="badge DRAFT">{UNIT_STATUS_TR[u.status] ?? u.status}</span></td>
+                    <td>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        {canWriteQc && (
+                          <button
+                            type="button"
+                            className="sm primary"
+                            disabled={busy}
+                            onClick={() => startInspection(u.erpSerial)}
+                          >
+                            {u.status === 'QC_IN_PROGRESS' ? 'Muayeneye Devam Et' : 'Simülasyon: Okut'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="sm secondary"
+                          onClick={() => setSelectedCardSerial(u.erpSerial)}
+                          title="Muayene Kartı &amp; Teslim Zinciri"
+                        >
+                          📋 Kart
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+                {!queueQ.isLoading && inspectingQueue.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="muted">
+                      Muayene bekleyen cihaz yok. Önce "1. Depo → KK Teslim" sekmesinden teslim fişi onaylanmalıdır.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {/* ═══════════════ TAB 3: KK YÖNETİCİ & DEPOYA ÇIKIŞ ═══════════════ */}
+      {tab === 'release' && (
+        <>
+          <div className="card flush">
+            <div className="card-header">
+              <h2>QC Tamamlanan — Çıkış Bekleyen Cihazlar ({awaitingReleaseQueue.length})</h2>
+              <span className="muted" style={{ fontSize: 12.5 }}>
+                KK Yöneticisi kaydı güncelleyebilir ve biten cihazları kısmi/tam çıkış fişiyle Depo Yöneticisine teslim eder.
+              </span>
+            </div>
+
+            {canManageQc && (
+              <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border)', background: '#f8fafc' }}>
+                <form onSubmit={addReleaseBySerial} style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <input
+                    placeholder="ERP Seri No / Barkod okutarak çıkış fişine ekleyin…"
+                    value={releaseScanSerial}
+                    onChange={(e) => setReleaseScanSerial(e.target.value)}
+                    style={{ flex: 1, minWidth: 260, fontSize: 14, padding: '8px 12px' }}
+                  />
+                  <button type="submit" disabled={!releaseScanSerial.trim()}>
+                    Okut / Listeye Ekle
+                  </button>
+                  <button
+                    type="button"
+                    onClick={printSelectedReleaseLabels}
+                    disabled={selectedReleaseIds.length === 0}
+                    title="Seçili cihazların güncel QC dereceli etiketlerini yazdırır"
+                  >
+                    🏷️ Seçili Etiketleri Yazdır ({selectedReleaseIds.length})
+                  </button>
+                </form>
+              </div>
+            )}
+
+            <table>
+              <thead>
+                <tr>
+                  {canManageQc && (
+                    <th style={{ width: 34 }}>
+                      <input
+                        type="checkbox"
+                        checked={
+                          releasableUnits.length > 0 &&
+                          selectedReleaseIds.length === releasableUnits.length
+                        }
+                        onChange={(e) =>
+                          setSelectedReleaseIds(e.target.checked ? releasableUnits.map((u) => u.id) : [])
+                        }
+                      />
+                    </th>
+                  )}
+                  <th>ERP Seri</th>
+                  <th>Ürün &amp; Kategori</th>
+                  <th>Giriş Fişi</th>
+                  <th>Derece</th>
+                  <th>QC Yorumu</th>
+                  <th>Eleman &amp; Saat</th>
+                  {canManageQc && <th>Önerilen Yönlendirme</th>}
+                  <th>İşlem</th>
+                </tr>
+              </thead>
+              <tbody>
+                {awaitingReleaseQueue.map((u) => {
+                  const lockedInRelease = Boolean(u.pendingRelease);
+                  const dec = getDecision(u.id);
+                  const bc = u.barcodeCode ?? u.variant.barcodes[0]?.code ?? u.variant.sku;
+                  return (
+                    <tr key={u.id}>
+                      {canManageQc && (
+                        <td>
+                          <input
+                            type="checkbox"
+                            disabled={lockedInRelease}
+                            checked={selectedReleaseIds.includes(u.id)}
+                            onChange={() => toggleReleaseUnit(u.id)}
+                          />
+                        </td>
+                      )}
+                      <td><span className="code-pill">{u.erpSerial}</span></td>
+                      <td>
+                        <Link to={`/urunler/${u.variant.product.id}`}>{u.variant.product.name}</Link>
+                        {u.categoryPath && u.categoryPath.length > 0 && (
+                          <CategoryPath categoryPath={u.categoryPath} style={{ marginTop: 2 }} />
+                        )}
+                      </td>
+                      <td>{u.latestTransfer ? <span className="code-pill">{u.latestTransfer.transferNo}</span> : '—'}</td>
+                      <td>
+                        <span className="badge ACTIVE" style={{ fontWeight: 800 }}>
+                          {u.qcGrade ?? '—'}
+                        </span>
+                      </td>
+                      <td style={{ fontSize: 13 }}>{u.qcNotes || <span className="muted">—</span>}</td>
+                      <td className="muted" style={{ fontSize: 12 }}>
+                        <div>{u.qcCompletedBy?.name ?? '—'}</div>
+                        <div>{fmt(u.qcCompletedAt)}</div>
+                      </td>
+                      {canManageQc && (
+                        <td>
+                          {lockedInRelease ? (
+                            <span className="badge DRAFT">Çıkış Fişinde: {u.pendingRelease?.releaseNo}</span>
+                          ) : (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                              <select
+                                value={dec.decision}
+                                onChange={(e) => setDecisionField(u.id, { decision: e.target.value })}
+                                style={{ fontSize: 12.5, padding: '4px 6px' }}
+                              >
+                                {Object.entries(QC_RELEASE_DECISION_TR).map(([k, v]) => (
+                                  <option key={k} value={k}>
+                                    {v}
+                                  </option>
+                                ))}
+                              </select>
+                              {(dec.decision === 'SERVICE_INTERNAL' || dec.decision === 'SERVICE_EXTERNAL') && (
+                                <input
+                                  placeholder="Servis / arıza notu…"
+                                  value={dec.issueDescription}
+                                  onChange={(e) => setDecisionField(u.id, { issueDescription: e.target.value })}
+                                  style={{ fontSize: 12, padding: '4px 6px' }}
+                                />
+                              )}
+                              {dec.decision === 'SERVICE_EXTERNAL' && (
+                                <input
+                                  placeholder="Dış servis firması…"
+                                  value={dec.externalVendor}
+                                  onChange={(e) => setDecisionField(u.id, { externalVendor: e.target.value })}
+                                  style={{ fontSize: 12, padding: '4px 6px' }}
+                                />
+                              )}
+                            </div>
+                          )}
+                        </td>
+                      )}
+                      <td>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {canManageQc && (
+                            <button type="button" className="sm" onClick={() => openCorrect(u)}>
+                              Düzenle
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="sm"
+                            onClick={() =>
+                              setPrintLabels([
+                                {
+                                  unitId: u.id,
+                                  erpSerial: u.erpSerial,
+                                  barcodeCode: bc,
+                                  productName: u.variant.product.name,
+                                  grade: u.qcGrade ?? undefined,
+                                },
+                              ])
+                            }
+                          >
+                            Etiket
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {!queueQ.isLoading && awaitingReleaseQueue.length === 0 && (
+                  <tr>
+                    <td colSpan={canManageQc ? 9 : 7} className="muted">
+                      Çıkış bekleyen cihaz yok.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+
+            {canManageQc && releasableUnits.length > 0 && (
+              <form
+                onSubmit={submitRelease}
+                style={{ padding: '14px 20px', borderTop: '1px solid var(--border)', background: '#f8fafc' }}
+              >
+                <div className="row" style={{ alignItems: 'flex-end' }}>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Teslim Alan Kişi (Depo Yöneticisi) *</label>
+                    <select value={receivedById} onChange={(e) => setReceivedById(e.target.value)} required>
+                      <option value="">Depo Yöneticisi seçin…</option>
+                      {whManagersQ.data?.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.fullName} ({s.roles.join(', ')})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Çıkış Notu (Opsiyonel)</label>
+                    <input
+                      value={releaseNote}
+                      onChange={(e) => setReleaseNote(e.target.value)}
+                      placeholder="Örn. Kısmi çıkış — hazır cihazlar…"
+                    />
+                  </div>
+                  <div>
+                    <button
+                      className="primary"
+                      disabled={busy || selectedReleaseIds.length === 0 || !receivedById}
+                    >
+                      Depoya Çıkış Fişi Oluştur ({selectedReleaseIds.length} adet)
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
+          </div>
+
+          {/* Çıkış Fişleri Listesi */}
+          <div className="card flush">
+            <div className="card-header">
+              <h2>KK → Depo Çıkış Fişleri</h2>
+              <span className="muted" style={{ fontSize: 12.5 }}>
+                Depo Yöneticisi teslim alırken her cihazın raf / servis / hurda kararını onaylar.
+              </span>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th>Çıkış Fişi No</th>
+                  <th>Teslimat Tarihi &amp; Saati</th>
+                  <th>Teslim Eden Kişi (KK)</th>
+                  <th>Teslim Alan Kişi (Depo)</th>
+                  <th>Teslim Adet</th>
+                  <th>Durum</th>
+                  <th>İşlem</th>
+                </tr>
+              </thead>
+              <tbody>
+                {releasesQ.data?.map((rel) => {
+                  const isExp = expandedReleaseId === rel.id;
+                  return (
+                    <Fragment key={rel.id}>
+                      <tr>
+                        <td><span className="code-pill">{rel.releaseNo}</span></td>
+                        <td className="muted" style={{ fontSize: 12.5 }}>{fmt(rel.releasedAt)}</td>
+                        <td><strong>{rel.releasedBy?.name ?? '—'}</strong></td>
+                        <td><strong>{rel.receivedBy?.name ?? '—'}</strong></td>
+                        <td><strong>{rel.itemCount}</strong></td>
+                        <td>
+                          <span
+                            className={`badge ${
+                              rel.status === 'ACCEPTED' ? 'ACTIVE' : rel.status === 'PENDING_ACCEPTANCE' ? 'DRAFT' : 'neutral'
+                            }`}
+                          >
+                            {QC_RELEASE_STATUS_TR[rel.status] ?? rel.status}
+                          </span>
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              className="sm"
+                              onClick={() => setExpandedReleaseId(isExp ? null : rel.id)}
+                            >
+                              {isExp ? 'Gizle' : 'İncele'}
+                            </button>
+                            {rel.status === 'PENDING_ACCEPTANCE' && canHandover && (
+                              <button
+                                type="button"
+                                className="sm primary"
+                                disabled={busy}
+                                onClick={() => handleAcceptRelease(rel)}
+                              >
+                                Teslim Aldım (Onayla)
+                              </button>
+                            )}
+                            {rel.status === 'PENDING_ACCEPTANCE' && canManageQc && (
+                              <button
+                                type="button"
+                                className="sm"
+                                disabled={busy}
+                                onClick={() => handleCancelRelease(rel)}
+                              >
+                                İptal
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                      {isExp && (
+                        <tr key={`${rel.id}-detail`}>
+                          <td colSpan={7} style={{ background: '#f8fafc', padding: '14px 18px' }}>
+                            <div style={{ fontWeight: 600, marginBottom: 8 }}>
+                              Çıkış Fişi İçeriği {rel.note ? `— Not: ${rel.note}` : ''}
+                            </div>
+                            <table style={{ background: '#fff' }}>
+                              <thead>
+                                <tr>
+                                  <th>ERP Seri</th>
+                                  <th>Ürün</th>
+                                  <th>Giriş Fişi</th>
+                                  <th>Derece</th>
+                                  <th>QC Yorumu</th>
+                                  <th>Karar (KK / Depo Onayı)</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {rel.items.map((item) => {
+                                  const ov = acceptOverrides[item.unitId];
+                                  const currentDecision = ov?.decision ?? item.decision;
+                                  return (
+                                    <tr key={item.id}>
+                                      <td><span className="code-pill">{item.erpSerial}</span></td>
+                                      <td>{item.productName}</td>
+                                      <td>{item.transferNo ? <span className="code-pill">{item.transferNo}</span> : '—'}</td>
+                                      <td><strong>{item.grade}</strong></td>
+                                      <td style={{ fontSize: 12.5 }}>{item.notes || '—'}</td>
+                                      <td>
+                                        {rel.status === 'PENDING_ACCEPTANCE' && canHandover ? (
+                                          <select
+                                            value={currentDecision}
+                                            onChange={(e) =>
+                                              setAcceptOverrides((prev) => ({
+                                                ...prev,
+                                                [item.unitId]: {
+                                                  decision: e.target.value,
+                                                  issueDescription: ov?.issueDescription ?? item.issueDescription ?? '',
+                                                  externalVendor: ov?.externalVendor ?? item.externalVendor ?? '',
+                                                },
+                                              }))
+                                            }
+                                            style={{ fontSize: 12.5, padding: '4px 6px' }}
+                                          >
+                                            {Object.entries(QC_RELEASE_DECISION_TR).map(([k, v]) => (
+                                              <option key={k} value={k}>
+                                                {v}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        ) : (
+                                          <span className="badge neutral">
+                                            {QC_RELEASE_DECISION_TR[item.decision] ?? item.decision}
+                                          </span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
+                {!releasesQ.isLoading && (releasesQ.data?.length ?? 0) === 0 && (
+                  <tr>
+                    <td colSpan={7} className="muted">Henüz çıkış fişi oluşturulmamış.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {/* ═══════════════ TAB 4: MUAYENE GEÇMİŞİ ═══════════════ */}
+      {tab === 'history' && (
+        <div className="card flush">
+          <div className="card-header">
+            <h2>Tamamlanan QC Muayeneleri &amp; Yönetici Düzeltmeleri</h2>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th>ERP Seri No</th>
+                <th>Ürün Adı</th>
+                <th>Derece</th>
+                <th>QC Yorumu</th>
+                <th>Teslim Alma</th>
+                <th>Tamamlanma</th>
+                <th>Tür</th>
+                <th>Muayene Eden</th>
+                <th>Depo Teslim Zinciri</th>
+                <th>İşlem</th>
+              </tr>
+            </thead>
+            <tbody>
+              {inspQ.data?.map((ins) => (
+                <tr key={ins.id}>
+                  <td><span className="code-pill">{ins.unit.erpSerial}</span></td>
+                  <td><Link to={`/urunler/${ins.unit.variant.product.id}`}>{ins.unit.variant.product.name}</Link></td>
+                  <td><strong>{ins.grade ?? '—'}</strong></td>
+                  <td style={{ fontSize: 13 }}>{ins.notes || <span className="muted">—</span>}</td>
+                  <td className="muted" style={{ fontSize: 12 }}>{fmt(ins.startedAt)}</td>
+                  <td className="muted" style={{ fontSize: 12 }}>{fmt(ins.completedAt)}</td>
+                  <td>
+                    {ins.isCorrection ? (
+                      <span className="badge DRAFT" title={ins.correctionReason ?? ''}>
+                        Düzeltme{ins.correctionReason ? `: ${ins.correctionReason}` : ''}
+                      </span>
+                    ) : (
+                      <span className="badge ACTIVE">İlk Muayene</span>
+                    )}
+                  </td>
+                  <td><strong>{ins.inspectorName}</strong></td>
+                  <td style={{ fontSize: 12 }}>
+                    <div>Depodan: <strong>{ins.transfer?.handedOverByName ?? '—'}</strong></div>
+                    <div>Depoya: <strong>{ins.release?.acceptedByName ?? '—'}</strong></div>
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      className="sm secondary"
+                      onClick={() => setSelectedCardSerial(ins.unit.erpSerial)}
+                    >
+                      📋 Muayene Kartı
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {!inspQ.isLoading && (inspQ.data?.length ?? 0) === 0 && (
+                <tr>
+                  <td colSpan={10} className="muted">Henüz tamamlanmış QC kaydı yok.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* KK Yöneticisi Kayıt Güncelleme Modalı */}
+      {correctingUnit && (
+        <div className="modal-backdrop" onClick={() => setCorrectingUnit(null)}>
+          <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={submitCorrection}>
+            <h2>QC Kaydını Güncelle (Düzeltme) — {correctingUnit.erpSerial}</h2>
+            <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
+              {correctingUnit.variant.product.name}. Eski kayıt silinmez; düzeltme kaydı eklenir. Derece değişirse yeni etiket yazdırılır.
+            </p>
+            <div className="field">
+              <label>Kalite Derecesi</label>
+              <select value={corrGrade} onChange={(e) => setCorrGrade(e.target.value)}>
+                {QC_GRADES.map((g) => (
+                  <option key={g} value={g}>
+                    Derece {g}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>QC Yorumu</label>
+              <textarea rows={3} value={corrNotes} onChange={(e) => setCorrNotes(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>Düzeltme Gerekçesi</label>
+              <input
+                value={corrReason}
+                onChange={(e) => setCorrReason(e.target.value)}
+                placeholder="Örn. Yeniden kontrol sonrası derece B olarak güncellendi…"
+              />
+            </div>
+            <div className="modal-actions">
+              <button type="button" onClick={() => setCorrectingUnit(null)}>
+                Vazgeç
+              </button>
+              <button className="primary" disabled={busy}>
+                {busy ? 'Kaydediliyor…' : 'Düzeltme Kaydını Kaydet'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {printLabels && <LabelPrintModal labels={printLabels} onClose={() => setPrintLabels(null)} />}
+      {selectedCardSerial && (
+        <QcCardModal identifier={selectedCardSerial} onClose={() => setSelectedCardSerial(null)} />
+      )}
+    </>
+  );
+}

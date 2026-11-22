@@ -1,23 +1,56 @@
-import { Fragment, useState } from 'react';
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
-import { BARCODE_TYPE_TR, BATCH_STATUS_TR, PurchaseBatch, STATUS_TR } from '../types';
+import type { Me } from '../App';
+import { BATCH_STAGE_TR, PurchaseBatch } from '../types';
 
-export function PurchaseBatches() {
-  const [openId, setOpenId] = useState<string | null>(null);
-  const q = useQuery({
-    queryKey: ['purchase-batches'],
-    queryFn: () => api<PurchaseBatch[]>('/catalog/import/batches'),
+export function PurchaseBatches({ me: propMe }: { me?: Me }) {
+  const qc = useQueryClient();
+  const [busyId, setBusyId] = useState('');
+  const [error, setError] = useState('');
+
+  const meQ = useQuery<Me>({
+    queryKey: ['me'],
+    queryFn: () => api<Me>('/auth/me'),
+    enabled: !propMe,
   });
+  const currentMe = propMe ?? meQ.data;
+  const canDelete =
+    Boolean(currentMe?.permissions?.includes('batch.assign')) ||
+    Boolean(currentMe?.permissions?.includes('user.manage'));
+
+  const q = useQuery({
+    queryKey: ['workflow-batches'],
+    queryFn: () => api<PurchaseBatch[]>('/workflow/batches'),
+  });
+
+  const handleDelete = async (b: PurchaseBatch) => {
+    const ok = window.confirm(
+      `"${b.referenceNo}" numaralı alım partisini tamamen silmek istediğinize emin misiniz?\n\nBu işlem partiye ait kalemleri ve kayıtları silecektir.`,
+    );
+    if (!ok) return;
+
+    setBusyId(b.id);
+    setError('');
+    try {
+      await api(`/workflow/batches/${b.id}`, { method: 'DELETE' });
+      await qc.invalidateQueries({ queryKey: ['workflow-batches'] });
+      await qc.invalidateQueries({ queryKey: ['my-tasks'] });
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusyId('');
+    }
+  };
 
   return (
     <>
       <div className="page-header">
         <div>
-          <h1>Alım Partileri (Beklenen Stok Listeleri)</h1>
+          <h1>Alım Partileri &amp; Satın Alma Belgeleri</h1>
           <p className="page-subtitle">
-            Excel içe aktarımlarından oluşturulan satın alma partileri ve mal kabul öncesi beklenen ürün kalemleri
+            Excel&apos;den oluşturulan satın alma belgeleri, sorumlu atamaları, ürün kartı hazırlığı, dış kabul ve iç kabul takibi
           </p>
         </div>
         <Link to="/excel-aktarim">
@@ -25,96 +58,98 @@ export function PurchaseBatches() {
         </Link>
       </div>
 
+      {error && <div className="error">{error}</div>}
+
       <div className="card flush">
         <table>
           <thead>
             <tr>
-              <th>Referans No</th>
-              <th>Tedarikçi / Kaynak</th>
-              <th>İrsaliye</th>
-              <th>Kalem / Adet</th>
-              <th>Durum</th>
-              <th>Tarih</th>
+              <th>Referans / Tarih</th>
+              <th>Tedarikçi / İrsaliye</th>
+              <th>Satın Alan</th>
+              <th>Kart Sorumlusu</th>
+              <th>İlerleme</th>
+              <th>Aşama</th>
               <th></th>
             </tr>
           </thead>
           <tbody>
             {q.data?.map((b) => {
               const totalExpected = b.items.reduce((s, i) => s + i.expectedQty, 0);
-              const totalReceived = b.items.reduce((s, i) => s + i.receivedQty, 0);
-              const draftCount = b.items.filter((i) => i.variant.product.needsEnrichment).length;
-              const isOpen = openId === b.id;
+              const totalPre = b.items.reduce((s, i) => s + i.receivedQty, 0);
+              const totalGoods = b.items.reduce((s, i) => s + (i.goodsReceivedQty ?? 0), 0);
+              const draftCount = b.items.filter((i) => i.variant.product.needsEnrichment || i.variant.product.status === 'DRAFT').length;
+              const stage = b.stage ?? 'IMPORTED';
 
               return (
-                <Fragment key={b.id}>
-                  <tr>
-                    <td>
-                      <span className="code-pill">{b.referenceNo}</span>
-                    </td>
-                    <td>{b.supplierName ?? '—'}</td>
-                    <td>{b.waybillNo ?? '—'}</td>
-                    <td>
-                      {b.items.length} kalem · <strong>{totalReceived}</strong> / {totalExpected} adet
-                    </td>
-                    <td>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        <span className="badge neutral">{BATCH_STATUS_TR[b.status] ?? b.status}</span>
-                        {draftCount > 0 && <span className="badge DRAFT">{draftCount} taslak kart</span>}
+                <tr key={b.id}>
+                  <td>
+                    <Link to={`/alim-partileri/${b.id}`} className="code-pill">
+                      {b.referenceNo}
+                    </Link>
+                    <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+                      {new Date(b.createdAt).toLocaleString('tr-TR')}
+                    </div>
+                  </td>
+                  <td>
+                    <div style={{ fontWeight: 500 }}>{b.supplierName ?? '—'}</div>
+                    {b.waybillNo && <div className="muted" style={{ fontSize: 12 }}>İrsaliye: {b.waybillNo}</div>}
+                  </td>
+                  <td>{b.purchasedBy?.name ?? '—'}</td>
+                  <td>
+                    {b.assignedTo ? (
+                      <div>
+                        <div>{b.assignedTo.name}</div>
+                        {b.cardWorkCompletedAt ? (
+                          <div className="muted" style={{ fontSize: 11.5 }}>Kartlar tamamlandı</div>
+                        ) : b.cardWorkStartedAt ? (
+                          <div className="muted" style={{ fontSize: 11.5 }}>Hazırlanıyor…</div>
+                        ) : (
+                          <div className="muted" style={{ fontSize: 11.5 }}>
+                            {b.assignmentAcceptedAt ? 'Görevi kabul etti' : 'Onay bekliyor'}
+                          </div>
+                        )}
                       </div>
-                    </td>
-                    <td className="muted">{new Date(b.createdAt).toLocaleString('tr-TR')}</td>
-                    <td>
-                      <button className="sm" onClick={() => setOpenId(isOpen ? null : b.id)}>
-                        {isOpen ? 'Gizle' : 'Detay'}
-                      </button>
-                    </td>
-                  </tr>
-                  {isOpen && (
-                    <tr key={`${b.id}-detail`}>
-                      <td colSpan={7} style={{ background: 'var(--surface-subtle)', padding: '14px 20px' }}>
-                        <table>
-                          <thead>
-                            <tr>
-                              <th>Ürün Kartı</th>
-                              <th>SKU</th>
-                              <th>Kod Tipi</th>
-                              <th>Barkod / Mağaza Kodu</th>
-                              <th>Beklenen</th>
-                              <th>Kabul Edilen</th>
-                              <th>Kart Durumu</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {b.items.map((item) => (
-                              <tr key={item.id}>
-                                <td>
-                                  <Link to={`/urunler/${item.variant.product.id}`}>{item.variant.product.name}</Link>
-                                </td>
-                                <td>
-                                  <span className="code-pill">{item.variant.sku}</span>
-                                </td>
-                                <td>{BARCODE_TYPE_TR[item.codeType] ?? item.codeType}</td>
-                                <td>
-                                  <span className="code-pill">{item.barcodeCode}</span>
-                                </td>
-                                <td>{item.expectedQty}</td>
-                                <td>{item.receivedQty}</td>
-                                <td>
-                                  <span className={`badge ${item.variant.product.status}`}>
-                                    {STATUS_TR[item.variant.product.status]}
-                                  </span>{' '}
-                                  {item.variant.product.needsEnrichment && (
-                                    <span className="badge DRAFT">Bilgi Tamamlanmalı</span>
-                                  )}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </td>
-                    </tr>
-                  )}
-                </Fragment>
+                    ) : (
+                      <span className="muted">Yönlendirilmedi</span>
+                    )}
+                  </td>
+                  <td>
+                    <div style={{ fontSize: 12.5 }}>
+                      <strong>{totalPre}</strong> / {totalExpected} dış kabul
+                    </div>
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      {totalGoods} / {totalExpected} iç kabul
+                    </div>
+                  </td>
+                  <td>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', flexDirection: 'column', alignItems: 'flex-start' }}>
+                      <span className={`badge ${stage === 'GOODS_RECEIVED' ? 'ACTIVE' : 'DRAFT'}`}>
+                        {BATCH_STAGE_TR[stage] ?? stage}
+                      </span>
+                      {draftCount > 0 && <span className="badge neutral">{draftCount} taslak kart</span>}
+                    </div>
+                  </td>
+                  <td>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      <Link to={`/alim-partileri/${b.id}`}>
+                        <button className="sm primary">Süreç &amp; Detay →</button>
+                      </Link>
+                      {canDelete && (
+                        <button
+                          type="button"
+                          className="sm"
+                          disabled={busyId === b.id}
+                          onClick={() => handleDelete(b)}
+                          style={{ color: '#dc2626', borderColor: '#fca5a5' }}
+                          title="Alım partisini tamamen sil"
+                        >
+                          {busyId === b.id ? 'Siliniyor…' : 'Sil'}
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
               );
             })}
             {q.isLoading && (

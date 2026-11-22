@@ -1,0 +1,621 @@
+import { FormEvent, useEffect, useRef, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { api } from '../api';
+import { PersonRef, UNIT_RECEIPT_KIND_TR, UNIT_STATUS_TR } from '../types';
+
+function playBeep(ok: boolean) {
+  try {
+    const AudioCtx =
+      window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = ok ? 'sine' : 'square';
+    osc.frequency.value = ok ? 1200 : 320;
+    gain.gain.value = 0.08;
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + (ok ? 0.08 : 0.18));
+  } catch {
+    // sessiz geç
+  }
+}
+
+interface GoodsTripSummary {
+  id: string;
+  status: string;
+  statusLabel: string;
+  destinationName: string;
+  referenceNo: string;
+  supplierName: string | null;
+  assignedTo: PersonRef | null;
+  assignees?: PersonRef[];
+  handedOverTo: PersonRef | null;
+  receivers?: PersonRef[];
+  arrivedAtWarehouseAt: string | null;
+  counts: { total: number; received: number; waiting: number };
+}
+
+interface TripDetail {
+  id: string;
+  batchId: string;
+  status: string;
+  statusLabel: string;
+  destinationName: string;
+  arrivedAtWarehouseAt: string | null;
+  handedOverAt: string | null;
+  receiverAcceptedAt: string | null;
+  goodsReceiveStartedAt: string | null;
+  goodsReceiveCompletedAt: string | null;
+  completionNote: string | null;
+  assignedTo: PersonRef | null;
+  assignees?: PersonRef[];
+  handedOverTo: PersonRef | null;
+  receivers?: PersonRef[];
+  counts: { preAccepted: number; goodsReceived: number; waitingGoodsReceipt: number };
+  batch: { id: string; referenceNo: string; supplierName: string | null };
+  units: {
+    id: string;
+    erpSerial: string;
+    barcodeCode: string | null;
+    receiptKind?: string;
+    extraNote?: string | null;
+    status: string;
+    preAcceptedAt: string | null;
+    goodsReceivedAt: string | null;
+    productId?: string;
+    productName: string;
+    sku: string;
+  }[];
+}
+
+interface ScanResult {
+  unit: {
+    id: string;
+    erpSerial: string;
+    productName: string;
+    barcodeCode: string | null;
+    receiptKind?: string;
+    extraNote?: string | null;
+    goodsReceivedAt: string;
+  };
+  progress: { total: number; received: number; waiting: number };
+}
+
+function fmt(iso?: string | null) {
+  if (!iso) return '—';
+  return new Date(iso).toLocaleString('tr-TR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } = {}) {
+  const { tripId } = useParams();
+  const nav = useNavigate();
+  const qc = useQueryClient();
+
+  const [serialInput, setSerialInput] = useState('');
+  const [tripSearch, setTripSearch] = useState('');
+  const [completionNote, setCompletionNote] = useState('');
+  const [scanLog, setScanLog] = useState<{ erpSerial: string; productName: string; receiptKind?: string; at: string }[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const listQ = useQuery({
+    queryKey: ['goods-receipt-trips'],
+    queryFn: () => api<GoodsTripSummary[]>('/workflow/trips/goods-receipt'),
+  });
+
+  const activeId = tripId ?? '';
+  const tripQ = useQuery({
+    queryKey: ['trip', activeId],
+    queryFn: () => api<TripDetail>(`/workflow/trips/${activeId}`),
+    enabled: Boolean(activeId),
+  });
+
+  useEffect(() => {
+    if (!tripId && listQ.data && listQ.data.length > 0) {
+      const preferred =
+        listQ.data.find((t) => t.status === 'HANDED_OVER' || t.status === 'RECEIVING') ?? listQ.data[0];
+      nav(`/mal-kabul/${preferred.id}`, { replace: true });
+    }
+  }, [tripId, listQ.data, nav]);
+
+  useEffect(() => {
+    setError('');
+    setSuccess('');
+    setScanLog([]);
+    setCompletionNote('');
+  }, [activeId]);
+
+  const trip = tripQ.data;
+  const canScan = trip?.status === 'RECEIVING';
+
+  const refreshAll = () => {
+    qc.invalidateQueries({ queryKey: ['goods-receipt-trips'] });
+    qc.invalidateQueries({ queryKey: ['trip', activeId] });
+    qc.invalidateQueries({ queryKey: ['workflow-batches'] });
+    qc.invalidateQueries({ queryKey: ['my-tasks'] });
+    qc.invalidateQueries({ queryKey: ['units'] });
+    qc.invalidateQueries({ queryKey: ['products'] });
+  };
+
+  const acceptDelivery = async () => {
+    if (!trip) return;
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      await api(`/workflow/trips/${trip.id}/transition`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'RECEIVER_ACCEPT' }),
+      });
+      setSuccess('Teslimat onaylandı. Şimdi ürünlerin 10 haneli ERP seri numaralarını okutarak İç Kabul Deposuna alabilirsiniz.');
+      refreshAll();
+      setTimeout(() => inputRef.current?.focus(), 100);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const scanErpSerial = async (serial: string) => {
+    if (!trip || !serial.trim()) return;
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await api<ScanResult>(`/workflow/trips/${trip.id}/goods-receipt/scan`, {
+        method: 'POST',
+        body: JSON.stringify({ erpSerial: serial.trim() }),
+      });
+      playBeep(true);
+      setScanLog((prev) => [
+        {
+          erpSerial: res.unit.erpSerial,
+          productName: res.unit.productName,
+          receiptKind: res.unit.receiptKind,
+          at: new Date().toLocaleTimeString('tr-TR'),
+        },
+        ...prev,
+      ].slice(0, 30));
+      const kindTag =
+        res.unit.receiptKind === 'EXTRA'
+          ? ' [FAZLALIK +]'
+          : res.unit.receiptKind === 'SUBSTITUTE'
+            ? ' [İKAME / MUADİL]'
+            : '';
+      setSuccess(
+        `${res.unit.erpSerial} (${res.unit.productName}${kindTag}) İç Kabul Deposuna alındı. (${res.progress.received} / ${res.progress.total})`,
+      );
+      refreshAll();
+    } catch (err) {
+      playBeep(false);
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+      inputRef.current?.focus();
+    }
+  };
+
+  const handleSubmitScan = (e: FormEvent) => {
+    e.preventDefault();
+    const s = serialInput.trim();
+    if (!s) return;
+    setSerialInput('');
+    scanErpSerial(s);
+  };
+
+  const scanAllErpSerials = async () => {
+    if (!trip || waitingUnits.length === 0) return;
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await api<{ scannedCount: number; progress: { total: number; received: number; waiting: number } }>(
+        `/workflow/trips/${trip.id}/goods-receipt/scan-all`,
+        { method: 'POST' },
+      );
+      playBeep(true);
+      setSuccess(
+        `${res.scannedCount} ürünün tamamı toplu olarak İç Kabul Deposuna alındı. (${res.progress.received} / ${res.progress.total})`,
+      );
+      refreshAll();
+    } catch (err) {
+      playBeep(false);
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // USB Barkod Okuyucu global dinleyicisi
+  const scanBufferRef = useRef({ text: '', lastTime: 0 });
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isActiveTab || !canScan || busy) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const now = Date.now();
+      if (now - scanBufferRef.current.lastTime > 120) scanBufferRef.current.text = '';
+      scanBufferRef.current.lastTime = now;
+      if (e.key === 'Enter') {
+        const code = scanBufferRef.current.text.trim();
+        scanBufferRef.current.text = '';
+        if (code.length >= 3) {
+          e.preventDefault();
+          scanErpSerial(code);
+        }
+      } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        scanBufferRef.current.text += e.key;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  const finishGoodsReceipt = async () => {
+    if (!trip) return;
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      await api(`/workflow/trips/${trip.id}/transition`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'FINISH_GOODS_RECEIPT', note: completionNote || undefined }),
+      });
+      setSuccess('İç kabul tamamlandı. Ürünler İç Kabul Deposunda kalite kontrol sırasını bekliyor.');
+      refreshAll();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const waitingUnits = trip?.units.filter((u) => u.status === 'PRE_ACCEPTED') ?? [];
+  const receivedUnits = trip?.units.filter((u) => u.status !== 'PRE_ACCEPTED') ?? [];
+
+  return (
+    <>
+      <div className="page-header">
+        <div>
+          <h1>İç Kabul (Tech City Deposu)</h1>
+          <p className="page-subtitle">
+            Dış kabulden gelen ürünlerin teslim alınıp 10 haneli ERP seri numaraları okutularak İç Kabul Deposuna alınması
+          </p>
+        </div>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <Link to="/gorevlerim">
+            <button>Görevlerim</button>
+          </Link>
+          <Link to="/cihazlar">
+            <button>Cihazlar (Seri)</button>
+          </Link>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="toolbar" style={{ marginBottom: 0, gap: 12, flexWrap: 'wrap' }}>
+          <div className="field" style={{ marginBottom: 0, minWidth: 240, maxWidth: 300 }}>
+            <label>Sefer / Parti No ile Filtrele</label>
+            <input
+              value={tripSearch}
+              onChange={(e) => setTripSearch(e.target.value)}
+              placeholder="Parti no, tedarikçi veya yer ara…"
+            />
+          </div>
+          <div className="field" style={{ marginBottom: 0, flex: 1, minWidth: 320 }}>
+            <label>Teslimat / Sefer Seçin</label>
+            <select value={activeId} onChange={(e) => e.target.value && nav(`/mal-kabul/${e.target.value}`)}>
+              <option value="">Sefer seçin…</option>
+              {listQ.data
+                ?.filter((t) => {
+                  const q = tripSearch.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    t.referenceNo.toLowerCase().includes(q) ||
+                    t.destinationName.toLowerCase().includes(q) ||
+                    (t.supplierName ?? '').toLowerCase().includes(q)
+                  );
+                })
+                .map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.referenceNo} · {t.destinationName} ({t.counts.received}/{t.counts.total}) — {t.statusLabel}
+                  </option>
+                ))}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      {error && <div className="error">{error}</div>}
+      {success && <div className="success">{success}</div>}
+
+      {!trip && !listQ.isLoading && (
+        <div className="card muted">
+          İç kabul bekleyen veya teslim edilmiş sefer bulunmuyor.
+        </div>
+      )}
+
+      {trip && (
+        <>
+          <div className="card flush" style={{ borderLeft: '4px solid var(--accent)' }}>
+            <div className="card-header">
+              <div>
+                <h2>
+                  {trip.batch.referenceNo} · {trip.destinationName}{' '}
+                  <span className={`badge ${trip.status === 'COMPLETED' ? 'ACTIVE' : 'DRAFT'}`} style={{ marginLeft: 8 }}>
+                    {trip.statusLabel}
+                  </span>
+                </h2>
+                <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
+                  Getiren:{' '}
+                  <strong>
+                    {trip.assignees?.length
+                      ? trip.assignees.map((a) => a.name).join(', ')
+                      : trip.assignedTo?.name ?? '—'}
+                  </strong>{' '}
+                  · Teslim Alan:{' '}
+                  <strong>
+                    {trip.receivers?.length
+                      ? trip.receivers.map((r) => r.name).join(', ')
+                      : trip.handedOverTo?.name ?? '—'}
+                  </strong>
+                </div>
+              </div>
+
+              {trip.status === 'HANDED_OVER' && (
+                <button className="primary" disabled={busy} onClick={acceptDelivery}>
+                  Teslimatı Aldım (Onayla)
+                </button>
+              )}
+            </div>
+
+            <div style={{ padding: '14px 20px' }}>
+              <div className="meta-grid">
+                <div className="meta-item">
+                  <label>Depoya Geliş / Teslim</label>
+                  <div className="meta-value" style={{ fontSize: 13 }}>{fmt(trip.arrivedAtWarehouseAt)}</div>
+                </div>
+                <div className="meta-item">
+                  <label>Depo Elemanı Onayı</label>
+                  <div className="meta-value" style={{ fontSize: 13 }}>{fmt(trip.receiverAcceptedAt)}</div>
+                </div>
+                <div className="meta-item">
+                  <label>İç Kabul İlerleme</label>
+                  <div className="meta-value">
+                    <strong>{trip.counts.goodsReceived}</strong> / {trip.counts.preAccepted} cihaz
+                  </div>
+                </div>
+                <div className="meta-item">
+                  <label>Okutulmayı Bekleyen</label>
+                  <div className="meta-value" style={{ color: trip.counts.waitingGoodsReceipt > 0 ? 'var(--warn)' : 'var(--ok)' }}>
+                    {trip.counts.waitingGoodsReceipt} cihaz
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {canScan && (
+            <div style={{ display: 'grid', gridTemplateColumns: '1.1fr 1fr', gap: 16, marginBottom: 16 }}>
+              <form className="card" style={{ marginBottom: 0 }} onSubmit={handleSubmitScan}>
+                <h2 style={{ marginTop: 0 }}>ERP Seri Numarası Okut</h2>
+                <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>
+                  Dış kabulde yapıştırılan <strong>10 haneli ERP seri barkodunu</strong> (S) okutun. Okutulan ürün{' '}
+                  <strong>İç Kabul Deposu</strong>&apos;na alınır.
+                </p>
+                <div className="toolbar" style={{ marginBottom: 14 }}>
+                  <input
+                    ref={inputRef}
+                    autoFocus
+                    placeholder="10 haneli ERP seri numarasını okutun…"
+                    value={serialInput}
+                    onChange={(e) => setSerialInput(e.target.value)}
+                    style={{ flex: 1, fontSize: 16, padding: '10px 12px', fontFamily: 'monospace' }}
+                  />
+                  <button className="primary" disabled={busy || !serialInput.trim()}>
+                    Kabul Et
+                  </button>
+                  {waitingUnits.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={scanAllErpSerials}
+                      style={{ whiteSpace: 'nowrap' }}
+                    >
+                      Tüm Ürünlerin Serisini Okut ({waitingUnits.length})
+                    </button>
+                  )}
+                </div>
+
+                <div style={{ paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                  {waitingUnits.length > 0 && (
+                    <div className="field">
+                      <label>Eksik ürün varsa açıklama zorunludur ({waitingUnits.length} ürün henüz okutulmadı)</label>
+                      <input
+                        value={completionNote}
+                        onChange={(e) => setCompletionNote(e.target.value)}
+                        placeholder="Örn. 1 adet araçta unutuldu / eksik geldi…"
+                      />
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    className={waitingUnits.length === 0 ? 'primary' : ''}
+                    disabled={busy || (waitingUnits.length > 0 && !completionNote.trim())}
+                    onClick={finishGoodsReceipt}
+                  >
+                    {waitingUnits.length === 0 ? 'İç Kabulü Tamamla ✓' : 'Eksik Açıklamasıyla İç Kabulü Tamamla'}
+                  </button>
+                </div>
+              </form>
+
+              <div className="card flush" style={{ marginBottom: 0 }}>
+                <div className="card-header">
+                  <h2>Son Okutulan ERP Seriler ({scanLog.length})</h2>
+                </div>
+                {scanLog.length === 0 ? (
+                  <div className="muted" style={{ padding: '16px 20px', fontSize: 13 }}>
+                    Henüz ERP seri okutulmadı. Okutucuyla seri barkodunu okutun veya listeden simüle edin.
+                  </div>
+                ) : (
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Saat</th>
+                        <th>ERP Seri No</th>
+                        <th>Tür</th>
+                        <th>Ürün</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {scanLog.slice(0, 8).map((s, idx) => (
+                        <tr key={`${s.erpSerial}-${idx}`}>
+                          <td className="muted" style={{ fontSize: 12 }}>{s.at}</td>
+                          <td><span className="code-pill">{s.erpSerial}</span></td>
+                          <td>
+                            <span
+                              className="badge DRAFT"
+                              style={
+                                s.receiptKind === 'EXTRA'
+                                  ? { background: '#fef3c7', color: '#92400e' }
+                                  : s.receiptKind === 'SUBSTITUTE'
+                                    ? { background: '#dbeafe', color: '#1e40af' }
+                                    : undefined
+                              }
+                            >
+                              {UNIT_RECEIPT_KIND_TR[s.receiptKind ?? 'PLANNED'] ?? 'Planlanan'}
+                            </span>
+                          </td>
+                          <td style={{ fontSize: 13 }}>{s.productName}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Bekleyen (Yolda) ve İç Kabul Edilen Cihazlar */}
+          {waitingUnits.length > 0 && (
+            <div className="card flush">
+              <div className="card-header">
+                <h2>Okutulmayı Bekleyen Ürünler ({waitingUnits.length})</h2>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  Dış kabulde seri verilen ancak henüz İç Kabulde okutulmayan cihazlar
+                </span>
+              </div>
+              <table>
+                <thead>
+                  <tr>
+                    <th>ERP Seri No</th>
+                    <th>Tür</th>
+                    <th>Ürün</th>
+                    <th>Barkod</th>
+                    <th>Dış Kabul Zamanı</th>
+                    {canScan && <th>Simülasyon</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {waitingUnits.map((u) => (
+                    <tr key={u.id}>
+                      <td><span className="code-pill">{u.erpSerial}</span></td>
+                      <td>
+                        <span
+                          className="badge DRAFT"
+                          style={
+                            u.receiptKind === 'EXTRA'
+                              ? { background: '#fef3c7', color: '#92400e' }
+                              : u.receiptKind === 'SUBSTITUTE'
+                                ? { background: '#dbeafe', color: '#1e40af' }
+                                : undefined
+                          }
+                        >
+                          {UNIT_RECEIPT_KIND_TR[u.receiptKind ?? 'PLANNED'] ?? 'Planlanan'}
+                        </span>
+                      </td>
+                      <td>
+                        {u.productId ? <Link to={`/urunler/${u.productId}`}>{u.productName}</Link> : u.productName}
+                        {u.extraNote && <div className="muted" style={{ fontSize: 11.5 }}>{u.extraNote}</div>}
+                      </td>
+                      <td><span className="code-pill">{u.barcodeCode ?? u.sku}</span></td>
+                      <td className="muted" style={{ fontSize: 12.5 }}>{fmt(u.preAcceptedAt)}</td>
+                      {canScan && (
+                        <td>
+                          <button type="button" className="sm" disabled={busy} onClick={() => scanErpSerial(u.erpSerial)}>
+                            Seriyi Okut
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {receivedUnits.length > 0 && (
+            <div className="card flush">
+              <div className="card-header">
+                <h2>İç Kabul Deposuna Alınanlar ({receivedUnits.length})</h2>
+              </div>
+              <table>
+                <thead>
+                  <tr>
+                    <th>ERP Seri No</th>
+                    <th>Tür</th>
+                    <th>Ürün</th>
+                    <th>Barkod</th>
+                    <th>Durum</th>
+                    <th>İç Kabul Zamanı</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {receivedUnits.slice(0, 50).map((u) => (
+                    <tr key={u.id}>
+                      <td><span className="code-pill">{u.erpSerial}</span></td>
+                      <td>
+                        <span
+                          className="badge DRAFT"
+                          style={
+                            u.receiptKind === 'EXTRA'
+                              ? { background: '#fef3c7', color: '#92400e' }
+                              : u.receiptKind === 'SUBSTITUTE'
+                                ? { background: '#dbeafe', color: '#1e40af' }
+                                : undefined
+                          }
+                        >
+                          {UNIT_RECEIPT_KIND_TR[u.receiptKind ?? 'PLANNED'] ?? 'Planlanan'}
+                        </span>
+                      </td>
+                      <td>
+                        {u.productId ? <Link to={`/urunler/${u.productId}`}>{u.productName}</Link> : u.productName}
+                        {u.extraNote && <div className="muted" style={{ fontSize: 11.5 }}>{u.extraNote}</div>}
+                      </td>
+                      <td><span className="code-pill">{u.barcodeCode ?? u.sku}</span></td>
+                      <td><span className="badge ACTIVE">{UNIT_STATUS_TR[u.status] ?? u.status}</span></td>
+                      <td className="muted" style={{ fontSize: 12.5 }}>{fmt(u.goodsReceivedAt)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+    </>
+  );
+}

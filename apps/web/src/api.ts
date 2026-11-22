@@ -47,6 +47,9 @@ async function request<T>(path: string, init: RequestInit, jsonMode: boolean, re
     window.dispatchEvent(new Event('tc-logout'));
   }
   if (!res.ok) {
+    if (res.status === 413) {
+      throw new ApiError(413, 'Gönderilen veri boyutu izin verilen sınırı aşıyor (Maksimum 25 MB)');
+    }
     const body = await res.json().catch(() => ({}));
     const msg = Array.isArray(body.message) ? body.message.join(', ') : body.message ?? 'İşlem başarısız';
     throw new ApiError(res.status, msg, body.problems);

@@ -1,0 +1,71 @@
+import {
+  canCompleteQc,
+  canCorrectQc,
+  canHandoverToQc,
+  canPutaway,
+  canReleaseFromQc,
+  canScanForQc,
+  computeTransferCounts,
+  statusForPutawayLocation,
+  suggestWarehouseCategoryForGrade,
+} from './qc-rules';
+
+describe('qc-rules', () => {
+  it('durum geçiş kurallarını doğru uygular', () => {
+    expect(canHandoverToQc('STAGING')).toBe(true);
+    expect(canHandoverToQc('RETURN_QUARANTINE')).toBe(true);
+    expect(canHandoverToQc('SELLABLE')).toBe(true);
+    expect(canHandoverToQc('SELLABLE_PENDING_PUTAWAY')).toBe(true);
+    expect(canHandoverToQc('QC_PENDING')).toBe(false);
+
+    expect(canScanForQc('QC_PENDING')).toBe(true);
+    expect(canScanForQc('QC_IN_PROGRESS')).toBe(true);
+    expect(canScanForQc('STAGING')).toBe(false);
+
+    expect(canCompleteQc('QC_IN_PROGRESS')).toBe(true);
+    expect(canCompleteQc('QC_PENDING')).toBe(false);
+
+    expect(canCorrectQc('QC_DONE_AWAITING_RELEASE')).toBe(true);
+    expect(canReleaseFromQc('QC_DONE_AWAITING_RELEASE')).toBe(true);
+    expect(canReleaseFromQc('QC_IN_PROGRESS')).toBe(false);
+
+    expect(canPutaway('SELLABLE_PENDING_PUTAWAY')).toBe(true);
+    expect(canPutaway('SELLABLE')).toBe(true);
+    expect(canPutaway('QC_DONE_AWAITING_RELEASE')).toBe(false);
+  });
+
+  it('raf türüne göre hedef cihaz durumunu belirler', () => {
+    expect(statusForPutawayLocation('SELLABLE_SHELF')).toBe('SELLABLE');
+    expect(statusForPutawayLocation('SERVICE')).toBe('IN_SERVICE');
+    expect(statusForPutawayLocation('EXTERNAL_SERVICE')).toBe('EXTERNAL_SERVICE');
+    expect(statusForPutawayLocation('SCRAP')).toBe('SCRAP');
+  });
+
+  it('kısmi çıkışlarda Teslim Adet ve KALAN sayısını doğru hesaplar', () => {
+    const counts = computeTransferCounts([
+      { unitStatus: 'SELLABLE_PENDING_PUTAWAY', hasAcceptedRelease: true, hasPendingRelease: false },
+      { unitStatus: 'SELLABLE', hasAcceptedRelease: true, hasPendingRelease: false },
+      { unitStatus: 'QC_DONE_AWAITING_RELEASE', hasAcceptedRelease: false, hasPendingRelease: true },
+      { unitStatus: 'QC_IN_PROGRESS', hasAcceptedRelease: false, hasPendingRelease: false },
+      { unitStatus: 'QC_PENDING', hasAcceptedRelease: false, hasPendingRelease: false },
+    ]);
+
+    expect(counts).toEqual({
+      total: 5,
+      released: 2,
+      remaining: 3,
+      pendingRelease: 1,
+      qcPending: 1,
+      qcInProgress: 1,
+      awaitingRelease: 0,
+    });
+  });
+
+  it('kalite derecesine göre depo kategorisi önerir', () => {
+    expect(suggestWarehouseCategoryForGrade('A')).toBe('SELLABLE');
+    expect(suggestWarehouseCategoryForGrade('B')).toBe('SELLABLE');
+    expect(suggestWarehouseCategoryForGrade('C')).toBe('OUTLET');
+    expect(suggestWarehouseCategoryForGrade('D2')).toBe('OUTLET');
+    expect(suggestWarehouseCategoryForGrade('E1')).toBe('SERVICE');
+  });
+});

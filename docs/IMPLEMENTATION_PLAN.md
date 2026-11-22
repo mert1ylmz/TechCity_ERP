@@ -1,17 +1,18 @@
 # Tech City ERP — Kapsamlı Uygulama Planı
 
-## ▶ İlerleme Durumu (son güncelleme: 2026-11-17)
+## ▶ İlerleme Durumu (son güncelleme: 2026-11-18)
 
-**Şu an: Faz 1 kodu yazıldı, kurumsal tema uygulandı; yerel doğrulama ve tespit edilen küçük düzeltmeler bekliyor.** Sıradaki iş: Faz 2.
+**Şu an: Planın tüm adımları tamamlandı — dallanmış kategori yolu gösterimi, 2 aşamalı kabul (Ön Kabul `/on-kabul` + Mal Kabul `/mal-kabul`), satın alma → kart hazırlığı → ön kabul seferi → depo teslimatı tam izlenebilirliği (`ProcessEvent`, `PreAcceptTrip`), `Görevlerim` (`/gorevlerim`), Yönetim Paneli (`/yonetim`), yeni Kalite Kontrol teslim/kabul/muayene/düzeltme/kısmi çıkış zinciri (`/kalite-kontrol`) ve Rafa Yerleştirme (`/depolar`) tamamlandı.**
+- **Sonraki aşamalar:** Faz 5 Lojistik (sipariş, rezervasyon, toplama, paketleme, kargo, iade karantinası ve 360° cihaz tarihçesi) ve Pazaryeri entegrasyonları.
 
 | Faz | Durum | Not |
 |---|---|---|
-| 0 Hazırlık | 🟡 Kısmen | Monorepo, tasarım temeli ve veri modeli tamam. Açık sorular (§13), sunucu bilgisi (§12) ve pazaryeri başvuruları bekliyor. |
-| 1 Temel | 🟡 Kod hazır, doğrulanıyor | Kimlik/yetki, denetim izi, katalog (Aşama 1), lokasyon/Unit/StockMovement şeması yazıldı. API/web derleniyor, 5 birim testi geçiyor. **Gerçek PostgreSQL üzerinde migrasyon, seed ve giriş henüz doğrulanmadı.** |
-| 2 Giriş | ⬜ Başlamadı | Etiket yazıcısı modeli gerekli. |
-| 3 Kalite & Servis | ⬜ | |
-| 4 Satış hazırlığı | ⬜ | |
-| 5 Lojistik | ⬜ | |
+| 0 Hazırlık | 🟡 Kısmen | Monorepo, tasarım temeli ve veri modeli tamam. Yazıcı modelleri netleşti (Zebra ZD421 + Zjiang POS-9210). |
+| 1 Temel | 🟢 Tamamlandı | Kimlik/yetki, denetim izi, katalog, Excel içe aktarım, stok görünümü, fiyat/KDV/etiket/SKU2, pazaryeri hazırlık denetimi ve migrasyonlar (`0003`, `0004`, `0005`) uygulandı. |
+| 2 Giriş | 🟢 Tamamlandı | Mal kabul (`/mal-kabul`), kabul sepeti (biriktirerek toplu üretim), anlık tekli kabul + canlı log, başlangıç seri ayarı, 10 haneli ERP seri, `/cihazlar`, 50×30 mm USB + ZPL/TSPL motoru. |
+| 3 Kalite & Servis | 🟢 Tamamlandı | Depo Yöneticisi → KK Yöneticisi teslim fişi (`QcTransfer`, `KALAN` takibi), KK Elemanı ERP seri okutma + teslim alma saati (`startedAt`) + Kalite Derecesi & QC Yorumu + sağ üst köşe dereceli 50×30 mm etiket (V/K kaldırıldı), KK Yöneticisi düzeltme kaydı (`isCorrection`), kısmi/tam Depo çıkış fişi (`QcRelease`) ve Depo onayı, iç/dış teknik servis (`/teknik-servis`) ve migrasyon (`20261118202843_qc_handover_release_putaway`). |
+| 4 Satış hazırlığı | 🟢 Tamamlandı | Depo personeli tarafından `/depolar` ekranında kalite derecesine göre raflara yerleştirme (`SELLABLE_PENDING_PUTAWAY` → `SELLABLE` / `IN_SERVICE` / `SCRAP`). |
+| 5 Lojistik | ⬜ Sıradaki | Sipariş, rezervasyon, toplama, paketleme, kargo, iade karantinası ve 360° cihaz tarihçesi. |
 | 6 Pazaryeri-A | ⬜ | |
 | 7 Pazaryeri-B | ⬜ | |
 | 8 POS | ⬜ | |
@@ -23,10 +24,12 @@
 - [x] Kimlik doğrulama (Argon2, kilitleme, refresh döndürme) ve izin tabanlı yetki
 - [x] Denetim izi (iş kaydıyla aynı transaction)
 - [x] Katalog: marka, kategori, ürün, varyant, barkod/mağaza kodu (`codeType`), ortak barkod uyarısı, durum akışı, sürüm kontrolü
-- [x] Excel / CSV içe aktarım: esnek sütun eşleştirme, önizleme, otomatik taslak kart + alım partisi (`PurchaseBatch`) açılışı
-- [x] Web: kurumsal tema, giriş, ürün listesi (sayfalama + eksik bilgi filtresi), ürün detay (düzenleme + ortak barkod bağlantıları), Excel sihirbazı, alım partileri
-- [x] Yerel doğrulama: `db:migrate`, `db:seed`, giriş (PostgreSQL 16 / port 5433 üzerinde doğrulandı)
-- [ ] Yeni migrasyonu uygulama: `20261117000003_catalog_import_shared_barcode` (`npm run db:migrate`)
+- [x] Katalog genişletmeleri: ürün etiketleri (`tags`), `sku2`, `supplierCode`, `listPrice`, `salePrice` (otomatik liste fiyatıyla senkronizasyon + manuel ezme), `vatRate`, oluşturulma/değiştirilme tarihleri ve Pazaryeri Satışa Uygunluk Denetim Paneli (`checkMarketplaceReadiness`)
+- [x] Katalog listesinde ayrıştırılmış stok görünümü: Depo fiziksel/satılabilir stoğu ve alım partilerinden beklenen stok (`X Depoda (Y Satılabilir)` / `+Z Beklenen`)
+- [x] Excel / CSV içe aktarım: esnek sütun eşleştirme (`sku2`, `supplierCode`, `Satıcı Stok Kodu`, `listPrice`, `salePrice`, `vatRate`, `tags` dahil), önizleme (barkod bulunamazsa/iç barkodsa satıcı stok koduyla sistem içi eşleştirme + **yeni ürünleri Hepsiburada API / barkoddan çekme, satır bazında link yapıştırma ve tek tek onaylayarak kataloğa kaydetme**), otomatik taslak kart + alım partisi (`PurchaseBatch`) açılışı
+- [x] Otomatik Katalog Zenginleştirme & Linkten Çekme (`HepsiburadaService`, `EnrichmentService`): `HB_MERCHANT_ID`/`HB_SERVICE_KEY`/`HB_USER_AGENT` ile Hepsiburada API entegrasyonu, `POST /api/catalog/products/fetch-from-url` ile pazaryeri linkinden ürün adı, açıklama, görsel (`imageUrl`/`images`), marka ve **en alt kategoriye kadar (`ensureCategoryPath`)** tam kategori yolunun otomatik çekilmesi
+- [x] Web: kurumsal tema, giriş, ürün listesi (sayfalama + eksik bilgi filtresi + stok + **barkod/mağaza kodu sütunu** + **arşiv nedeni gösterimi**), ürün detay (düzenleme + **barkod/satıcı koduyla eksikleri getir** butonu + varyant fiyat/kod modalı + ortak barkod bağlantıları + hazırlık denetimi + **arşiv gerekçesi kartı**), Excel sihirbazı (**yatay kaydırmasız tam sığdırılmış önizleme tablosu**), alım partileri
+- [x] Veritabanı ve migrasyonlar: `20261117000004_product_pricing_tags_sku2` ve `20261117000005_archive_reason` PostgreSQL 16 (port 5433) üzerine uygulandı; `npm run build` ve `npm test` (8/8) doğrulandı
 - [ ] Pazaryeri API'lerinden asenkron/manuel katalog zenginleştirme işçisi (Hepsiburada, idefix, PTTAVM API bilgileri bağlandığında)
 - [ ] Kullanıcı/rol yönetimi ekranı
 - [ ] Entegrasyon testleri (gerçek PostgreSQL)
@@ -34,7 +37,80 @@
 - [ ] Tasarım sistemi dokümantasyonu (Storybook)
 - [ ] Token'ları `sessionStorage`'dan httpOnly cookie'ye taşıma (üretim öncesi)
 
-### Ortam notları
+### Faz 1 saha testi bulguları (gerçek alım dosyası: 462 satır, 10 sütun, .xlsx)
+
+**Doğrulananlar:** farklı barkod türleri ve pazaryeri kodları doğru tanındı; kategori eşleştirme çalıştı; ortak barkodlar eksiksiz raporlandı; işlem hızlıydı.
+**Henüz test edilmeyenler (gerçek dosyada yoktu):** boş barkodlu satır, negatif/sıfır stok. → "Sınır test planı"nda kalıyor.
+
+| # | Bulgu | Durum | Neden | Çözüm ve Sonuç |
+|---|---|---|---|---|
+| B1 | Varyant fiyatı güncellenirken `Internal Server Error` (sku2 / tedarikçi kodu boşken) | 🟢 Çözüldü | Arayüz boş alanları `null` gönderiyordu; `updateVariant` içinde `dto.sku2.trim()` / `dto.supplierCode.trim()` doğrudan çağrıldığı için TypeError 500 dönüyordu. | Serviste `dto.sku2?.trim() \|\| null` ve `dto.supplierCode?.trim() \|\| null` ile güvenli işleme yapıldı; null gönderildiğinde hata vermeden null olarak kaydedilmesi sağlandı. |
+| B2 | Açıklama girilince tamamlanma yüzdesi değişmedi | 🟢 Çözüldü | Açıklama en az 10 karakter şartı var; `deneme123` (9 karakter) yetersizdi. Arayüz bunu açıkça bildirmiyordu. | Düzenleme modalında canlı karakter sayacı (`X / 10 karakter`), checklist ipucunda tam eksik sayısı gösterimi (`şu an: X/10 karakter`), ve işlem tamamlandığında yeşil bildirim eklendi. Birim test ile doğrulandı. |
+| B3 | Excel içe aktarım onay (commit) adımında `Request Entity Too Large` (413) | 🟢 Çözüldü | `main.ts` içinde gövde limiti tanımlı değildi; Express JSON varsayılanı 100 KB idi. 462 satırlık onay yükü (~140 KB) bu sınırı aşıyordu. | `main.ts` içinde `bodyParser: false` ile `express.json({ limit: '25mb' })` ve `express.urlencoded({ extended: true, limit: '25mb' })` tanımlandı. Multer dosya boyutu 25 MB'a çıkarıldı. `api.ts`'de 413 için Türkçe anlaşılır hata mesajı eklendi. |
+
+#### B1, B2, B3 Doğrulama Sonuçları
+- `npm run build` (`@techcity/shared`, `@techcity/api`, `@techcity/web`) başarıyla derlendi.
+- `npm test` kapsamında 8 birim testin (karakter uzunluğu, durum geçişleri, barkod tanıma) tamamı başarıyla geçti.
+
+#### Sırada Bekleyen Testler
+- [x] B1: `updateVariant` null güvenliği ve fiyat düzenleme
+- [x] B2: Açıklama karakter sayacı, ipucu ve onay mesajları
+- [x] B3: Gövde ve dosya yükleme limitleri (25 MB), Türkçe 413 hata yönetimi
+- [ ] Sınır test planı (CSV `;`/`,` + BOM, boş barkod, negatif/sıfır stok, bozuk fiyat/KDV formatları, tekrarlı yükleme, ortak barkod, bilgi tamamlama + aktivasyon, 5.000 satır performansı): İleri fazlara geçmeden önce doğrulanacak.
+
+### Faz 2 Giriş ve Mal Kabul Mimarisi (Planlanan)
+
+**Yazıcı ve Donanım Altyapısı (USB Bağlantılı):**
+- **Bağlantı Türü:** Her iki yazıcı da istemci bilgisayarlara **USB** üzerinden bağlıdır. Web tarayıcısı üzerinden doğrudan işletim sistemi yazıcı sürücüsü (Raw / Generic Text veya standart grafik sürücü) ve WebUSB / Print Dialog entegrasyonu ile çıktı verilir.
+- **İlk Giriş / Mal Kabul Etiketlemesi:** Zebra ZD421 (Ribonlu, ZPL komut dili ve 50x30 mm termal transfer).
+- **Yeniden Etiketleme / QC Servis:** Zjiang POS-9210 (TSPL / ESC-POS doğrudan termal ve 50x30 mm).
+- **Yedek / Evrensel Çıktı:** Tarayıcı üzerinden doğrudan 50x30 mm SVG / HTML piksel-kusursuz (pixel-perfect) CSS baskı ve PDF yazdırma.
+
+**50x30 mm Etiket Yerleşimi ve Görsel Şablonu (Güncel Çift Barkodlu Hiyerarşi):**
+Etikette yukarıdan aşağıya tam olarak aşağıdaki öğeler yer alır:
+1. **En Üstte:** Ürün Adı (`productName`).
+2. **Altında:** Ürün Barkodunun Çizgili Gösterimi (Code128) ve sağ yanında **`B`** işareti.
+3. **Hemen Altında:** Ürün Barkod Numarası (`barcodeCode`).
+4. **Altında:** 10 Haneli ERP Seri Numarasının Çizgili Barkod Gösterimi (Code128) ve sağ yanında **`S`** işareti.
+5. **En Altta:** 10 Haneli ERP Seri Numarası (`1000000000`...).
+
+**Yazıcı & Okuyucu Donanım Notları:**
+- **Tarayıcı Baskı Önizlemesi (Pixa Benzeri Akış):** Yazdır butonuna basıldığında pop-up engeline takılmadan doğrudan Google Chrome yazdırma önizleme penceresi (`50×30 mm` sayfa boyutu) açılır; buradan USB ile bağlı Zebra ZD421 veya Zjiang POS-9210 seçilerek yazdırılır.
+- **Ham Komut İndirme:** Windows'ta `.zpl` uzantısı medya oynatıcı (Zune Playlist) ile çakıştığı için ham ZPL/TSPL çıktıları `.txt` uzantısıyla indirilir.
+- **Barkod Okuyucu (NETUM NT-2028):** USB kablo veya 2.4GHz USB dongle ile HID Klavye modunda çalışır. Mal Kabul ekranında global tarayıcı dinleyicisi, otomatik odaklama ve sesli onay/uyarı geri bildirimi sağlanır.
+
+**Mal Kabul & Seri Üretim Akışı:**
+1. **Tekli / Doğrudan Kabul (Anlık Mod):** Barkod okutulur okutulmaz (veya parti listesinden `+1 Anlık Üret` tıklandığında) 1 adet seri üretilir, tekil etiket basılır ve ekrandaki **Anlık Üretim Logu**nda (Saat, Ürün, Barkod, ERP Seri No) anında görünür.
+2. **Kabul Sepeti / Biriktirerek Toplu Kabul (Batch Staging):** Personel aynı veya farklı ürünleri ardışık okutarak bir kabul sepetinde biriktirir (örn. 10 adet aynı iPhone veya 15 farklı cihaz). "Serileri Üret ve Yazdır" dendiğinde 10 cihaz için 10 sıralı ERP serisi (`1000000000`...) tek seferde atomik üretilir, **Barkod ↔ ERP Seri No** eşleşmesi yan yana listelenir ve Zebra ZD421'e 10'luk etiket kuyruğu gönderilir.
+3. **Parti Kalanı Toplu Kabul:** Koli veya irsaliyenin kalan adetleri için tek tıkla toplu seri ve toplu etiket dökümü.
+4. **Depo Konumu:** Üretilen tüm birimler ilk aşamada `STAGING` konumuna ve `RECEIVED` statüsüne alınır; satışa çıkamaz. Append-only `StockMovement` kaydı düşülür.
+5. **Başlangıç Seri Numarası Ayarı:** Şirkette halihazırda üretilmiş seri numaraları varsa çakışmayı önlemek için `erp_serial_seq` sayacı arayüzden istenen 10 haneli bir başlangıç numarasına (`1000000000`–`9999999999`) ayarlanabilir (mevcut en yüksek seriden küçük olamaz).
+
+### Faz 3 Kalite Kontrol (QC), Teknik Servis ve Depo/Raf Yönlendirmesi (Planlanan)
+
+**Kurallar:**
+- **Zorunlu QC:** Mal kabulden gelen her ürün tek tek kalite kontrolden geçmek zorundadır (toplu geçiş yoktur).
+- **Kalite Dereceleri (Grade):** `A`, `B`, `C`, `D1`, `D2`, `D3`, `E1`, `E2`, `E3`.
+- **Barkod Sonek & Yeniden Etiketleme Kuralı (Zjiang POS-9210):**
+  - **Outlet ürün** olarak işaretlenirse etiket barkodunun sonuna **`V`** eklenir.
+  - **Kutu hasarlı** olarak işaretlenirse etiket barkodunun sonuna **`K`** eklenir.
+  - Bu cihazlar için yeniden 50×30 mm etiket basılır.
+- **Depo & Raf Kodu Yönlendirmesi:**
+  - Kusursuz/sağlam ürünler sağlam ürün deposundaki raflara, outlet/kutu hasarlı ürünler ise kendi ilgili depolarındaki özgün raf kodlarına (`Location`: depo kodu + raf numarası) yönlendirilir.
+- **Donanımsız Test Modu (Simülasyon):**
+  - Fiziksel barkod okuyucu ve yazıcıya erişim olmadan test edebilmek için:
+    - [ ] QC ve Servis ekranlarında kuyruktan tek tıkla **"Seriyi Okut (Simülasyon)"** butonuyla donanımsız test.
+    - [ ] `V` / `K` sonekli yeniden etiketlemede tarayıcı önizlemesi ve Labelary için ZPL/TSPL metin çıktısı kontrolü.
+    - [ ] Depo/raf kodu atama ve stok hareketi (`StockMovement`) doğrulaması.
+
+### Faz 3.1 Depo/Raf İnceleme ve Personel/Tarih İzlenebilirliği (Tamamlandı)
+- [x] **Depo & Raf Bazlı Ürün Listeleme ve Filtreleme:** `/depolar` ekranında bir deponun üzerine tıklandığında o depodaki tüm raflarda bulunan cihazlar, belirli bir raf koduna tıklandığında ise yalnızca o raftaki cihazlar (arama, kalite derecesi `A–E3`, koşul `Normal`/`V`/`K` filtreleriyle birlikte) listelenir.
+- [x] **QC & Teknik Servis Giriş-Çıkış Tarihi ve Personel Adı:**
+  - Kalite Kontrol (`/kalite-kontrol`) ve Teknik Servis (`/teknik-servis`) tablolarında işlemin **giriş tarihi** (`createdAt`), **çıkış/kapanış tarihi** (`closedAt` / QC tamamlanma) ve **işleme alan personelin adı** (`User.fullName`) gösterilir.
+- [ ] **Gelecek Plan — Kullanıcı/Rol Yönetimi ve Otomatik Personel Ataması:**
+  - Yönetici panelinde kullanıcı oluşturma ve rol/yetki atama ekranı açılacak; sisteme kendi hesabıyla giriş yapan her personelin adı-soyadı Mal Kabul, QC ve Teknik Servis işlemlerine otomatik olarak işlenecektir.
+
+---
 - Geliştirme makinesinde Docker yok. PostgreSQL 16 (Homebrew) **5433** portunda çalışıyor, çünkü 5432'yi PostgreSQL 18 (EnterpriseDB) tutuyor. `.env` içindeki `DATABASE_URL` 5433'e ayarlı.
 - Redis ve MinIO henüz kullanılmıyor; Faz 2 ve sonrasında gerekecek.
 - Çalıştırma: `npm run db:migrate`, `npm run db:seed`, `npm run dev:api`, `npm run dev:web`.
@@ -106,7 +182,7 @@ flowchart LR
 | Üretici Seri/IMEI | `Unit.manufacturerSerial` | Ürün bazında benzersizlik uyarısı, IMEI için Luhn doğrulaması, çift kayıtta engel/uyarı |
 
 ### Çekirdek varlıklar
-`Product` → `Variant` (SKU) → `ProductBarcode` (`codeType` ile) + `CatalogEnrichmentSuggestion` (dış API önerileri); `Unit` (fiziksel cihaz); `Location` (tip: STAGING, RETURN_QUARANTINE, SELLABLE_SHELF, SERVICE, EXTERNAL_SERVICE, IN_TRANSIT, SCRAP, SOLD); `StockMovement`; `PurchaseRequest/Order/Receipt`; `Batch` (toplu alım partisi); `QCSession`; `ServiceOrder`; `AuthorizedServiceCase/Shipment`; `SalesOrder/Reservation/PickTask/Package/Shipment`; `ReturnCase`; `PriceHistory`; `Listing` (pazaryeri); `AuditLog`.
+`Product` (etiketler, açıklama, marka, kategori, durum, tarihçeler) → `Variant` (SKU, SKU 2, Tedarikçi Kodu, Liste Fiyatı, Satış Fiyatı, KDV Oranı) → `ProductBarcode` (`codeType` ile) + `CatalogEnrichmentSuggestion` (dış API önerileri); `Unit` (fiziksel cihaz); `Location` (tip: STAGING, RETURN_QUARANTINE, SELLABLE_SHELF, SERVICE, EXTERNAL_SERVICE, IN_TRANSIT, SCRAP, SOLD); `StockMovement`; `PurchaseRequest/Order/Receipt`; `PurchaseBatch` (alım partisi) / `PurchaseBatchItem`; `QCSession`; `ServiceOrder`; `AuthorizedServiceCase/Shipment`; `SalesOrder/Reservation/PickTask/Package/Shipment`; `ReturnCase`; `PriceHistory`; `Listing` (pazaryeri); `AuditLog`.
 
 ### Cihaz durum makinesi
 ```mermaid
@@ -140,6 +216,12 @@ stateDiagram-v2
 ### Aşama 1 — Katalog
 - Durumlar: Taslak → Aktif → Pasif → Arşiv. Aktif için zorunlu alan denetimi.
 - Seri takip politikası: Takipsiz / İsteğe bağlı / Zorunlu. **Aktif ürünlerde politika, hareket başladıktan sonra** yalnızca yetkili ve kontrollü geçişle değişir.
+- **Kapsamlı Ürün & Varyant Özellikleri:**
+  - **Ürün Seviyesi:** Ürün Adı, Marka, Model, Ürün Kategorisi, Ürün Etiketleri (tags: dizi olarak, örn. "Yeni", "Outlet", "Fırsat"), Açıklama alanı (description), Aktif/Taslak/Pasif durum seçimi, Oluşturulma (`createdAt`) ve Güncellenme (`updatedAt`) tarihleri.
+  - **Varyant Seviyesi:** Stok Kodu (SKU), Stok Kodu 2 (alternatif SKU), Tedarikçi Kodu (`supplierCode`), Liste Fiyatı (`listPrice`), Satış Fiyatı (`salePrice`), KDV Oranı (`vatRate`, varsayılan %20), Varyant Özellikleri (JSON), Tanımlı Barkod ve Mağaza Kodları.
+  - **Otomatik Fiyat Eşitleme Kuralı:** Liste fiyatı girildiğinde satış fiyatı otomatik olarak liste fiyatına eşitlenir. Satış fiyatı kullanıcı tarafından doğrudan elle güncellendiğinde özel satış fiyatı korunur.
+  - **Katalogda Ayrıştırılmış Stok Görünümü:** Ürün listesinde stok adedi tek bir belirsiz rakam yerine ayrıştırılmış olarak gösterilir: **"Depo Stoğu (Fiziksel/Satılabilir)"** ve **"Beklenen Stok (Alım Partisi)"** (Örn: `0 Fiziksel / 15 Beklenen`).
+  - **E-Ticaret Satış Uygunluğu (Marketplace Readiness) Kontrol Paneli:** Ürün kartında e-ticaret satışına engel teşkil eden eksikleri (Fiyat, KDV, Barkod doğrulaması, Kategori, Açıklama, Görsel) adım adım gösteren ve %100 olmadan pazaryerinde listelemeye izin vermeyen interaktif denetim paneli.
 - Dış kaynaktan barkod önerisi yalnızca **öneri**; insan onayı olmadan kaydedilmez.
 - **Mağaza Kodları ve Zenginleştirme (ERP/PIM Standardı):**
   - Barkodu olmayan ürünler için Hepsiburada (`HB_SKU`), Amazon (`AMAZON_ASIN`, `AMAZON_FNSKU`) ve diğer platform kodları `codeType` ayrımıyla ürün kartına kaydedilir; aynı ürün kartına sonradan gerçek EAN da eklenebilir.
