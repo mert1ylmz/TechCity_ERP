@@ -56,17 +56,19 @@ export const PERMISSION_META: Record<Permission, { group: string; label: string 
 
 export const DEFAULT_ROLES: Record<string, Permission[]> = {
   Yönetici: ALL_PERMISSIONS,
-  'Finans/Ticari': ['catalog.read', 'finance.view_cost', 'audit.read'],
+  'Finans/Ticari': ['catalog.read', 'audit.read'],
   'Satın Alma': [
     'catalog.read',
     'catalog.write',
     'receiving.read',
     'batch.assign',
+    'finance.view_cost',
     'document.read',
     'document.write',
   ],
   'Katalog Sorumlusu': ['catalog.read', 'catalog.write', 'catalog.activate', 'receiving.read', 'document.read'],
-  'Ön Kabul Görevlisi': ['catalog.read', 'receiving.read', 'preaccept.write', 'document.read', 'document.write'],
+  'Ön Kabul Görevlisi': ['receiving.read', 'preaccept.write', 'document.read', 'document.write'],
+  'Dış Kabul Görevlisi': ['receiving.read', 'preaccept.write', 'document.read', 'document.write'],
   'Depo Yöneticisi': [
     'catalog.read',
     'receiving.read',

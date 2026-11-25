@@ -2,19 +2,27 @@ import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Put, 
 import { AuditContext } from '../audit/audit.service';
 import { AuditCtx, AuthUser, CurrentUser, RequirePermissions } from '../auth/decorators';
 import {
+  ApproveBatchSubstitutionDto,
   AssignBatchDto,
   BindAlternateBarcodeDto,
+  BindBatchItemBarcodeDto,
+  BlindScanDto,
   CompleteCardWorkDto,
+  ConfirmPurchaseDto,
+  CreateDirectReceiptDto,
   CreateTripDto,
   GoodsReceiptScanDto,
   MarkShortageDto,
   PreAcceptDto,
   PreAcceptExtraDto,
   RejectTaskDto,
+  ResolveExtraUnitDto,
   SetPurchaserDto,
   SubstituteBatchItemDto,
+  ToggleBatchItemCancelDto,
   TripTransitionDto,
   UpdateBatchItemDto,
+  UpdateBatchWaybillDto,
 } from './dto';
 import { WorkflowService } from './workflow.service';
 
@@ -32,6 +40,17 @@ export class WorkflowController {
     return this.svc.myTasks(user, { scope, staffId });
   }
 
+  @RequirePermissions('user.manage')
+  @Delete('tasks/:type/:id')
+  deleteTask(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('type') type: string,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.svc.deleteTask(user, ctx, type, id);
+  }
+
   /** Görev atama listeleri (kullanıcı seçicileri). Yalnızca ad ve rol döner. */
   @Get('staff')
   staff(@Query('permission') permission?: string) {
@@ -39,16 +58,16 @@ export class WorkflowController {
   }
 
   // ── Alım partisi (satın alma belgesi) ──
-  @RequirePermissions('catalog.read')
+  @RequirePermissions('receiving.read')
   @Get('batches')
-  listBatches() {
-    return this.svc.listBatches();
+  listBatches(@CurrentUser() user: AuthUser) {
+    return this.svc.listBatches(user);
   }
 
-  @RequirePermissions('catalog.read')
+  @RequirePermissions('receiving.read')
   @Get('batches/:id')
-  getBatch(@Param('id', ParseUUIDPipe) id: string) {
-    return this.svc.getBatch(id);
+  getBatch(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.svc.getBatch(user, id);
   }
 
   @RequirePermissions('batch.assign')
@@ -115,6 +134,30 @@ export class WorkflowController {
     return this.svc.completeCardWork(user, ctx, id, dto);
   }
 
+  // ── Satın alma onayı & kısmi kalem iptali ──
+  @RequirePermissions('batch.assign')
+  @Post('batches/:id/confirm-purchase')
+  confirmBatchPurchased(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ConfirmPurchaseDto,
+  ) {
+    return this.svc.confirmBatchPurchased(user, ctx, id, dto);
+  }
+
+  @RequirePermissions('batch.assign')
+  @Post('batches/:id/items/:itemId/cancel')
+  toggleBatchItemCancel(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('itemId', ParseUUIDPipe) itemId: string,
+    @Body() dto: ToggleBatchItemCancelDto,
+  ) {
+    return this.svc.toggleBatchItemCancel(user, ctx, id, itemId, dto);
+  }
+
   // ── Dış kabul seferleri ──
   @RequirePermissions('batch.assign')
   @Post('batches/:id/trips')
@@ -125,6 +168,64 @@ export class WorkflowController {
     @Body() dto: CreateTripDto,
   ) {
     return this.svc.createTrip(user, ctx, id, dto);
+  }
+
+  @RequirePermissions('batch.assign')
+  @Post('batches/:id/direct-receipt')
+  createDirectReceipt(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: CreateDirectReceiptDto,
+  ) {
+    return this.svc.createDirectReceipt(user, ctx, id, dto);
+  }
+
+  @RequirePermissions('batch.assign')
+  @Patch('batches/:id/waybill')
+  updateBatchWaybill(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateBatchWaybillDto,
+  ) {
+    return this.svc.updateBatchWaybill(user, ctx, id, dto);
+  }
+
+  @RequirePermissions('batch.assign')
+  @Post('batches/:id/extra-units/:unitId/resolve')
+  resolveExtraUnit(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('unitId', ParseUUIDPipe) unitId: string,
+    @Body() dto: ResolveExtraUnitDto,
+  ) {
+    return this.svc.resolveExtraUnit(user, ctx, id, unitId, dto);
+  }
+
+  @RequirePermissions('batch.assign')
+  @Post('batches/:id/items/:itemId/approve-substitution')
+  approveBatchSubstitution(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('itemId', ParseUUIDPipe) itemId: string,
+    @Body() dto: ApproveBatchSubstitutionDto,
+  ) {
+    return this.svc.approveBatchSubstitution(user, ctx, id, itemId, dto);
+  }
+
+  @RequirePermissions('batch.assign')
+  @Post('batches/:id/items/:itemId/bind-barcode')
+  bindBatchItemBarcode(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('itemId', ParseUUIDPipe) itemId: string,
+    @Body() dto: BindBatchItemBarcodeDto,
+  ) {
+    return this.svc.bindBatchItemBarcode(user, ctx, id, itemId, dto);
   }
 
   @RequirePermissions('receiving.read')
@@ -141,8 +242,8 @@ export class WorkflowController {
 
   @RequirePermissions('receiving.read')
   @Get('trips/:id')
-  getTrip(@Param('id', ParseUUIDPipe) id: string) {
-    return this.svc.getTrip(id);
+  getTrip(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.svc.getTrip(user, id);
   }
 
   /** Sefer adımları (yola çıktım, vardım, dış kabulü bitirdim, teslim ettim, teslim aldım…). */
@@ -225,13 +326,35 @@ export class WorkflowController {
     return this.svc.deleteBatch(user, ctx, id);
   }
 
+  @RequirePermissions('batch.assign')
+  @Post('trips/:id/approve-pre-accept')
+  approvePreAccept(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.svc.approvePreAccept(user, ctx, id);
+  }
+
+  @RequirePermissions('preaccept.write')
+  @Post('trips/:id/blind-scan')
+  blindScan(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: BlindScanDto,
+  ) {
+    return this.svc.blindScan(user, ctx, id, dto);
+  }
+
   @RequirePermissions('preaccept.write')
   @Get('trips/:id/lookup-barcode')
   lookupBarcodeForTrip(
+    @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
     @Query('code') code: string,
   ) {
-    return this.svc.lookupBarcodeForTrip(id, code ?? '');
+    return this.svc.lookupBarcodeForTrip(user, id, code ?? '');
   }
 
   @RequirePermissions('preaccept.write')
@@ -271,11 +394,12 @@ export class WorkflowController {
   @RequirePermissions('preaccept.write')
   @Get('trips/:id/substitution-lookup')
   lookupSubstitutionCandidate(
+    @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
     @Query('originalItemId') originalItemId: string,
     @Query('code') code: string,
   ) {
-    return this.svc.lookupSubstitutionCandidate(id, originalItemId ?? '', code ?? '');
+    return this.svc.lookupSubstitutionCandidate(user, id, originalItemId ?? '', code ?? '');
   }
 
   @RequirePermissions('preaccept.write')
@@ -288,6 +412,16 @@ export class WorkflowController {
     @Body() dto: SubstituteBatchItemDto,
   ) {
     return this.svc.substituteBatchItem(user, ctx, id, itemId, dto);
+  }
+
+  @RequirePermissions('goods_receipt.write')
+  @Post('trips/:id/direct-prepare-serials')
+  directPrepareSerials(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.svc.directPrepareSerials(user, ctx, id);
   }
 
   @RequirePermissions('goods_receipt.write')

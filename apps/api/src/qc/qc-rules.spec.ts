@@ -5,7 +5,9 @@ import {
   canPutaway,
   canReleaseFromQc,
   canScanForQc,
+  checkShelfGradeCompatibility,
   computeTransferCounts,
+  inferExpectedGradeForLocation,
   statusForPutawayLocation,
   suggestWarehouseCategoryForGrade,
 } from './qc-rules';
@@ -67,5 +69,21 @@ describe('qc-rules', () => {
     expect(suggestWarehouseCategoryForGrade('C')).toBe('OUTLET');
     expect(suggestWarehouseCategoryForGrade('D2')).toBe('OUTLET');
     expect(suggestWarehouseCategoryForGrade('E1')).toBe('SERVICE');
+  });
+
+  it('raf kodundan veya tanımlı targetGrade üzerinden beklenen kalite derecesini çıkarır ve uyumsuzluğu tespit eder', () => {
+    expect(inferExpectedGradeForLocation('A01')).toBe('A');
+    expect(inferExpectedGradeForLocation('B01')).toBe('B');
+    expect(inferExpectedGradeForLocation('SGL-RAF-A01')).toBe('A');
+    expect(inferExpectedGradeForLocation('OUT-RAF-C02')).toBe('C');
+    expect(inferExpectedGradeForLocation('GENEL-01', 'B')).toBe('B');
+
+    const okMatch = checkShelfGradeCompatibility('A', 'A01', null, 'SELLABLE');
+    expect(okMatch.compatible).toBe(true);
+
+    const mismatch = checkShelfGradeCompatibility('B', 'A01', null, 'SELLABLE');
+    expect(mismatch.compatible).toBe(false);
+    expect(mismatch.expectedGrade).toBe('A');
+    expect(mismatch.actualGrade).toBe('B');
   });
 });

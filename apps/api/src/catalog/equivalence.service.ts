@@ -813,6 +813,54 @@ export class EquivalenceService {
   }
 
   /**
+   * Alternatif kod grubunu siler; bağlı varyantların grup bağlantısını koparır (ürün ve stoklara dokunmaz).
+   */
+  async deleteGroup(ctx: AuditContext, groupId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const group = await tx.productEquivalenceGroup.findUnique({
+        where: { id: groupId },
+        include: {
+          variants: { select: { id: true } },
+          aliases: { select: { oldCode: true } },
+        },
+      });
+      if (!group) throw new NotFoundException('Alternatif kod grubu bulunamadı');
+
+      const unlinkedVariantIds = group.variants.map((v) => v.id);
+      if (unlinkedVariantIds.length > 0) {
+        await tx.variant.updateMany({
+          where: { equivalenceGroupId: groupId },
+          data: { equivalenceGroupId: null },
+        });
+      }
+
+      await tx.productEquivalenceGroup.delete({ where: { id: groupId } });
+
+      await this.audit.log(
+        ctx,
+        'EQUIVALENCE_DELETE',
+        'ProductEquivalenceGroup',
+        groupId,
+        {
+          altCode: group.altCode,
+          canonicalName: group.canonicalName,
+          unlinkedVariantIds,
+          aliases: group.aliases.map((a) => a.oldCode),
+        },
+        { deleted: true },
+        tx,
+      );
+
+      return {
+        ok: true,
+        id: groupId,
+        altCode: group.altCode,
+        unlinkedCount: unlinkedVariantIds.length,
+      };
+    });
+  }
+
+  /**
    * İki grubu birleştirir: kaynak grubun üyeleri hedefe taşınır, kaynak altCode alias olarak hedefe yönlenir.
    */
   async mergeGroups(ctx: AuditContext, targetGroupId: string, sourceGroupId: string) {

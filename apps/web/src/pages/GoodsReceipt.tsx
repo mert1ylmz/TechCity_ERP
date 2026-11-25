@@ -2,6 +2,7 @@ import { FormEvent, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
+import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { PersonRef, UNIT_RECEIPT_KIND_TR, UNIT_STATUS_TR } from '../types';
 
 function playBeep(ok: boolean) {
@@ -44,6 +45,7 @@ interface TripDetail {
   batchId: string;
   status: string;
   statusLabel: string;
+  deliveryMode?: string;
   destinationName: string;
   arrivedAtWarehouseAt: string | null;
   handedOverAt: string | null;
@@ -55,12 +57,13 @@ interface TripDetail {
   assignees?: PersonRef[];
   handedOverTo: PersonRef | null;
   receivers?: PersonRef[];
-  counts: { preAccepted: number; goodsReceived: number; waitingGoodsReceipt: number };
+  counts: { preAccepted: number; goodsReceived: number; waitingGoodsReceipt: number; unserializedCount?: number };
   batch: { id: string; referenceNo: string; supplierName: string | null };
   units: {
     id: string;
     erpSerial: string;
     barcodeCode: string | null;
+    altCode?: string;
     receiptKind?: string;
     extraNote?: string | null;
     status: string;
@@ -73,11 +76,13 @@ interface TripDetail {
 }
 
 interface ScanResult {
+  generatedSerial?: boolean;
   unit: {
     id: string;
     erpSerial: string;
     productName: string;
     barcodeCode: string | null;
+    altCode?: string;
     receiptKind?: string;
     extraNote?: string | null;
     goodsReceivedAt: string;
@@ -108,7 +113,9 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [printLabels, setPrintLabels] = useState<PrintableLabel[] | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const lastScanGuardRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
 
   const listQ = useQuery({
     queryKey: ['goods-receipt-trips'],
@@ -161,7 +168,50 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
       });
       setSuccess('Teslimat onaylandı. Şimdi ürünlerin 10 haneli ERP seri numaralarını okutarak İç Kabul Deposuna alabilirsiniz.');
       refreshAll();
-      setTimeout(() => inputRef.current?.focus(), 100);
+      setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 100);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const isDirectWarehouse = trip?.deliveryMode === 'DIRECT_WAREHOUSE';
+
+  const prepareDirectSerials = async () => {
+    if (!trip) return;
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await api<{
+        createdCount: number;
+        createdUnits: {
+          id: string;
+          erpSerial: string;
+          barcodeCode: string | null;
+          altCode?: string;
+          productName: string;
+          variantSku: string;
+        }[];
+      }>(`/workflow/trips/${trip.id}/direct-prepare-serials`, { method: 'POST' });
+      if (res.createdUnits?.length > 0) {
+        setPrintLabels(
+          res.createdUnits.map((u) => ({
+            unitId: u.id,
+            erpSerial: u.erpSerial,
+            barcodeCode: u.barcodeCode ?? u.variantSku ?? u.erpSerial,
+            productName: u.productName,
+            altCode: u.altCode || undefined,
+          })),
+        );
+        setSuccess(
+          `${res.createdCount} adet ürün için 10 haneli ERP seri numarası hazırlandı! Etiketleri yazdırıp ürünlere yapıştırabilirsiniz.`,
+        );
+      } else {
+        setSuccess('Tüm beklenen ürünlerin ERP seri numaraları zaten hazırlanmış.');
+      }
+      refreshAll();
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -171,6 +221,12 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
 
   const scanErpSerial = async (serial: string) => {
     if (!trip || !serial.trim()) return;
+    const norm = serial.trim().toLowerCase();
+    const now = Date.now();
+    if (lastScanGuardRef.current.code === norm && now - lastScanGuardRef.current.at < 1800) {
+      return;
+    }
+    lastScanGuardRef.current = { code: norm, at: now };
     setBusy(true);
     setError('');
     setSuccess('');
@@ -189,6 +245,17 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
         },
         ...prev,
       ].slice(0, 30));
+      if (res.generatedSerial) {
+        setPrintLabels([
+          {
+            unitId: res.unit.id,
+            erpSerial: res.unit.erpSerial,
+            barcodeCode: res.unit.barcodeCode ?? res.unit.erpSerial,
+            productName: res.unit.productName,
+            altCode: res.unit.altCode || undefined,
+          },
+        ]);
+      }
       const kindTag =
         res.unit.receiptKind === 'EXTRA'
           ? ' [FAZLALIK +]'
@@ -196,7 +263,7 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
             ? ' [İKAME / MUADİL]'
             : '';
       setSuccess(
-        `${res.unit.erpSerial} (${res.unit.productName}${kindTag}) İç Kabul Deposuna alındı. (${res.progress.received} / ${res.progress.total})`,
+        `${res.unit.erpSerial} (${res.unit.productName}${kindTag})${res.generatedSerial ? ' yeni ERP seri üretildi ve' : ''} İç Kabul Deposuna alındı. (${res.progress.received} / ${res.progress.total})`,
       );
       refreshAll();
     } catch (err) {
@@ -204,7 +271,7 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
       setError((err as Error).message);
     } finally {
       setBusy(false);
-      inputRef.current?.focus();
+      inputRef.current?.focus({ preventScroll: true });
     }
   };
 
@@ -342,9 +409,23 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
       {error && <div className="error">{error}</div>}
       {success && <div className="success">{success}</div>}
 
+      {listQ.isLoading && (
+        <div className="skeleton-card">
+          <div className="skeleton-line" style={{ width: '35%', marginBottom: 10 }} />
+          <div className="skeleton-line" style={{ width: '60%', height: 16 }} />
+        </div>
+      )}
+
       {!trip && !listQ.isLoading && (
-        <div className="card muted">
-          İç kabul bekleyen veya teslim edilmiş sefer bulunmuyor.
+        <div className="empty-state-card">
+          <div className="empty-state-icon">📦</div>
+          <div className="empty-state-title">İç kabul bekleyen veya seçili sefer bulunmuyor</div>
+          <div className="empty-state-desc">
+            Dış kabul ekibi ürünleri depoya teslim ettiğinde veya yukarıdaki listeden bir teslimat seçtiğinizde ERP seri okutma ekranı burada açılır.
+          </div>
+          <Link to="/on-kabul">
+            <button type="button">Dış Kabul Seferlerini Gör →</button>
+          </Link>
         </div>
       )}
 
@@ -355,6 +436,11 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
               <div>
                 <h2>
                   {trip.batch.referenceNo} · {trip.destinationName}{' '}
+                  {isDirectWarehouse && (
+                    <span className="badge ACTIVE" style={{ marginLeft: 8 }}>
+                      📥 Doğrudan İç Kabul
+                    </span>
+                  )}
                   <span className={`badge ${trip.status === 'COMPLETED' ? 'ACTIVE' : 'DRAFT'}`} style={{ marginLeft: 8 }}>
                     {trip.statusLabel}
                   </span>
@@ -375,11 +461,37 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
                 </div>
               </div>
 
-              {trip.status === 'HANDED_OVER' && (
-                <button className="primary" disabled={busy} onClick={acceptDelivery}>
-                  Teslimatı Aldım (Onayla)
-                </button>
-              )}
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {isDirectWarehouse && (trip.counts.unserializedCount ?? 0) > 0 && (
+                  <button className="primary" disabled={busy} onClick={prepareDirectSerials}>
+                    🏷️ ERP Serilerini Hazırla &amp; Etiket Bas ({trip.counts.unserializedCount} adet)
+                  </button>
+                )}
+                {trip.units.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      setPrintLabels(
+                        trip.units.map((u) => ({
+                          unitId: u.id,
+                          erpSerial: u.erpSerial,
+                          barcodeCode: u.barcodeCode ?? u.sku ?? u.erpSerial,
+                          productName: u.productName,
+                          altCode: u.altCode || undefined,
+                        })),
+                      )
+                    }
+                  >
+                    🖨️ Tüm Etiketleri Yazdır ({trip.units.length})
+                  </button>
+                )}
+                {trip.status === 'HANDED_OVER' && (
+                  <button className="primary" disabled={busy} onClick={acceptDelivery}>
+                    Teslimatı Aldım (Onayla)
+                  </button>
+                )}
+              </div>
             </div>
 
             <div style={{ padding: '14px 20px' }}>
@@ -409,18 +521,32 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
           </div>
 
           {canScan && (
-            <div style={{ display: 'grid', gridTemplateColumns: '1.1fr 1fr', gap: 16, marginBottom: 16 }}>
+            <div className="responsive-split-grid">
               <form className="card" style={{ marginBottom: 0 }} onSubmit={handleSubmitScan}>
-                <h2 style={{ marginTop: 0 }}>ERP Seri Numarası Okut</h2>
+                <h2 style={{ marginTop: 0 }}>
+                  {isDirectWarehouse ? 'ERP Seri No veya Ürün Barkodu Okut' : 'ERP Seri Numarası Okut'}
+                </h2>
                 <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>
-                  Dış kabulde yapıştırılan <strong>10 haneli ERP seri barkodunu</strong> (S) okutun. Okutulan ürün{' '}
-                  <strong>İç Kabul Deposu</strong>&apos;na alınır.
+                  {isDirectWarehouse ? (
+                    <>
+                      Tedarikçi doğrudan teslim etti: Hazırlanan <strong>10 haneli ERP seri numarasını</strong> veya henüz seri basılmadıysa ürünün <strong>EAN/SKU barkodunu</strong> okutun.
+                    </>
+                  ) : (
+                    <>
+                      Dış kabulde yapıştırılan <strong>10 haneli ERP seri barkodunu</strong> (S) okutun. Okutulan ürün{' '}
+                      <strong>İç Kabul Deposu</strong>&apos;na alınır.
+                    </>
+                  )}
                 </p>
                 <div className="toolbar" style={{ marginBottom: 14 }}>
                   <input
                     ref={inputRef}
                     autoFocus
-                    placeholder="10 haneli ERP seri numarasını okutun…"
+                    placeholder={
+                      isDirectWarehouse
+                        ? '10 haneli ERP seri veya ürün EAN/SKU okutun…'
+                        : '10 haneli ERP seri numarasını okutun…'
+                    }
                     value={serialInput}
                     onChange={(e) => setSerialInput(e.target.value)}
                     style={{ flex: 1, fontSize: 16, padding: '10px 12px', fontFamily: 'monospace' }}
@@ -471,39 +597,41 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
                     Henüz ERP seri okutulmadı. Okutucuyla seri barkodunu okutun veya listeden simüle edin.
                   </div>
                 ) : (
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Saat</th>
-                        <th>ERP Seri No</th>
-                        <th>Tür</th>
-                        <th>Ürün</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {scanLog.slice(0, 8).map((s, idx) => (
-                        <tr key={`${s.erpSerial}-${idx}`}>
-                          <td className="muted" style={{ fontSize: 12 }}>{s.at}</td>
-                          <td><span className="code-pill">{s.erpSerial}</span></td>
-                          <td>
-                            <span
-                              className="badge DRAFT"
-                              style={
-                                s.receiptKind === 'EXTRA'
-                                  ? { background: '#fef3c7', color: '#92400e' }
-                                  : s.receiptKind === 'SUBSTITUTE'
-                                    ? { background: '#dbeafe', color: '#1e40af' }
-                                    : undefined
-                              }
-                            >
-                              {UNIT_RECEIPT_KIND_TR[s.receiptKind ?? 'PLANNED'] ?? 'Planlanan'}
-                            </span>
-                          </td>
-                          <td style={{ fontSize: 13 }}>{s.productName}</td>
+                  <div style={{ maxHeight: 260, overflowY: 'auto' }}>
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Saat</th>
+                          <th>ERP Seri No</th>
+                          <th>Tür</th>
+                          <th>Ürün</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {scanLog.slice(0, 8).map((s, idx) => (
+                          <tr key={`${s.erpSerial}-${idx}`}>
+                            <td className="muted" style={{ fontSize: 12 }}>{s.at}</td>
+                            <td><span className="code-pill">{s.erpSerial}</span></td>
+                            <td>
+                              <span
+                                className="badge DRAFT"
+                                style={
+                                  s.receiptKind === 'EXTRA'
+                                    ? { background: '#fef3c7', color: '#92400e' }
+                                    : s.receiptKind === 'SUBSTITUTE'
+                                      ? { background: '#dbeafe', color: '#1e40af' }
+                                      : undefined
+                                }
+                              >
+                                {UNIT_RECEIPT_KIND_TR[s.receiptKind ?? 'PLANNED'] ?? 'Planlanan'}
+                              </span>
+                            </td>
+                            <td style={{ fontSize: 13 }}>{s.productName}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 )}
               </div>
             </div>
@@ -615,6 +743,13 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
             </div>
           )}
         </>
+      )}
+
+      {printLabels && (
+        <LabelPrintModal
+          labels={printLabels}
+          onClose={() => setPrintLabels(null)}
+        />
       )}
     </>
   );

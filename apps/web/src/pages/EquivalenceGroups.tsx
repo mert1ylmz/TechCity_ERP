@@ -5,6 +5,7 @@ import { api } from '../api';
 import type { Me } from '../App';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { UniversalScanModal } from '../components/UniversalScanModal';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 import {
   EquivalenceGroupDetail,
   Product,
@@ -69,6 +70,7 @@ interface DuplicateSuggestion {
 export function EquivalenceGroups({ me }: { me: Me }) {
   const qc = useQueryClient();
   const loc = useLocation();
+  const { confirm } = useUiFeedback();
   const canWrite = me.permissions.includes('catalog.write');
 
   const [tab, setTab] = useState<'groups' | 'suggestions'>('groups');
@@ -213,6 +215,23 @@ export function EquivalenceGroups({ me }: { me: Me }) {
       setShowMergeModal(false);
       setMergeSourceId('');
       setFeedback(`✓ İki grup ${res.group.altCode} çatısı altında birleştirildi (eski kod alias olarak yaşamaya devam eder).`);
+      setErrMsg('');
+      invalidateAll();
+    },
+    onError: (e) => setErrMsg((e as Error).message),
+  });
+
+  const deleteGroupMut = useMutation({
+    mutationFn: (id: string) =>
+      api<{ ok: boolean; id: string; altCode: string; unlinkedCount: number }>(`/catalog/equivalence/${id}`, {
+        method: 'DELETE',
+      }),
+    onSuccess: (res) => {
+      setSelectedId(null);
+      setExpandedMemberUnits(null);
+      setFeedback(
+        `✓ ${res.altCode} alternatif kod grubu silindi (${res.unlinkedCount} ürün bağımsız hale getirildi).`,
+      );
       setErrMsg('');
       invalidateAll();
     },
@@ -425,6 +444,22 @@ export function EquivalenceGroups({ me }: { me: Me }) {
                           ⇄ Başka Grupla Birleştir
                         </button>
                       )}
+                      <button
+                        type="button"
+                        className="sm danger"
+                        disabled={deleteGroupMut.isPending}
+                        onClick={async () => {
+                          const ok = await confirm({
+                            title: 'Alternatif Grubu Sil',
+                            message: `${detail.group.altCode} (${detail.group.canonicalName}) grubunu silmek istiyor musunuz? Bağlı ${detail.members.length} ürün ve stokları silinmez, yalnızca gruptan ayrılır.`,
+                            confirmLabel: 'Grubu Sil',
+                            danger: true,
+                          });
+                          if (ok) deleteGroupMut.mutate(detail.group.id);
+                        }}
+                      >
+                        🗑️ Grubu Sil
+                      </button>
                     </>
                   )}
                   <button type="button" className="sm" onClick={() => setSelectedId(null)}>✕</button>
@@ -583,8 +618,14 @@ export function EquivalenceGroups({ me }: { me: Me }) {
                                   type="button"
                                   className="sm"
                                   style={{ color: 'var(--danger)' }}
-                                  onClick={() => {
-                                    if (window.confirm(`"${m.productName}" bu gruptan ayrılsın mı? Grup kodu (${detail.group.altCode}) ve geçmiş veriler korunur.`)) {
+                                  onClick={async () => {
+                                    const ok = await confirm({
+                                      title: 'Alternatif Kod Grubundan Ayır',
+                                      message: `"${m.productName}" bu gruptan ayrılsın mı? Grup kodu (${detail.group.altCode}) ve geçmiş veriler korunur.`,
+                                      confirmLabel: 'Gruptan Ayır',
+                                      danger: true,
+                                    });
+                                    if (ok) {
                                       removeMemberMut.mutate(m.variantId);
                                     }
                                   }}

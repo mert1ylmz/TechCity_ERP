@@ -1,15 +1,19 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api } from '../api';
+import { api, tokens } from '../api';
 import type { Me } from '../App';
 import { buildCategorySelectOptions, CategoryPath } from '../components/CategoryPath';
+import { ImageLightbox } from '../components/ImageLightbox';
 import { UniversalScanModal } from '../components/UniversalScanModal';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 import { normalizeBarcode, Product, SERIAL_TR, STATUS_TR, SUPPLIER_CHANNEL_TR } from '../types';
 import { useDebounce } from '../utils/useDebounce';
 
 export function ProductList({ me }: { me: Me }) {
   const qc = useQueryClient();
+  const { confirm } = useUiFeedback();
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('');
   const [categoryId, setCategoryId] = useState('');
@@ -20,8 +24,199 @@ export function ProductList({ me }: { me: Me }) {
   const [creating, setCreating] = useState(false);
   const [groupByEquivalence, setGroupByEquivalence] = useState(false);
   const [scanAltCode, setScanAltCode] = useState<string | null>(null);
+  const [previewImage, setPreviewImage] = useState<{ src: string; alt?: string } | null>(null);
   const [purgeMsg, setPurgeMsg] = useState('');
   const [hbMsg, setHbMsg] = useState('');
+  const [exportingExcel, setExportingExcel] = useState(false);
+  const [rescanBusy, setRescanBusy] = useState(false);
+  const [rescanProgress, setRescanProgress] = useState<{
+    done: number;
+    total: number;
+    updated: number;
+    notFound: number;
+  } | null>(null);
+  const rescanPauseRef = useRef(false);
+
+  interface RescanModalItem {
+    id: string;
+    name: string;
+    brandName: string;
+    sku: string;
+    barcode: string;
+    intelReviewPending?: boolean;
+    selected: boolean;
+    status: 'PENDING' | 'SCANNING' | 'UPDATED' | 'NOT_FOUND' | 'SKIPPED_HAS_IMAGE';
+    source?: string;
+    filledFields?: string[];
+    imageUrl?: string;
+  }
+  const [rescanModal, setRescanModal] = useState<{
+    phase: 'READY' | 'RUNNING' | 'DONE';
+    items: RescanModalItem[];
+    filter: 'ALL' | 'UPDATED' | 'NOT_FOUND';
+  } | null>(null);
+
+  const handleRescanMissingProducts = async () => {
+    if (rescanBusy) return;
+    setHbMsg('');
+    try {
+      const cand = await api<{
+        total: number;
+        ids: string[];
+        items?: {
+          id: string;
+          name: string;
+          brandName: string;
+          sku: string;
+          barcode: string;
+          intelReviewPending?: boolean;
+        }[];
+      }>('/catalog/products/rescan-missing/candidates');
+      if (cand.total === 0) {
+        setHbMsg('✓ Katalogda gerçek ürün görseli eksik olan ürün kartı bulunamadı.');
+        return;
+      }
+      const list = (cand.items ?? cand.ids.map((id) => ({ id, name: id, brandName: '', sku: '', barcode: '' }))).map(
+        (it) => ({
+          ...it,
+          selected: true,
+          status: 'PENDING' as const,
+        }),
+      );
+      setRescanModal({ phase: 'READY', items: list, filter: 'ALL' });
+    } catch (err) {
+      setHbMsg(`✗ ${(err as Error).message}`);
+    }
+  };
+
+  const startRescanFromModal = async () => {
+    if (!rescanModal || rescanBusy) return;
+    const targetItems = rescanModal.items.filter((it) => it.selected);
+    if (targetItems.length === 0) return;
+
+    rescanPauseRef.current = false;
+    setRescanBusy(true);
+    setRescanModal((prev) => (prev ? { ...prev, phase: 'RUNNING', filter: 'ALL' } : null));
+
+    const targetIds = targetItems.map((it) => it.id);
+    const CHUNK = 5;
+    let done = 0;
+    let updated = 0;
+    let notFound = 0;
+    let skipped = 0;
+    setRescanProgress({ done: 0, total: targetIds.length, updated: 0, notFound: 0 });
+
+    try {
+      for (let i = 0; i < targetIds.length; i += CHUNK) {
+        if (rescanPauseRef.current) break;
+        const slice = targetIds.slice(i, i + CHUNK);
+        const sliceSet = new Set(slice);
+        setRescanModal((prev) =>
+          prev
+            ? {
+                ...prev,
+                items: prev.items.map((it) => (sliceSet.has(it.id) ? { ...it, status: 'SCANNING' } : it)),
+              }
+            : null,
+        );
+
+        try {
+          const res = await api<{
+            processed: number;
+            updated: number;
+            skippedHasImage: number;
+            notFound: number;
+            details: {
+              id: string;
+              name: string;
+              status: 'UPDATED' | 'NOT_FOUND' | 'SKIPPED_HAS_IMAGE';
+              source?: string;
+              filledFields?: string[];
+              imageUrl?: string;
+            }[];
+          }>('/catalog/products/rescan-missing', {
+            method: 'POST',
+            body: JSON.stringify({ productIds: slice }),
+          });
+          updated += res.updated;
+          notFound += res.notFound;
+          skipped += res.skippedHasImage;
+
+          const detailById = new Map(res.details.map((d) => [d.id, d]));
+          setRescanModal((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  items: prev.items.map((it) => {
+                    const d = detailById.get(it.id);
+                    if (!d) return it;
+                    return {
+                      ...it,
+                      status: d.status,
+                      source: d.source,
+                      filledFields: d.filledFields,
+                      imageUrl: d.imageUrl,
+                    };
+                  }),
+                }
+              : null,
+          );
+        } catch {
+          notFound += slice.length;
+          setRescanModal((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  items: prev.items.map((it) =>
+                    sliceSet.has(it.id) ? { ...it, status: 'NOT_FOUND', source: 'İstek hatası' } : it,
+                  ),
+                }
+              : null,
+          );
+        }
+
+        done = Math.min(i + CHUNK, targetIds.length);
+        setRescanProgress({ done, total: targetIds.length, updated, notFound });
+      }
+
+      qc.invalidateQueries({ queryKey: ['products'] });
+      const pausedText = rescanPauseRef.current ? ' (duraklatıldı)' : '';
+      setHbMsg(
+        `✓ Eksik kart taraması tamamlandı${pausedText}: ${done}/${targetIds.length} görselsiz kart tarandı · ${updated} kart pazaryerlerinden güncellendi · ${notFound} kart bulunamadı${skipped > 0 ? ` · ${skipped} görselli kart atlandı` : ''}.`,
+      );
+      setRescanModal((prev) => (prev ? { ...prev, phase: 'DONE' } : null));
+    } finally {
+      setRescanBusy(false);
+    }
+  };
+
+  const handleExportCatalog = async () => {
+    if (exportingExcel) return;
+    setExportingExcel(true);
+    setHbMsg('');
+    try {
+      const token = tokens.access || localStorage.getItem('tc_access') || '';
+      const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+      const resp = await fetch(`/api/catalog/export${qs}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!resp.ok) throw new Error('Katalog Excel dışa aktarımı başarısız oldu');
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `TechCity_Urun_Katalogu_${new Date().toISOString().slice(0, 10)}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setHbMsg('✓ Ürün kataloğu tüm bilgileriyle Excel dosyası olarak indirildi.');
+    } catch (err) {
+      setHbMsg(`✗ ${(err as Error).message}`);
+    } finally {
+      setExportingExcel(false);
+    }
+  };
 
   const debouncedSearch = useDebounce(search, 350);
 
@@ -83,6 +278,13 @@ export function ProductList({ me }: { me: Me }) {
         pageSize: number;
         needsEnrichmentCount: number;
         intelReviewPendingCount?: number;
+        summary?: {
+          totalProducts: number;
+          activeCount: number;
+          draftCount: number;
+          archivedCount: number;
+          totalVariants: number;
+        };
       }>(
         `/catalog/products?${params.toString()}`,
       );
@@ -110,14 +312,17 @@ export function ProductList({ me }: { me: Me }) {
     },
   });
 
-  const handlePurgeAll = () => {
-    if (
-      !window.confirm(
-        'DİKKAT: Veritabanındaki TÜM ürünler, varyantlar, barkodlar, alım partileri ve stok üniteleri kalıcı olarak silinecek ve seri numarası sayacı sıfırlanacak. Devam etmek istiyor musunuz?',
-      )
-    ) {
-      return;
-    }
+  const handlePurgeAll = async () => {
+    setToolsOpen(false);
+    const ok = await confirm({
+      title: '⚠️ Tüm Ürün Kataloğunu ve Stokları Sil',
+      message:
+        'Veritabanındaki TÜM ürünler, varyantlar, barkodlar, alım partileri ve stok üniteleri kalıcı olarak silinecek ve seri numarası sayacı sıfırlanacaktır.\n\nBu işlem geri alınamaz. Devam etmek istiyor musunuz?',
+      confirmLabel: 'Evet, Tümünü Sil',
+      cancelLabel: 'Vazgeç',
+      danger: true,
+    });
+    if (!ok) return;
     setPurgeMsg('');
     purge.mutate();
   };
@@ -132,50 +337,143 @@ export function ProductList({ me }: { me: Me }) {
             {q.data ? ` · Toplam ${q.data.total} kayıt` : ''}
           </p>
         </div>
-        {canWrite && (
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              onClick={() => {
-                setHbMsg('');
-                syncHbCategories.mutate();
-              }}
-              disabled={syncHbCategories.isPending}
-              title="Hepsiburada API'sinden kategori ağacını çeker ve sisteme eşitler"
-              style={{ background: 'linear-gradient(135deg, #ff6000 0%, #e05300 100%)', color: '#fff', border: 'none' }}
-            >
-              {syncHbCategories.isPending ? '⏳ HB Ağacı Eşitleniyor…' : '🌳 HB Kategori Ağacını Eşitle'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setHbMsg('');
-                assignHbCategories.mutate(false);
-              }}
-              disabled={assignHbCategories.isPending}
-              title="Sistemdeki ürünlere Hepsiburada kategori ağacından yaprak kategorileri otomatik atar"
-              style={{ background: '#2563eb', color: '#fff', border: 'none' }}
-            >
-              {assignHbCategories.isPending ? '⏳ Kategoriler Atanıyor…' : '🎯 Ürünlere HB Kategorisi Ata'}
-            </button>
-            <button
-              type="button"
-              onClick={handlePurgeAll}
-              disabled={purge.isPending}
-              style={{ color: 'var(--danger)', borderColor: 'var(--danger)' }}
-              title="Test ve geliştirme sürecinde tüm ürünleri veritabanından siler"
-            >
-              {purge.isPending ? 'Siliniyor…' : 'Tüm Ürünleri Sil'}
-            </button>
-            <Link to="/excel-aktarim">
-              <button type="button">Excel İçe Aktar</button>
-            </Link>
-            <button className="primary" onClick={() => setCreating(true)}>
-              + Yeni Ürün Kartı
-            </button>
-          </div>
-        )}
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button type="button" onClick={handleExportCatalog} disabled={exportingExcel}>
+            {exportingExcel ? '⏳ Hazırlanıyor…' : "📤 Kataloğu Excel'e Aktar"}
+          </button>
+          {canWrite && (
+            <>
+              <Link to="/excel-aktarim">
+                <button type="button">📥 Excel İçe Aktar</button>
+              </Link>
+              <button className="primary" onClick={() => setCreating(true)}>
+                + Yeni Ürün Kartı
+              </button>
+              <div className="action-dropdown">
+              <button
+                type="button"
+                onClick={() => setToolsOpen((v) => !v)}
+                disabled={syncHbCategories.isPending || assignHbCategories.isPending || purge.isPending}
+              >
+                {syncHbCategories.isPending || assignHbCategories.isPending || purge.isPending
+                  ? '⏳ İşleniyor…'
+                  : '⚙️ Katalog Araçları ▾'}
+              </button>
+              {toolsOpen && (
+                <div className="action-dropdown-menu" onMouseLeave={() => setToolsOpen(false)}>
+                  <button
+                    type="button"
+                    className="action-dropdown-item"
+                    disabled={rescanBusy}
+                    onClick={() => {
+                      setToolsOpen(false);
+                      handleRescanMissingProducts();
+                    }}
+                  >
+                    🔄 Eksik/Görselsiz Kartları Pazaryerinden Tara
+                  </button>
+                  <button
+                    type="button"
+                    className="action-dropdown-item"
+                    disabled={assignHbCategories.isPending}
+                    onClick={() => {
+                      setToolsOpen(false);
+                      setHbMsg('');
+                      assignHbCategories.mutate(false);
+                    }}
+                  >
+                    🎯 Ürünlere HB Kategorisi Ata
+                  </button>
+                  <button
+                    type="button"
+                    className="action-dropdown-item"
+                    disabled={syncHbCategories.isPending}
+                    onClick={() => {
+                      setToolsOpen(false);
+                      setHbMsg('');
+                      syncHbCategories.mutate();
+                    }}
+                  >
+                    🌳 HB Kategori Ağacını Eşitle
+                  </button>
+                  <div style={{ height: 1, background: 'var(--border)', margin: '4px 0' }} />
+                  <button
+                    type="button"
+                    className="action-dropdown-item danger"
+                    disabled={purge.isPending}
+                    onClick={handlePurgeAll}
+                  >
+                    🗑️ Tüm Ürünleri Sil (Sıfırla)
+                  </button>
+                </div>
+              )}
+            </div>
+            </>
+          )}
+        </div>
       </div>
+
+      {q.data?.summary && (
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 12 }}>
+          <button
+            type="button"
+            className={`sm ${status === '' ? 'primary' : ''}`}
+            onClick={() => {
+              setStatus('');
+              setPage(1);
+            }}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 12px', fontSize: 13 }}
+          >
+            <span>Toplam Ürün:</span>
+            <strong>{q.data.summary.totalProducts}</strong>
+          </button>
+          <button
+            type="button"
+            className={`sm ${status === 'ACTIVE' ? 'primary' : ''}`}
+            onClick={() => {
+              setStatus(status === 'ACTIVE' ? '' : 'ACTIVE');
+              setPage(1);
+            }}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 12px', fontSize: 13 }}
+          >
+            <span>Aktif:</span>
+            <strong>{q.data.summary.activeCount}</strong>
+          </button>
+          <button
+            type="button"
+            className={`sm ${status === 'DRAFT' ? 'primary' : ''}`}
+            onClick={() => {
+              setStatus(status === 'DRAFT' ? '' : 'DRAFT');
+              setPage(1);
+            }}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 12px', fontSize: 13 }}
+          >
+            <span>Taslak:</span>
+            <strong>{q.data.summary.draftCount}</strong>
+          </button>
+          {q.data.summary.archivedCount > 0 && (
+            <button
+              type="button"
+              className={`sm ${status === 'ARCHIVED' ? 'primary' : ''}`}
+              onClick={() => {
+                setStatus(status === 'ARCHIVED' ? '' : 'ARCHIVED');
+                setPage(1);
+              }}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 12px', fontSize: 13 }}
+            >
+              <span>Arşiv:</span>
+              <strong>{q.data.summary.archivedCount}</strong>
+            </button>
+          )}
+          <span
+            className="badge"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 12px', fontSize: 13 }}
+          >
+            <span>Toplam Varyant (SKU):</span>
+            <strong>{q.data.summary.totalVariants}</strong>
+          </span>
+        </div>
+      )}
 
       {hbMsg && (
         <div
@@ -192,30 +490,72 @@ export function ProductList({ me }: { me: Me }) {
       {purgeMsg && <div className="success">{purgeMsg}</div>}
       {purge.error && <div className="error">{(purge.error as Error).message}</div>}
 
-      {q.data && (q.data.intelReviewPendingCount ?? 0) > 0 && !onlyIntelReview && (
-        <div className="warn" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+      {rescanBusy && rescanProgress && (
+        <div className="info-banner" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 12 }}>
           <span>
-            <strong>⚠ Katalog Zekası Kontrolü Bekleyen Kartlar:</strong> Pazaryerlerinde bulunamadığı için Türkçe Katalog Zekası ile doldurulmuş{' '}
-            <strong>{q.data.intelReviewPendingCount}</strong> adet ürün kartı kontrol &amp; onay bekliyor (işlemeye devam edilebilir).
+            ⏳ <strong>Eksik / Görselsiz Kartlar Taranıyor:</strong> {rescanProgress.done} / {rescanProgress.total} ·{' '}
+            <strong>{rescanProgress.updated}</strong> güncellendi · {rescanProgress.notFound} bulunamadı (görselli kartlara dokunulmaz)
           </span>
           <button
+            type="button"
             className="sm"
             onClick={() => {
-              setOnlyIntelReview(true);
-              setPage(1);
+              rescanPauseRef.current = true;
             }}
           >
-            Kontrol Bekleyenleri Göster
+            Duraklat
           </button>
         </div>
       )}
 
+      {q.data && (q.data.intelReviewPendingCount ?? 0) > 0 && !onlyIntelReview && (
+        <div className="warn" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 12, flexWrap: 'wrap' }}>
+          <span>
+            <strong>⚠ Katalog Zekası Kontrolü Bekleyen Kartlar:</strong> Pazaryerlerinde bulunamadığı için Türkçe Katalog Zekası ile doldurulmuş{' '}
+            <strong>{q.data.intelReviewPendingCount}</strong> adet ürün kartı kontrol &amp; onay bekliyor (işlemeye devam edilebilir).
+          </span>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {canWrite && (
+              <button
+                type="button"
+                className="sm primary"
+                disabled={rescanBusy}
+                onClick={handleRescanMissingProducts}
+              >
+                🔄 Görselsiz Kartları Pazaryerinden Tara
+              </button>
+            )}
+            <button
+              className="sm"
+              onClick={() => {
+                setOnlyIntelReview(true);
+                setPage(1);
+              }}
+            >
+              Kontrol Bekleyenleri Göster
+            </button>
+          </div>
+        </div>
+      )}
+
       {onlyIntelReview && (
-        <div className="info-banner" style={{ marginBottom: 12 }}>
+        <div className="info-banner" style={{ marginBottom: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           <span>Yalnızca <strong>Türkçe Katalog Zekası onayı bekleyen</strong> ürünler listeleniyor.</span>
-          <button className="sm" onClick={() => { setOnlyIntelReview(false); setPage(1); }}>
-            Filtreyi Kaldır
-          </button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {canWrite && (
+              <button
+                type="button"
+                className="sm primary"
+                disabled={rescanBusy}
+                onClick={handleRescanMissingProducts}
+              >
+                🔄 Görselsiz Kartları Pazaryerinden Tara
+              </button>
+            )}
+            <button className="sm" onClick={() => { setOnlyIntelReview(false); setPage(1); }}>
+              Filtreyi Kaldır
+            </button>
+          </div>
         </div>
       )}
       {q.data && q.data.needsEnrichmentCount > 0 && !onlyEnrichment && (
@@ -385,8 +725,26 @@ export function ProductList({ me }: { me: Me }) {
                         {p.imageUrl && (
                           <img
                             src={p.imageUrl}
-                            alt=""
-                            style={{ width: 34, height: 34, objectFit: 'contain', borderRadius: 4, border: '1px solid var(--border)', flexShrink: 0, background: '#fff' }}
+                            alt={p.name}
+                            title="Görseli büyütmek için tıklayın"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setPreviewImage({
+                                src: p.imageUrl!,
+                                alt: isCollapsedGroup ? p.equivalenceGroupSummary!.canonicalName : p.name,
+                              });
+                            }}
+                            style={{
+                              width: 34,
+                              height: 34,
+                              objectFit: 'contain',
+                              borderRadius: 4,
+                              border: '1px solid var(--border)',
+                              flexShrink: 0,
+                              background: '#fff',
+                              cursor: 'zoom-in',
+                            }}
                           />
                         )}
                         <div>
@@ -564,6 +922,273 @@ export function ProductList({ me }: { me: Me }) {
           </div>
         )}
       </div>
+
+      {rescanModal && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!rescanBusy) {
+              setRescanModal(null);
+              setRescanProgress(null);
+            }
+          }}
+        >
+          <div
+            className="modal"
+            style={{ maxWidth: 880, width: '95vw', maxHeight: '86vh', display: 'flex', flexDirection: 'column' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+              <h2 style={{ margin: 0 }}>
+                {rescanModal.phase === 'READY'
+                  ? `Taranacak Görselsiz Ürünler (${rescanModal.items.length})`
+                  : rescanModal.phase === 'RUNNING'
+                    ? 'Pazaryeri Taraması Sürüyor…'
+                    : 'Tarama Tamamlandı'}
+              </h2>
+              {!rescanBusy && (
+                <button
+                  type="button"
+                  className="sm"
+                  onClick={() => {
+                    setRescanModal(null);
+                    setRescanProgress(null);
+                  }}
+                >
+                  ✕ Kapat
+                </button>
+              )}
+            </div>
+
+            <p className="muted" style={{ fontSize: 13, margin: '6px 0 10px' }}>
+              Hazırda gerçek ürün görseli bulunan kartlar bu listede yer almaz ve tarama sırasında kesinlikle güncellenmez.
+            </p>
+
+            {rescanModal.phase !== 'READY' && rescanProgress && (
+              <div className="info-banner" style={{ marginBottom: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <span>
+                  İlerleme: <strong>{rescanProgress.done} / {rescanProgress.total}</strong> ·{' '}
+                  <strong style={{ color: '#15803d' }}>✓ {rescanProgress.updated} güncellendi</strong> ·{' '}
+                  <span>— {rescanProgress.notFound} bulunamadı</span>
+                </span>
+                {rescanModal.phase === 'RUNNING' && (
+                  <button
+                    type="button"
+                    className="sm"
+                    onClick={() => {
+                      rescanPauseRef.current = true;
+                    }}
+                  >
+                    Duraklat
+                  </button>
+                )}
+              </div>
+            )}
+
+            {(() => {
+              const selectedCount = rescanModal.items.filter((it) => it.selected).length;
+              const updatedCount = rescanModal.items.filter((it) => it.status === 'UPDATED').length;
+              const notFoundCount = rescanModal.items.filter((it) => it.status === 'NOT_FOUND').length;
+              const visibleItems = rescanModal.items.filter((it) => {
+                if (rescanModal.phase !== 'READY' && !it.selected) return false;
+                if (rescanModal.filter === 'UPDATED') return it.status === 'UPDATED';
+                if (rescanModal.filter === 'NOT_FOUND') return it.status === 'NOT_FOUND';
+                return true;
+              });
+
+              return (
+                <>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>
+                    {rescanModal.phase === 'READY' ? (
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        <button
+                          type="button"
+                          className="sm"
+                          onClick={() =>
+                            setRescanModal((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    items: prev.items.map((it) => ({
+                                      ...it,
+                                      selected: selectedCount < prev.items.length,
+                                    })),
+                                  }
+                                : null,
+                            )
+                          }
+                        >
+                          {selectedCount < rescanModal.items.length ? 'Tümünü Seç' : 'Tümünün Seçimini Kaldır'}
+                        </button>
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          {selectedCount} / {rescanModal.items.length} ürün tarama için seçili
+                        </span>
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className={`sm ${rescanModal.filter === 'ALL' ? 'primary' : ''}`}
+                          onClick={() => setRescanModal((prev) => (prev ? { ...prev, filter: 'ALL' } : null))}
+                        >
+                          Tümü ({selectedCount})
+                        </button>
+                        <button
+                          type="button"
+                          className={`sm ${rescanModal.filter === 'UPDATED' ? 'primary' : ''}`}
+                          onClick={() => setRescanModal((prev) => (prev ? { ...prev, filter: 'UPDATED' } : null))}
+                        >
+                          ✓ Bulunanlar ({updatedCount})
+                        </button>
+                        <button
+                          type="button"
+                          className={`sm ${rescanModal.filter === 'NOT_FOUND' ? 'primary' : ''}`}
+                          onClick={() => setRescanModal((prev) => (prev ? { ...prev, filter: 'NOT_FOUND' } : null))}
+                        >
+                          — Bulunamayanlar ({notFoundCount})
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div style={{ overflowY: 'auto', flex: 1, border: '1px solid var(--border)', borderRadius: 8 }}>
+                    <table>
+                      <thead>
+                        <tr>
+                          {rescanModal.phase === 'READY' && <th style={{ width: 36 }}>Seç</th>}
+                          <th>Ürün</th>
+                          <th>SKU / Barkod</th>
+                          <th>Durum</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {visibleItems.map((it) => (
+                          <tr key={it.id}>
+                            {rescanModal.phase === 'READY' && (
+                              <td>
+                                <input
+                                  type="checkbox"
+                                  checked={it.selected}
+                                  onChange={(e) =>
+                                    setRescanModal((prev) =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            items: prev.items.map((x) =>
+                                              x.id === it.id ? { ...x, selected: e.target.checked } : x,
+                                            ),
+                                          }
+                                        : null,
+                                    )
+                                  }
+                                />
+                              </td>
+                            )}
+                            <td>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                {it.imageUrl && (
+                                  <img
+                                    src={it.imageUrl}
+                                    alt=""
+                                    style={{ width: 32, height: 32, objectFit: 'contain', borderRadius: 4, border: '1px solid var(--border)' }}
+                                  />
+                                )}
+                                <div>
+                                  <div style={{ fontWeight: 500 }}>{it.name}</div>
+                                  {it.brandName && (
+                                    <div className="muted" style={{ fontSize: 12 }}>
+                                      {it.brandName}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </td>
+                            <td style={{ fontSize: 12 }}>
+                              <div>{it.sku || '—'}</div>
+                              {it.barcode && <div className="muted">{it.barcode}</div>}
+                            </td>
+                            <td style={{ fontSize: 12 }}>
+                              {it.status === 'PENDING' && <span className="badge DRAFT">Bekliyor</span>}
+                              {it.status === 'SCANNING' && <span className="badge DRAFT">🔄 Taranıyor…</span>}
+                              {it.status === 'UPDATED' && (
+                                <div>
+                                  <span className="badge ACTIVE">✓ Güncellendi</span>
+                                  {it.source && (
+                                    <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+                                      {it.source}
+                                      {it.filledFields?.length ? ` · ${it.filledFields.join(', ')}` : ''}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                              {it.status === 'NOT_FOUND' && (
+                                <span className="badge PASSIVE">— Bulunamadı</span>
+                              )}
+                              {it.status === 'SKIPPED_HAS_IMAGE' && (
+                                <span className="badge ACTIVE">Atlandı (Görseli Var)</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                        {visibleItems.length === 0 && (
+                          <tr>
+                            <td colSpan={4} className="muted">
+                              Bu filtrede ürün yok.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
+                    {rescanModal.phase === 'READY' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRescanModal(null);
+                            setRescanProgress(null);
+                          }}
+                        >
+                          Vazgeç
+                        </button>
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={selectedCount === 0}
+                          onClick={startRescanFromModal}
+                        >
+                          🔄 Seçilenleri Taramayı Başlat ({selectedCount})
+                        </button>
+                      </>
+                    )}
+                    {rescanModal.phase === 'DONE' && (
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={() => {
+                          setRescanModal(null);
+                          setRescanProgress(null);
+                        }}
+                      >
+                        Tamam
+                      </button>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      )}
+      {previewImage && (
+        <ImageLightbox
+          src={previewImage.src}
+          alt={previewImage.alt}
+          onClose={() => setPreviewImage(null)}
+        />
+      )}
     </>
   );
 }
@@ -586,6 +1211,7 @@ function NewProduct({ onClose }: { onClose: () => void }) {
     initialSku: '',
     initialBarcode: '',
     initialStatus: 'DRAFT' as 'DRAFT' | 'ACTIVE',
+    initialVatRate: 20,
     initialAttributes: {} as Record<string, string>,
     createPurchaseBatch: true,
     initialQty: 1,
@@ -637,6 +1263,7 @@ function NewProduct({ onClose }: { onClose: () => void }) {
           initialSku: f.initialSku || undefined,
           initialBarcode: f.initialBarcode || undefined,
           initialStatus: f.initialStatus,
+          initialVatRate: f.initialVatRate,
           initialAttributes: Object.keys(f.initialAttributes).length ? f.initialAttributes : undefined,
           createPurchaseBatch: f.createPurchaseBatch,
           initialQty: f.createPurchaseBatch ? f.initialQty : undefined,
@@ -698,11 +1325,53 @@ function NewProduct({ onClose }: { onClose: () => void }) {
       normDataBarcode &&
       normFallback &&
       normDataBarcode.replace(/^0+/, '') === normFallback.replace(/^0+/, '');
+    const isAsinCode = (s: string) => /^B[0-9][A-Z0-9]{8}$/i.test(s);
+    const asinFromData = isAsinCode(normDataBarcode)
+      ? normDataBarcode
+      : isAsinCode(normFallback)
+        ? normFallback
+        : data.hbSku && isAsinCode(data.hbSku)
+          ? data.hbSku
+          : '';
+    const eanDataBarcode = isAsinCode(normDataBarcode) ? '' : normDataBarcode;
+    const eanFallback = isAsinCode(normFallback) ? '' : normFallback;
+
     const resolvedBarcode =
-      (sameExceptLeadingZero ? normFallback : normDataBarcode || normFallback) || normalizeBarcode(f.initialBarcode);
-    // Barkoddan bulunduysa satış yeri stok koduna gerek yok; satış yeri stok kodundan bulunduysa barkod araştırması için kodu sakla
-    const resolvedSellerSku =
-      data.matchedVia === 'SELLER_CODE' && data.hbSku ? f.initialSku || data.hbSku : f.initialSku;
+      (sameExceptLeadingZero ? eanFallback : eanDataBarcode || eanFallback) || normalizeBarcode(f.initialBarcode);
+    // Amazon ASIN (B0...) veya satış yeri stok kodu varsa SKU alanına yazılır, barkod alanına yazılmaz
+    const resolvedSellerSku = asinFromData
+      ? f.initialSku || asinFromData
+      : data.matchedVia === 'SELLER_CODE' && data.hbSku
+        ? f.initialSku || data.hbSku
+        : f.initialSku;
+    const catText = (data.categoryPath ?? []).join(' ').toLocaleLowerCase('tr-TR');
+    const nameText = (data.name ?? '').toLocaleLowerCase('tr-TR');
+    const combinedVatText = `${catText} ${nameText}`.trim();
+    let inferredVat: number | undefined;
+    if (
+      /(?:e-?kitap|e-?book|sesli\s*kitap|dijital\s*kitap|kitap\s*basım|poşetli\s*yayın|kitaplık|kitap\s*ayracı|kitap\s*okuma\s*lambası|kitap\s*standı|kitap\s*kılıfı)/i.test(
+        combinedVatText,
+      )
+    ) {
+      inferredVat = 20;
+    } else if (/(?:e-?dergi|e-?gazete|dijital\s*dergi|dijital\s*gazete)/i.test(combinedVatText)) {
+      inferredVat = 1;
+    } else if (
+      /(?:boyama\s*defteri|boyama\s*kitabı|yaprak\s*test|kırtasiye|defter|tükenmez\s*kalem|kurşun\s*kalem|dolma\s*kalem)/i.test(
+        combinedVatText,
+      ) ||
+      /(?:giyim|tekstil|ayakkabı|çanta|tişört|pantolon|elbise|mont|ceket|gömlek)/i.test(catText)
+    ) {
+      inferredVat = 10;
+    } else if (
+      /(?:^|[\s›>/])(?:kitap|kitaplar|dergi|gazete|roman|hikaye|öykü|şiir|ansiklopedi|sözlük|test\s*kitabı|ders\s*kitabı|çocuk\s*kitabı)(?:$|[\s›>/])/i.test(
+        combinedVatText,
+      ) ||
+      catText.includes('kitap')
+    ) {
+      inferredVat = 0;
+    }
+
     setF((prev) => ({
       ...prev,
       name: data.name || prev.name,
@@ -713,6 +1382,7 @@ function NewProduct({ onClose }: { onClose: () => void }) {
       sourceUrl: data.sourceUrl || fallbackUrl || prev.sourceUrl,
       initialBarcode: resolvedBarcode,
       initialSku: resolvedSellerSku,
+      initialVatRate: inferredVat !== undefined ? inferredVat : prev.initialVatRate,
       initialAttributes: data.attributes ? { ...prev.initialAttributes, ...data.attributes } : prev.initialAttributes,
       brandId,
       categoryId,
@@ -914,14 +1584,14 @@ function NewProduct({ onClose }: { onClose: () => void }) {
                     : lookupMeta.confidence === 'CONFLICT'
                       ? 'Kod Çakışması (EAN ≠ HB)!'
                       : lookupMeta.confidence === 'LOW'
-                        ? 'Yabancı Kaynak (İngilizce)'
+                        ? 'Harici Kaynak (Türkçeye Çevrildi)'
                         : lookupMeta.confidence === 'MEDIUM'
                           ? 'Orta Güven'
                           : 'Bulunamadı'}
                 </span>
                 {lookupMeta.isForeignSource && (
                   <span style={{ color: 'var(--warn)' }}>
-                    Bu bilgi global İngilizce veritabanından geldi; ürün adını/kategorisini Türkçeleştirmeniz önerilir.
+                    Bu bilgi yabancı kaynaktan (Amazon Global/EU vb.) çekildi ve otomatik olarak Türkçeye çevrildi; kontrol etmeniz önerilir.
                   </span>
                 )}
                 {lookupMeta.conflict && (
@@ -1064,6 +1734,18 @@ function NewProduct({ onClose }: { onClose: () => void }) {
               >
                 <option value="DRAFT">Taslak Olarak Kaydet (Sonradan Onaylanır)</option>
                 <option value="ACTIVE">Direkt Aktif Ürün Olarak Ekle (Stoka Hazır)</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>KDV Oranı (%)</label>
+              <select
+                value={f.initialVatRate}
+                onChange={(e) => setF({ ...f, initialVatRate: Number(e.target.value) })}
+              >
+                <option value={20}>%20 (Genel)</option>
+                <option value={10}>%10</option>
+                <option value={1}>%1</option>
+                <option value={0}>%0 (KDV Muaf / Kitap vb.)</option>
               </select>
             </div>
             <div className="field">

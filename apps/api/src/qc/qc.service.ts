@@ -35,7 +35,10 @@ import {
   PutawayDto,
   RespondQcRequestDto,
   ReturnServiceUnitDto,
+  ScanPutawayUnitDto,
+  UndoPutawayDto,
   UpdateAuthorizedVendorDto,
+  UpdateLocationDto,
   UpdateServiceTicketDto,
 } from './dto';
 import {
@@ -45,7 +48,9 @@ import {
   canPutaway,
   canReleaseFromQc,
   canScanForQc,
+  checkShelfGradeCompatibility,
   computeTransferCounts,
+  inferExpectedGradeForLocation,
   statusForPutawayLocation,
   suggestWarehouseCategoryForGrade,
 } from './qc-rules';
@@ -322,11 +327,47 @@ export class QcService {
     });
     if (dup) throw new ConflictException(`Bu depoda raf/lokasyon kodu zaten var: ${code}`);
 
+    const capacity = dto.capacity && dto.capacity > 0 ? dto.capacity : null;
+    const targetGrade = dto.targetGrade?.trim().toUpperCase() || null;
+
     const loc = await this.prisma.location.create({
-      data: { warehouseId, code, type: dto.type },
+      data: { warehouseId, code, type: dto.type, capacity, targetGrade },
     });
     await this.audit.log(ctx, 'CREATE', 'Location', loc.id, undefined, loc);
     return loc;
+  }
+
+  async updateLocation(ctx: AuditContext, locationId: string, dto: UpdateLocationDto) {
+    const existing = await this.prisma.location.findUnique({ where: { id: locationId } });
+    if (!existing) throw new NotFoundException('Raf / lokasyon bulunamadı');
+
+    const data: Prisma.LocationUpdateInput = {};
+    if (dto.code !== undefined) {
+      const code = dto.code.trim().toUpperCase();
+      if (code !== existing.code) {
+        const dup = await this.prisma.location.findUnique({
+          where: { warehouseId_code: { warehouseId: existing.warehouseId, code } },
+        });
+        if (dup) throw new ConflictException(`Bu depoda raf/lokasyon kodu zaten var: ${code}`);
+        data.code = code;
+      }
+    }
+    if (dto.type !== undefined) {
+      data.type = dto.type;
+    }
+    if (dto.capacity !== undefined) {
+      data.capacity = dto.capacity && dto.capacity > 0 ? dto.capacity : null;
+    }
+    if (dto.targetGrade !== undefined) {
+      data.targetGrade = dto.targetGrade?.trim().toUpperCase() || null;
+    }
+
+    const updated = await this.prisma.location.update({
+      where: { id: locationId },
+      data,
+    });
+    await this.audit.log(ctx, 'UPDATE', 'Location', updated.id, existing, updated);
+    return updated;
   }
 
   // ── 1. Depo Yöneticisi → KK Yöneticisi Teslim Fişi (Giriş) ──
@@ -1586,6 +1627,39 @@ export class QcService {
         throw new NotFoundException('Seçilen cihazlardan biri bulunamadı');
       }
 
+      if (!dto.forceGradeMismatch) {
+        const mismatches: { erpSerial: string; actualGrade: string | null; expectedGrade: string | null; reason: string }[] = [];
+        for (const u of units) {
+          const compat = checkShelfGradeCompatibility(
+            u.qcGrade,
+            loc.code,
+            loc.targetGrade,
+            loc.warehouse?.category,
+          );
+          if (!compat.compatible) {
+            mismatches.push({
+              erpSerial: u.erpSerial.trim(),
+              actualGrade: compat.actualGrade,
+              expectedGrade: compat.expectedGrade,
+              reason: compat.reason ?? 'Kalite derecesi uyuşmazlığı',
+            });
+          }
+        }
+        if (mismatches.length > 0) {
+          return {
+            ok: false,
+            requiresConfirmation: true,
+            mismatchReason:
+              mismatches.length === 1
+                ? mismatches[0].reason
+                : `${mismatches.length} cihazın kalite derecesi hedef raf (${loc.code}) ile uyuşmuyor (Örn: ${mismatches[0].erpSerial} → Derece ${mismatches[0].actualGrade ?? '—'}).`,
+            mismatches,
+            locationCode: loc.code,
+            warehouseName: loc.warehouse.name,
+          };
+        }
+      }
+
       const nextStatus = statusForPutawayLocation(loc.type);
       const moveType: MovementType = nextStatus === 'SCRAP' ? 'SCRAP' : 'TRANSFER';
 
@@ -1636,8 +1710,421 @@ export class QcService {
         tx,
       );
 
-      return { ok: true, count: units.length, locationCode: loc.code, warehouseName: loc.warehouse.name, nextStatus };
+      const currentOccupancy =
+        typeof tx.unit.count === 'function'
+          ? await tx.unit.count({
+              where: { locationId: loc.id, status: { notIn: ['SOLD', 'SCRAP'] } },
+            })
+          : units.length;
+      const capacity = loc.capacity ?? null;
+      const isOverCapacity = capacity != null && currentOccupancy > capacity;
+      const overflowCount = capacity != null ? Math.max(0, currentOccupancy - capacity) : 0;
+
+      return {
+        ok: true,
+        count: units.length,
+        locationCode: loc.code,
+        warehouseName: loc.warehouse.name,
+        nextStatus,
+        currentOccupancy,
+        capacity,
+        isOverCapacity,
+        overflowCount,
+      };
     });
+  }
+
+  async scanPutawayUnit(user: AuthUser, ctx: AuditContext, dto: ScanPutawayUnitDto) {
+    const canAct =
+      user.permissions.includes('user.manage') ||
+      user.permissions.includes('goods_receipt.write') ||
+      user.permissions.includes('warehouse.handover') ||
+      user.permissions.includes('warehouse.manage');
+    if (!canAct) {
+      throw new ForbiddenException('Rafa yerleştirme için depo yetkisi gerekir');
+    }
+
+    const clean = dto.barcode.trim();
+    if (!clean) {
+      throw new BadRequestException('Barkod veya ERP seri numarası boş olamaz');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const loc = await tx.location.findUnique({
+        where: { id: dto.targetLocationId },
+        include: { warehouse: true },
+      });
+      if (!loc || !loc.isActive) {
+        throw new BadRequestException('Hedef raf / lokasyon bulunamadı veya pasif');
+      }
+
+      const unitInclude = {
+        location: { include: { warehouse: true } },
+        variant: {
+          include: {
+            product: { select: { id: true, name: true, model: true } },
+            barcodes: { orderBy: { isPrimary: 'desc' as const }, take: 3 },
+            equivalenceGroup: { select: { id: true, altCode: true, status: true } },
+          },
+        },
+      };
+
+      // 1) Önce tam ERP seri eşleşmesi ara
+      let unit = await tx.unit.findFirst({
+        where: {
+          erpSerial: { equals: clean, mode: 'insensitive' },
+        },
+        include: unitInclude,
+      });
+
+      // 2) ERP seri değilse (EAN barkodu / SKU / TCH-ALT okutulduysa) önce yerleştirme bekleyen kuyrukta ara
+      if (!unit) {
+        unit = await tx.unit.findFirst({
+          where: {
+            status: 'SELLABLE_PENDING_PUTAWAY',
+            OR: [
+              { barcodeCode: { equals: clean, mode: 'insensitive' } },
+              { originalBarcodeCode: { equals: clean, mode: 'insensitive' } },
+              { variant: { sku: { equals: clean, mode: 'insensitive' } } },
+              { variant: { barcodes: { some: { code: { equals: clean, mode: 'insensitive' } } } } },
+              { variant: { equivalenceGroup: { altCode: { equals: clean, mode: 'insensitive' } } } },
+            ],
+          },
+          orderBy: { updatedAt: 'desc' },
+          include: unitInclude,
+        });
+      }
+
+      // 3) Kuyrukta yoksa başka bir rafta bulunan (taşınabilir SELLABLE) cihazlar arasında ara
+      if (!unit) {
+        unit = await tx.unit.findFirst({
+          where: {
+            status: 'SELLABLE',
+            locationId: { not: loc.id },
+            OR: [
+              { barcodeCode: { equals: clean, mode: 'insensitive' } },
+              { originalBarcodeCode: { equals: clean, mode: 'insensitive' } },
+              { variant: { sku: { equals: clean, mode: 'insensitive' } } },
+              { variant: { barcodes: { some: { code: { equals: clean, mode: 'insensitive' } } } } },
+              { variant: { equivalenceGroup: { altCode: { equals: clean, mode: 'insensitive' } } } },
+            ],
+          },
+          orderBy: { updatedAt: 'desc' },
+          include: unitInclude,
+        });
+      }
+
+      if (!unit) {
+        throw new NotFoundException(
+          `Rafa yerleştirilebilir veya taşınabilir cihaz bulunamadı: "${clean}"`,
+        );
+      }
+
+      if (!canPutaway(unit.status)) {
+        throw new BadRequestException(
+          `${unit.erpSerial.trim()} rafa yerleştirme için uygun durumda değil (Mevcut Durum: ${unit.status})`,
+        );
+      }
+
+      const nextStatus = statusForPutawayLocation(loc.type);
+
+      if (unit.locationId === loc.id && unit.status === nextStatus) {
+        throw new ConflictException(
+          `${unit.erpSerial.trim()} (${unit.variant.product.name}) zaten ${loc.code} rafında bulunuyor.`,
+        );
+      }
+
+      // Kalite derecesi / raf uyumu kontrolü (onaylanmadıysa uyarı döndür)
+      const compat = checkShelfGradeCompatibility(
+        unit.qcGrade,
+        loc.code,
+        loc.targetGrade,
+        loc.warehouse.category,
+      );
+
+      if (!compat.compatible && !dto.forceGradeMismatch) {
+        return {
+          ok: false,
+          requiresConfirmation: true,
+          mismatchReason: compat.reason,
+          expectedGrade: compat.expectedGrade,
+          actualGrade: compat.actualGrade,
+          scannedBarcode: clean,
+          unit: {
+            id: unit.id,
+            erpSerial: unit.erpSerial.trim(),
+            barcodeCode: unit.barcodeCode,
+            qcGrade: unit.qcGrade,
+            qcNotes: unit.qcNotes,
+            productName: unit.variant.product.name,
+            productId: unit.variant.product.id,
+            sku: unit.variant.sku,
+            altCode:
+              unit.variant.equivalenceGroup?.status === 'ACTIVE'
+                ? unit.variant.equivalenceGroup.altCode
+                : null,
+            previousLocationCode: unit.location?.code ?? null,
+          },
+          location: {
+            id: loc.id,
+            code: loc.code,
+            warehouseName: loc.warehouse.name,
+            warehouseCode: loc.warehouse.code,
+            capacity: loc.capacity ?? null,
+            targetGrade: loc.targetGrade ?? inferExpectedGradeForLocation(loc.code, loc.targetGrade),
+          },
+        };
+      }
+
+      const wasRelocated =
+        unit.locationId != null && unit.locationId !== loc.id && unit.status === 'SELLABLE';
+      const previousLocationCode = unit.location?.code ?? null;
+      const previousWarehouseName = unit.location?.warehouse?.name ?? null;
+      const moveType: MovementType = nextStatus === 'SCRAP' ? 'SCRAP' : 'TRANSFER';
+
+      await tx.unit.update({
+        where: { id: unit.id },
+        data: { status: nextStatus, locationId: loc.id },
+      });
+
+      const defaultNote = wasRelocated
+        ? `Raf değişikliği (${previousLocationCode ?? 'Eski Raf'} → ${loc.code}) · Derece ${unit.qcGrade ?? '—'}`
+        : `Seri barkod okutma ile ${loc.warehouse.code ?? loc.warehouse.name} / ${loc.code} rafına yerleştirildi (Derece ${unit.qcGrade ?? '—'})`;
+      const note = dto.note?.trim() || defaultNote;
+
+      await tx.stockMovement.create({
+        data: {
+          unitId: unit.id,
+          type: moveType,
+          fromLocationId: unit.locationId,
+          toLocationId: loc.id,
+          userId: user.id,
+          refType: wasRelocated ? 'SHELF_RELOCATION' : 'PUTAWAY',
+          note,
+        },
+      });
+
+      await this.event(tx, {
+        actorId: user.id,
+        eventType: 'UNIT_PUTAWAY',
+        unitId: unit.id,
+        note,
+        data: {
+          locationId: loc.id,
+          locationCode: loc.code,
+          warehouseName: loc.warehouse.name,
+          previousLocationCode,
+          wasRelocated,
+          nextStatus,
+        },
+      });
+
+      await this.audit.log(
+        ctx,
+        wasRelocated ? 'UNIT_RELOCATE' : 'UNIT_PUTAWAY',
+        'Location',
+        loc.id,
+        undefined,
+        {
+          unitId: unit.id,
+          erpSerial: unit.erpSerial.trim(),
+          fromLocationId: unit.locationId,
+          targetLocationId: loc.id,
+          wasRelocated,
+        },
+        tx,
+      );
+
+      const currentOccupancy =
+        typeof tx.unit.count === 'function'
+          ? await tx.unit.count({
+              where: { locationId: loc.id, status: { notIn: ['SOLD', 'SCRAP'] } },
+            })
+          : 1;
+      const capacity = loc.capacity ?? null;
+      const isAtCapacity = capacity != null && currentOccupancy === capacity;
+      const isOverCapacity = capacity != null && currentOccupancy > capacity;
+      const overflowCount = capacity != null ? Math.max(0, currentOccupancy - capacity) : 0;
+
+      return {
+        ok: true,
+        requiresConfirmation: false,
+        wasRelocated,
+        previousLocationCode,
+        previousWarehouseName,
+        unit: {
+          id: unit.id,
+          erpSerial: unit.erpSerial.trim(),
+          barcodeCode: unit.barcodeCode,
+          qcGrade: unit.qcGrade,
+          qcNotes: unit.qcNotes,
+          productName: unit.variant.product.name,
+          productId: unit.variant.product.id,
+          sku: unit.variant.sku,
+          altCode:
+            unit.variant.equivalenceGroup?.status === 'ACTIVE'
+              ? unit.variant.equivalenceGroup.altCode
+              : null,
+          status: nextStatus,
+        },
+        location: {
+          id: loc.id,
+          code: loc.code,
+          warehouseName: loc.warehouse.name,
+          warehouseCode: loc.warehouse.code,
+          capacity,
+          targetGrade: loc.targetGrade ?? inferExpectedGradeForLocation(loc.code, loc.targetGrade),
+          currentOccupancy,
+          isAtCapacity,
+          isOverCapacity,
+          overflowCount,
+        },
+      };
+    });
+  }
+
+  async undoPutawayUnits(user: AuthUser, ctx: AuditContext, dto: UndoPutawayDto) {
+    const canAct =
+      user.permissions.includes('user.manage') ||
+      user.permissions.includes('goods_receipt.write') ||
+      user.permissions.includes('warehouse.handover') ||
+      user.permissions.includes('warehouse.manage');
+    if (!canAct) {
+      throw new ForbiddenException('Rafa yerleştirme geri alma işlemi için depo yetkisi gerekir');
+    }
+
+    const unitIds = [...new Set(dto.unitIds)];
+    return this.prisma.$transaction(async (tx) => {
+      const units = await tx.unit.findMany({
+        where: { id: { in: unitIds } },
+        include: { location: true },
+      });
+      if (units.length === 0) {
+        throw new NotFoundException('Geri alınacak cihaz bulunamadı');
+      }
+
+      const stagingLoc = await tx.location.findFirst({
+        where: { type: 'STAGING', isActive: true },
+      });
+
+      for (const u of units) {
+        if (u.status !== 'SELLABLE' && u.status !== 'IN_SERVICE' && u.status !== 'RETURN_QUARANTINE') {
+          throw new BadRequestException(
+            `${u.erpSerial.trim()} raftan geri alınabilir durumda değil (Durum: ${u.status})`,
+          );
+        }
+
+        const prevLocId = u.locationId;
+        const prevLocCode = u.location?.code ?? 'Raf';
+        const fallbackLocId =
+          stagingLoc && stagingLoc.id !== prevLocId ? stagingLoc.id : null;
+
+        await tx.unit.update({
+          where: { id: u.id },
+          data: {
+            status: 'SELLABLE_PENDING_PUTAWAY',
+            locationId: fallbackLocId,
+          },
+        });
+
+        const note =
+          dto.note?.trim() ||
+          `Rafa yerleştirme geri alındı (${prevLocCode} rafından çıkarıldı → yerleştirme kuyruğuna döndü)`;
+
+        await tx.stockMovement.create({
+          data: {
+            unitId: u.id,
+            type: 'TRANSFER',
+            fromLocationId: prevLocId,
+            toLocationId: fallbackLocId,
+            userId: user.id,
+            refType: 'PUTAWAY_UNDO',
+            note,
+          },
+        });
+
+        await this.event(tx, {
+          actorId: user.id,
+          eventType: 'UNIT_PUTAWAY',
+          unitId: u.id,
+          note,
+          data: { undoneFromLocationId: prevLocId, undoneFromLocationCode: prevLocCode },
+        });
+      }
+
+      await this.audit.log(
+        ctx,
+        'UNIT_PUTAWAY_UNDO',
+        'Unit',
+        unitIds[0],
+        undefined,
+        { unitIds },
+        tx,
+      );
+
+      return { ok: true, count: units.length };
+    });
+  }
+
+  async lookupUnitForShelfAudit(code: string) {
+    const clean = (code || '').trim();
+    if (!clean) {
+      throw new BadRequestException('Sorgulanacak barkod veya ERP seri boş olamaz');
+    }
+
+    const unitInclude = {
+      location: { include: { warehouse: true } },
+      variant: {
+        include: {
+          product: { select: { id: true, name: true, model: true } },
+          barcodes: { orderBy: { isPrimary: 'desc' as const }, take: 3 },
+          equivalenceGroup: { select: { id: true, altCode: true, status: true } },
+        },
+      },
+    };
+
+    let unit = await this.prisma.unit.findFirst({
+      where: { erpSerial: { equals: clean, mode: 'insensitive' } },
+      include: unitInclude,
+    });
+
+    if (!unit) {
+      unit = await this.prisma.unit.findFirst({
+        where: {
+          status: { notIn: ['SOLD', 'SCRAP'] },
+          OR: [
+            { barcodeCode: { equals: clean, mode: 'insensitive' } },
+            { originalBarcodeCode: { equals: clean, mode: 'insensitive' } },
+            { variant: { sku: { equals: clean, mode: 'insensitive' } } },
+            { variant: { barcodes: { some: { code: { equals: clean, mode: 'insensitive' } } } } },
+          ],
+        },
+        orderBy: { updatedAt: 'desc' },
+        include: unitInclude,
+      });
+    }
+
+    if (!unit) {
+      return { found: false, unit: null };
+    }
+
+    return {
+      found: true,
+      unit: {
+        id: unit.id,
+        erpSerial: unit.erpSerial.trim(),
+        barcodeCode: unit.barcodeCode,
+        status: unit.status,
+        qcGrade: unit.qcGrade,
+        qcNotes: unit.qcNotes,
+        productId: unit.variant.product.id,
+        productName: unit.variant.product.name,
+        sku: unit.variant.sku,
+        locationId: unit.locationId,
+        locationCode: unit.location?.code ?? null,
+        warehouseName: unit.location?.warehouse?.name ?? null,
+      },
+    };
   }
 
   // ── Geçmiş QC Muayeneleri & Süreç Olayları ──

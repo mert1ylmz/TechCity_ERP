@@ -37,9 +37,9 @@ function renderComponentByPattern(pattern: string, isActive: boolean, me: Me) {
     case '/urunler/:id':
       return <ProductDetail me={me} />;
     case '/excel-aktarim':
-      return <CatalogImport />;
+      return <CatalogImport me={me} />;
     case '/alim-partileri':
-      return <PurchaseBatches />;
+      return <PurchaseBatches me={me} />;
     case '/alim-partileri/:id':
       return <PurchaseBatchDetail me={me} />;
     case '/on-kabul':

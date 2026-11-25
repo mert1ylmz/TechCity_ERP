@@ -1,0 +1,3 @@
+-- AlterTable
+ALTER TABLE "Location" ADD COLUMN IF NOT EXISTS "capacity" INTEGER,
+ADD COLUMN IF NOT EXISTS "targetGrade" TEXT;

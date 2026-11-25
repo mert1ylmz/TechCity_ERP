@@ -22,6 +22,7 @@ describe('EnrichmentService - High-Speed Multi-Layer Intelligence', () => {
       fetchAmazonByAsin: jest.fn().mockResolvedValue(null),
       searchByProductNameWeb: jest.fn().mockResolvedValue(null),
       lookupByBarcodeOrSellerCode: jest.fn().mockResolvedValue(null),
+      fetchPublicProductPage: jest.fn().mockResolvedValue(null),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -55,7 +56,7 @@ describe('EnrichmentService - High-Speed Multi-Layer Intelligence', () => {
     expect(res.confidence).toBe('HIGH');
     expect(res.title).toContain('Philips');
     expect(res.model).toBe('SCF870/22');
-    expect(res.brand).toBe('Philips');
+    expect(res.brand).toBe('PHILIPS');
     expect(res.categoryPath).toContain('Mutfak Aletleri');
     expect(res.imageUrl).toBeTruthy();
     expect(res.images?.length).toBeGreaterThan(0);
@@ -125,7 +126,7 @@ describe('EnrichmentService - High-Speed Multi-Layer Intelligence', () => {
 
     expect(res.confidence).toBe('MEDIUM');
     expect(res.title).toBe('Samsung EP-DA705B TypeC TypeC Kablo (25W Hızlı Şarj ve Data Kablosu - 1 Metre)');
-    expect(res.brand).toBe('Samsung');
+    expect(res.brand).toBe('SAMSUNG');
     expect(res.model).toBe('EP-DA705B');
     expect(res.categoryPath).toEqual(['Telefon', 'Data Kabloları']);
     expect(res.attributes).toHaveProperty('Model', 'EP-DA705B');
@@ -147,7 +148,7 @@ describe('EnrichmentService - High-Speed Multi-Layer Intelligence', () => {
     const res = await service.lookupCodes(['8809811860001']);
     expect(res.confidence).toBe('HIGH');
     expect(res.title).toBe('Spigen Ultra Hybrid Siyah Kılıf');
-    expect(res.brand).toBe('Spigen');
+    expect(res.brand).toBe('SPIGEN');
     expect(res.matchedBy).toBe('HEPSIBURADA_API');
     expect(hbService.lookupTrendyol).not.toHaveBeenCalled();
   });
@@ -167,7 +168,7 @@ describe('EnrichmentService - High-Speed Multi-Layer Intelligence', () => {
     const res = await service.lookupCodes(['8809756646454', 'HBCV00000MLPXS']);
     expect(res.confidence).toBe('HIGH');
     expect(res.title).toContain('Spigen Apple Watch');
-    expect(res.brand).toBe('Spigen');
+    expect(res.brand).toBe('SPIGEN');
     expect(res.model).toBe('AMP02854');
     expect(res.imageUrl).toContain('m.media-amazon.com');
     expect(res.matchedBy).toBe('AMAZON_MARKETPLACE');
@@ -248,5 +249,156 @@ describe('EnrichmentService - High-Speed Multi-Layer Intelligence', () => {
     expect(res.confidence).toBe('HIGH');
     expect(res.barcode).toBe('6942103104046');
     expect(res.matchedBy).toBe('AMAZON_MARKETPLACE');
+  });
+
+  it('Amazon TR de olmayan ürün yabancı Amazon (amazon.de) üzerinden bulunduğunda başlık, açıklama, kategori ve özellikleri otomatik Türkçeye çevirir', async () => {
+    (hbService.fetchAmazonByAsin as jest.Mock).mockResolvedValueOnce({
+      name: 'Sony WH-1000XM5 Wireless Headphones with Active Noise Cancelling, Silver',
+      brandName: 'Sony',
+      description: '• Active Noise Cancelling\n• Up to 30 Hours Battery Life',
+      imageUrl: 'https://m.media-amazon.com/images/I/61+btxzpfDL._AC_SL1500_.jpg',
+      sourceUrl: 'https://www.amazon.de/dp/B09XS7JWHH',
+      categoryPath: ['Electronics', 'Over-Ear-Kopfhörer'],
+      attributes: {
+        Brand: 'Sony',
+        Farbe: 'Silber',
+        'Connectivity Technology': 'Wireless',
+      },
+      source: 'Amazon.de ASIN (B09XS7JWHH)',
+    });
+
+    const res = await service.lookupCodes(['4548736132610', 'B09XS7JWHH'], {
+      supplierChannel: 'AMAZON',
+    });
+
+    expect(res.isForeignSource).toBe(true);
+    expect(res.source).toContain('TR Çeviri');
+    expect(res.title).toContain('Kablosuz Kulaklık');
+    expect(res.title).toContain('Aktif Gürültü Engelleme');
+    expect(res.title).toContain('Gümüş');
+    expect(res.categoryPath).toEqual(['Elektronik', 'Kulak Üstü Kulaklıklar']);
+    expect(res.attributes?.['Marka']).toBe('Sony');
+    expect(res.attributes?.['Renk']).toBe('Gümüş');
+    expect(res.attributes?.['Bağlantı Teknolojisi']).toBe('Kablosuz');
+    expect(res.steps?.some((s) => s.includes('otomatik Türkçeye çevrildi'))).toBe(true);
+  });
+
+  it('Pazaryerleri boş döndüğünde ve bilgi bankasında HIGH profil yoksa, Katalog Zekasından ÖNCE internette arayıp çıkan web sitesinden veri çeker', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      text: async () =>
+        `<h2 class="result__title"><a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.example-tech.com%2Famazfit-bip-u">Amazfit Bip U Smartwatch 6972596102175</a></h2>`,
+    } as unknown as Response);
+
+    (hbService.fetchPublicProductPage as jest.Mock).mockResolvedValueOnce({
+      name: 'Amazfit Bip U Smartwatch Black',
+      brandName: 'Amazfit',
+      description: 'Waterproof smartwatch with 60+ sports modes.',
+      imageUrl: 'https://www.example-tech.com/img/bip-u.jpg',
+      sourceUrl: 'https://www.example-tech.com/amazfit-bip-u',
+      categoryPath: ['Smartwatches'],
+      attributes: { Color: 'Black' },
+      source: 'Web (example-tech.com)',
+    });
+
+    try {
+      const res = await service.lookupCodes(['6972596102175', 'HBCV00000CTW16'], {
+        hintName: 'Amazfit Bip U Akıllı Saat ( Amazfit Türk',
+      });
+
+      expect(hbService.fetchPublicProductPage).toHaveBeenCalledWith('https://www.example-tech.com/amazfit-bip-u');
+      expect(res.source).toContain('İnternet Web Araması');
+      expect(res.imageUrl).toBe('https://www.example-tech.com/img/bip-u.jpg');
+      expect(res.isForeignSource).toBe(true);
+      expect(res.title).toContain('Akıllı Saat');
+      expect(res.title).toContain('Siyah');
+      expect(res.attributes?.['Renk']).toBe('Siyah');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('rescanMissingCatalogProducts: gerçek görseli olan kartlara KESİNLİKLE dokunmaz; yalnızca görselsiz/SVG kartları gerçek pazaryeri verisiyle günceller', async () => {
+    const productUpdateMock = jest.fn().mockResolvedValue({});
+    const variantUpdateMock = jest.fn().mockResolvedValue({});
+    const auditLogMock = jest.fn().mockResolvedValue({});
+    const localPrisma: any = {
+      product: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'prod-complete',
+            name: 'Hazırda Dolu Ürün',
+            imageUrl: 'https://productimages.hepsiburada.net/s/1/500/real.jpg',
+            images: [],
+            description: 'Doğru pazaryeri açıklaması',
+            sourceUrl: 'https://www.hepsiburada.com/urun',
+            model: 'M1',
+            intelReviewPending: false,
+            needsEnrichment: false,
+            brand: { id: 'b1', name: 'Samsung' },
+            category: { id: 'c1', name: 'Aksesuar' },
+            variants: [{ id: 'v1', sku: 'S1', sku2: null, supplierCode: null, sourceChannel: 'HEPSIBURADA', attributes: {}, barcodes: [{ codeType: 'EAN', code: '8801643993566' }] }],
+          },
+          {
+            id: 'prod-svg-missing',
+            name: 'Arzum AR596 İmaj Saç Kurutma Makinesi',
+            imageUrl: 'data:image/svg+xml;utf8,%3Csvg%3E%3C/svg%3E',
+            images: [],
+            description: 'Arzum AR596 katalog standartlarına uygun orijinal stok kartı.',
+            sourceUrl: null,
+            model: null,
+            intelReviewPending: true,
+            needsEnrichment: false,
+            brand: { id: 'b2', name: 'Arzum' },
+            category: { id: 'c2', name: 'Tamamlanacak' },
+            variants: [{ id: 'v2', sku: 'B079945W61', sku2: null, supplierCode: null, sourceChannel: 'AMAZON', attributes: {}, barcodes: [{ codeType: 'EAN', code: '8693184950753' }] }],
+          },
+        ]),
+        update: productUpdateMock,
+      },
+      variant: { update: variantUpdateMock },
+      brand: { upsert: jest.fn().mockResolvedValue({ id: 'b2' }) },
+    };
+
+    const localService = new EnrichmentService(
+      localPrisma,
+      { log: auditLogMock } as any,
+      hbService as any,
+      new TurkishCatalogIntelligenceService(),
+    );
+
+    jest.spyOn(localService, 'lookupCodes').mockResolvedValueOnce({
+      title: 'Arzum AR596 İmaj İyonlu Saç Kurutma Makinesi, Siyah',
+      description: '2200W profesyonel iyonlu saç kurutma makinesi.',
+      imageUrl: 'https://m.media-amazon.com/images/I/real-arzum.jpg',
+      images: ['https://m.media-amazon.com/images/I/real-arzum.jpg'],
+      sourceUrl: 'https://www.amazon.com.tr/dp/B079945W61',
+      model: 'AR596',
+      brand: 'Arzum',
+      attributes: { Güç: '2200W' },
+      source: 'Amazon.com.tr SP-API (B079945W61)',
+      matchedBy: 'AMAZON_MARKETPLACE',
+    });
+
+    const res = await localService.rescanMissingCatalogProducts({ userId: 'u-1' } as any, [
+      'prod-complete',
+      'prod-svg-missing',
+    ]);
+
+    expect(res.skippedHasImage).toBe(1);
+    expect(res.updated).toBe(1);
+    expect(res.notFound).toBe(0);
+    // Gerçek görselli ürüne asla update çağrısı yapılmamalı
+    expect(productUpdateMock).toHaveBeenCalledTimes(1);
+    expect(productUpdateMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'prod-svg-missing' },
+        data: expect.objectContaining({
+          imageUrl: 'https://m.media-amazon.com/images/I/real-arzum.jpg',
+          intelReviewPending: false,
+          needsEnrichment: false,
+        }),
+      }),
+    );
   });
 });

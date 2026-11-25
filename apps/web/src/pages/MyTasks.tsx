@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import type { Me } from '../App';
 import { useTabItem } from '../context/TabContext';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 
 interface TaskAssignee {
   id: string;
@@ -68,6 +69,7 @@ export function MyTasks({ me: propMe }: { me?: Me }) {
   const nav = useNavigate();
   const qc = useQueryClient();
   const { isActive } = useTabItem();
+  const { confirm, prompt, toast } = useUiFeedback();
   const [busyId, setBusyId] = useState('');
   const [error, setError] = useState('');
 
@@ -138,13 +140,17 @@ export function MyTasks({ me: propMe }: { me?: Me }) {
   };
 
   const rejectTask = async (t: TaskItem) => {
-    const input = window.prompt('Görevi reddetme nedeninizi yazın (zorunlu, en az 3 karakter):');
+    const input = await prompt({
+      title: 'Görevi Reddet',
+      message: `"${t.title}" görevini reddetme nedeninizi yazın. Bu neden, görevi atayan kişi tarafından incelenip onaylanacaktır.`,
+      placeholder: 'Örn. Başka bir dış kabul seferindeyim / katalog bilgisi eksik…',
+      minLength: 3,
+      required: true,
+      danger: true,
+      confirmLabel: 'Red Talebi Gönder',
+    });
     if (input === null) return;
     const reason = input.trim();
-    if (reason.length < 3) {
-      setError('Reddetme nedeni en az 3 karakter olmalıdır.');
-      return;
-    }
     setBusyId(t.id);
     setError('');
     try {
@@ -153,6 +159,7 @@ export function MyTasks({ me: propMe }: { me?: Me }) {
           ? `/workflow/batches/${t.id}/reject-assignment`
           : `/workflow/trips/${t.id}/reject`;
       await api(url, { method: 'POST', body: JSON.stringify({ reason }) });
+      toast('Görev red talebi onaya gönderildi.', 'info');
       await qc.invalidateQueries({ queryKey: ['my-tasks'] });
     } catch (err) {
       setError((err as Error).message);
@@ -170,6 +177,7 @@ export function MyTasks({ me: propMe }: { me?: Me }) {
           ? `/workflow/batches/${t.id}/approve-rejection`
           : `/workflow/trips/${t.id}/approve-rejection`;
       await api(url, { method: 'POST' });
+      toast('Görev red talebi onaylandı.', 'success');
       await qc.invalidateQueries({ queryKey: ['my-tasks'] });
     } catch (err) {
       setError((err as Error).message);
@@ -181,10 +189,13 @@ export function MyTasks({ me: propMe }: { me?: Me }) {
   const respondQcRequest = async (requestId: string, decision: 'ACCEPT' | 'NOT_AVAILABLE') => {
     let note = '';
     if (decision === 'NOT_AVAILABLE') {
-      const input = window.prompt(
-        'Depoda ürün bulunamadığı için açıklama girin (opsiyonel):',
-        'Depo stoğunda mevcut ürün bulunamamıştır.',
-      );
+      const input = await prompt({
+        title: 'Depoda Ürün Bulunamadı Bildirimi',
+        message: 'Depoda ürün bulunamadığı için kalite kontrol sorumlusuna iletilecek açıklamayı girin:',
+        defaultValue: 'Depo stoğunda mevcut ürün bulunamamıştır.',
+        confirmLabel: 'Bildirimi Gönder',
+        danger: true,
+      });
       if (input === null) return; // İptal edildi
       note = input.trim();
     }
@@ -214,6 +225,29 @@ export function MyTasks({ me: propMe }: { me?: Me }) {
       await api(`/qc/requests/${requestId}/dismiss`, { method: 'POST' });
       await qc.invalidateQueries({ queryKey: ['my-tasks'] });
       await qc.invalidateQueries({ queryKey: ['qc-requests'] });
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const deleteTask = async (t: TaskItem) => {
+    const ok = await confirm({
+      title: 'Görevi Sil',
+      message: `"${t.title}" görevini silmek istediğinize emin misiniz? Bu işlem geri alınamaz.`,
+      confirmLabel: 'Görevi Sil',
+      danger: true,
+    });
+    if (!ok) return;
+    setBusyId(t.id);
+    setError('');
+    try {
+      const res = await api<{ message?: string }>(`/workflow/tasks/${t.type}/${t.id}`, {
+        method: 'DELETE',
+      });
+      await qc.invalidateQueries({ queryKey: ['my-tasks'] });
+      toast(res.message || 'Görev silindi.', 'success');
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -412,19 +446,47 @@ export function MyTasks({ me: propMe }: { me?: Me }) {
         </div>
       </div>
 
-      {q.isLoading && <div className="card muted">Görevler yükleniyor…</div>}
+      {q.isLoading && (
+        <div>
+          {[1, 2, 3].map((k) => (
+            <div key={k} className="skeleton-card">
+              <div className="skeleton-line" style={{ width: '28%', marginBottom: 10 }} />
+              <div className="skeleton-line" style={{ width: '55%', height: 15, marginBottom: 8 }} />
+              <div className="skeleton-line" style={{ width: '40%' }} />
+            </div>
+          ))}
+        </div>
+      )}
 
       {!q.isLoading && tasks.length === 0 && (
-        <div className="card">
-          <div style={{ fontWeight: 600, marginBottom: 4 }}>
+        <div className="empty-state-card">
+          <div className="empty-state-icon">📋</div>
+          <div className="empty-state-title">
             {isManager && scope === 'all'
               ? 'Seçili filtreye uygun bekleyen ekip görevi yok'
-              : 'Bekleyen göreviniz yok'}
+              : 'Bekleyen göreviniz bulunmuyor'}
           </div>
-          <div className="muted" style={{ fontSize: 13 }}>
+          <div className="empty-state-desc">
             {isManager && scope === 'all'
-              ? 'Ekip personellerine yönlendirilmiş yeni bir görev oluştuğunda burada listelenecektir.'
+              ? 'Ekip personellerine yönlendirilmiş yeni bir görev oluştuğunda veya filtreleri temizlediğinizde burada listelenecektir.'
               : 'Size yeni bir satın alma belgesi, dış kabul seferi veya iç kabul teslimatı yönlendirildiğinde burada görünür.'}
+          </div>
+          <div style={{ display: 'flex', justifyContent: 'center', gap: 8 }}>
+            {(search || typeFilter || statusFilter !== 'ALL') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch('');
+                  setTypeFilter('');
+                  setStatusFilter('ALL');
+                }}
+              >
+                Filtreleri Temizle
+              </button>
+            )}
+            <Link to="/alim-partileri">
+              <button type="button" className="primary">Alım Partilerine Git →</button>
+            </Link>
           </div>
         </div>
       )}
@@ -596,6 +658,16 @@ export function MyTasks({ me: propMe }: { me?: Me }) {
                     onClick={() => approveRejection(t)}
                   >
                     {busyId === t.id ? 'İşleniyor…' : '✓ Reddi Onayla'}
+                  </button>
+                )}
+                {isManager && t.type !== 'QC_INSPECT' && t.type !== 'PUTAWAY' && (
+                  <button
+                    disabled={busyId === t.id}
+                    onClick={() => deleteTask(t)}
+                    style={{ color: 'var(--danger, #dc2626)', borderColor: 'var(--danger, #dc2626)' }}
+                    title="Yönetici yetkisiyle bu görevi sil"
+                  >
+                    🗑️ Görevi Sil
                   </button>
                 )}
                 <Link to={t.link}>

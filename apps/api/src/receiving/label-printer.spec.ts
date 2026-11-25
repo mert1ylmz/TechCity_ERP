@@ -44,20 +44,20 @@ describe('label-printer', () => {
     expect(tspl).not.toContain(',"A"');
   });
 
-  it('altCode verildiğinde ZPL ve TSPL şablonlarında 3 barkod (A: TCH-ALT, B: EAN, S: ERP Seri) üretir', () => {
+  it('altCode verilse bile 3. barkod (A: TCH-ALT) basılmaz; yalnızca 2 barkod (B ve S) üretilir', () => {
     const zpl = generateZplLabels([{ ...sample[0], altCode: 'TCH-ALT-001', grade: 'B' }]);
-    expect(zpl).toContain('^FO16,28^BY2,2,30^BCN,30,N,N,N,A^FDTCH-ALT-001^FS');
-    expect(zpl).toContain('^FO368,32^A0N,20,20^FDA^FS');
-    expect(zpl).toContain('^FO368,82^A0N,20,20^FDB^FS');
-    expect(zpl).toContain('^FO368,136^A0N,20,20^FDS^FS');
+    expect(zpl).not.toContain('TCH-ALT-001');
+    expect(zpl).not.toContain('^FDA^FS');
+    expect(zpl).toContain('^FDB^FS');
+    expect(zpl).toContain('^FDS^FS');
     expect(zpl).toContain('^FD0195949035944^FS');
     expect(zpl).toContain('^FD1000000001^FS');
 
     const tspl = generateTsplLabels([{ ...sample[0], altCode: 'TCH-ALT-001', grade: 'B' }]);
-    expect(tspl).toContain('BARCODE 24,28,"128",28,0,0,2,4,"TCH-ALT-001"');
-    expect(tspl).toContain('TEXT 368,32,"2",0,1,1,"A"');
-    expect(tspl).toContain('TEXT 368,82,"2",0,1,1,"B"');
-    expect(tspl).toContain('TEXT 368,134,"2",0,1,1,"S"');
+    expect(tspl).not.toContain('TCH-ALT-001');
+    expect(tspl).not.toContain(',"A"');
+    expect(tspl).toContain('"B"');
+    expect(tspl).toContain('"S"');
     expect(tspl).toContain('"0195949035944"');
     expect(tspl).toContain('"1000000001"');
   });

@@ -4,9 +4,11 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, ApiError } from '../api';
 import type { Me } from '../App';
 import { buildCategorySelectOptions, formatCategorySegments, resolveCategoryPath } from '../components/CategoryPath';
+import { ImageLightbox } from '../components/ImageLightbox';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { DescriptionEditor, RichDescription } from '../components/RichDescription';
 import { UniversalScanModal } from '../components/UniversalScanModal';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 import { BARCODE_TYPE_TR, Product, SERIAL_TR, STATUS_TR, SUPPLIER_CHANNEL_TR, Variant } from '../types';
 
 function guessCodeType(raw: string): string {
@@ -44,6 +46,7 @@ export function ProductDetail({ me }: { me: Me }) {
   const { id } = useParams();
   const nav = useNavigate();
   const qc = useQueryClient();
+  const { confirm } = useUiFeedback();
   const [error, setError] = useState<{ message: string; problems?: string[] } | null>(null);
   const [warning, setWarning] = useState('');
   const [success, setSuccess] = useState('');
@@ -140,6 +143,7 @@ export function ProductDetail({ me }: { me: Me }) {
       await run(() => api(`/catalog/products/${id}/status`, { method: 'POST', body: JSON.stringify({ status, reason }) }));
     },
   });
+  const [previewImage, setPreviewImage] = useState<{ src: string; alt?: string } | null>(null);
 
   if (!q.data) return <div className="muted">Ürün kartı yükleniyor…</div>;
   const p = q.data;
@@ -298,11 +302,13 @@ export function ProductDetail({ me }: { me: Me }) {
 
   const deleteProductBeforeGoodsReceipt = async () => {
     if (!p) return;
-    if (
-      !window.confirm(
-        `"${p.name}" ürününü silmek istediğinize emin misiniz?\n\nİç kabul aşamasına gelmemiş açık parti satırları da listeden kaldırılacaktır.`,
-      )
-    ) {
+    const ok = await confirm({
+      title: '⚠️ Ürün Kartını Sil',
+      message: `"${p.name}" ürününü silmek istediğinize emin misiniz?\n\nİç kabul aşamasına gelmemiş açık parti satırları da listeden kaldırılacaktır.`,
+      confirmLabel: 'Ürünü Sil',
+      danger: true,
+    });
+    if (!ok) {
       return;
     }
     const r = await run(() => api<{ deleted: boolean; mode: string }>(`/catalog/products/${id}`, { method: 'DELETE' }));
@@ -674,8 +680,14 @@ export function ProductDetail({ me }: { me: Me }) {
                   type="button"
                   className="sm"
                   style={{ color: 'var(--danger)' }}
-                  onClick={() => {
-                    if (window.confirm(`Bu ürün ${p.equivalenceDetail!.group.altCode} grubundan ayrılsın mı? Grup kodu ve geçmiş kayıtlar korunur.`)) {
+                  onClick={async () => {
+                    const ok = await confirm({
+                      title: 'Alternatif Kod Grubundan Ayır',
+                      message: `Bu ürün ${p.equivalenceDetail!.group.altCode} grubundan ayrılsın mı? Grup kodu ve geçmiş kayıtlar korunur.`,
+                      confirmLabel: 'Gruptan Ayır',
+                      danger: true,
+                    });
+                    if (ok) {
                       run(() =>
                         api(`/catalog/equivalence/${p.equivalenceDetail!.group.id}/members/${p.variants[0].id}`, {
                           method: 'DELETE',
@@ -901,7 +913,18 @@ export function ProductDetail({ me }: { me: Me }) {
                 <img
                   src={p.imageUrl}
                   alt={p.name}
-                  style={{ width: 72, height: 72, objectFit: 'contain', borderRadius: 6, border: '1px solid var(--border)', background: '#fff', padding: 4 }}
+                  title="Görseli büyütmek için tıklayın"
+                  onClick={() => setPreviewImage({ src: p.imageUrl!, alt: p.name })}
+                  style={{
+                    width: 72,
+                    height: 72,
+                    objectFit: 'contain',
+                    borderRadius: 6,
+                    border: '1px solid var(--border)',
+                    background: '#fff',
+                    padding: 4,
+                    cursor: 'zoom-in',
+                  }}
                 />
               )}
               {p.sourceUrl && (
@@ -992,95 +1015,176 @@ export function ProductDetail({ me }: { me: Me }) {
             </button>
           )}
         </div>
-        <table>
-          <thead>
-            <tr>
-              <th>Stok Kodu (SKU) &amp; Kodlar</th>
-              <th>Varyant Adı</th>
-              <th>Fiyatlandırma &amp; KDV</th>
-              <th>Stok (Depo / Beklenen)</th>
-              <th>Barkodlar &amp; Mağaza Kodları</th>
-              <th>İşlemler</th>
-            </tr>
-          </thead>
-          <tbody>
-            {p.variants.map((v) => {
-              const vPhys = v.stock?.physical ?? 0;
-              const vExp = v.stock?.expected ?? 0;
+        <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {p.variants.map((v) => {
+            const vPhys = v.stock?.physical ?? 0;
+            const vExp = v.stock?.expected ?? 0;
+            const attrEntries = v.attributes ? Object.entries(v.attributes) : [];
 
-              return (
-                <tr key={v.id}>
-                  <td>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                      <span className="code-pill">{v.sku}</span>
-                      {v.sku2 && (
-                        <span className="muted" style={{ fontSize: 11.5 }}>
-                          SKU 2: <span className="mono">{v.sku2}</span>
-                        </span>
-                      )}
-                      {v.supplierCode && (
-                        <span className="muted" style={{ fontSize: 11.5 }}>
-                          Tedarikçi: <span className="mono">{v.supplierCode}</span>
-                        </span>
-                      )}
-                    </div>
-                  </td>
-                  <td>
-                    <strong>{v.name}</strong>
-                    {v.attributes && Object.keys(v.attributes).length > 0 && (
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
-                        {Object.entries(v.attributes).map(([k, val]) => (
-                          <span key={k} className="badge neutral" style={{ fontSize: 11, padding: '1px 6px' }}>
-                            {k}: {val}
-                          </span>
-                        ))}
-                      </div>
+            return (
+              <div
+                key={v.id}
+                style={{
+                  border: '1px solid var(--border)',
+                  borderRadius: 10,
+                  padding: 14,
+                  background: 'var(--surface, #fff)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 12,
+                }}
+              >
+                {/* Üst Özet Satırı: Varyant Adı, SKU, Fiyat, Stok ve Düzenle */}
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    flexWrap: 'wrap',
+                    paddingBottom: 10,
+                    borderBottom: '1px solid var(--border)',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 15 }}>{v.name}</strong>
+                    <span className="code-pill">{v.sku}</span>
+                    {v.sku2 && (
+                      <span className="muted" style={{ fontSize: 12 }}>
+                        SKU 2: <span className="mono">{v.sku2}</span>
+                      </span>
                     )}
-                  </td>
-                  <td>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <div>
-                        <span className="muted" style={{ fontSize: 11.5 }}>Satış: </span>
-                        <strong>{formatCurrency(v.salePrice)}</strong>
-                      </div>
+                    {v.supplierCode && (
+                      <span className="muted" style={{ fontSize: 12 }}>
+                        Tedarikçi: <span className="mono">{v.supplierCode}</span>
+                      </span>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+                    <div style={{ fontSize: 13 }}>
+                      <span className="muted">Satış: </span>
+                      <strong>{formatCurrency(v.salePrice)}</strong>
                       {v.listPrice && v.listPrice !== v.salePrice && (
-                        <div className="muted" style={{ fontSize: 11.5 }}>
-                          Liste: <del>{formatCurrency(v.listPrice)}</del>
-                        </div>
+                        <span className="muted" style={{ marginLeft: 6, fontSize: 12 }}>
+                          <del>{formatCurrency(v.listPrice)}</del>
+                        </span>
                       )}
-                      <div className="muted" style={{ fontSize: 11.5 }}>KDV: %{v.vatRate}</div>
+                      <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
+                        KDV %{v.vatRate}
+                      </span>
                     </div>
-                  </td>
-                  <td>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <span style={{ fontWeight: 600, color: vPhys > 0 ? 'var(--ok)' : 'inherit' }}>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span
+                        className={`badge ${vPhys > 0 ? 'ACTIVE' : 'neutral'}`}
+                        style={{ fontSize: 12, fontWeight: 600 }}
+                      >
                         {vPhys} Fiziksel
                       </span>
                       {vExp > 0 && (
-                        <span className="badge DRAFT" style={{ width: 'fit-content', fontSize: 11, padding: '1px 5px' }}>
+                        <span className="badge DRAFT" style={{ fontSize: 11.5 }}>
                           +{vExp} Beklenen
                         </span>
                       )}
                     </div>
-                  </td>
-                  <td>
-                    {v.barcodes.map((b) => (
-                      <div key={b.id} className="barcode-row">
-                        <span className="badge neutral">{BARCODE_TYPE_TR[b.codeType] ?? b.codeType}</span>
+
+                    {can('catalog.write') && editable && (
+                      <button className="sm" onClick={() => openEditVariantModal(v)}>
+                        ✏️ Fiyat &amp; Kod Düzenle
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Teknik Özellikler (Varsa Kompakt Rozetler) */}
+                {attrEntries.length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                    {attrEntries.slice(0, 6).map(([k, val]) => (
+                      <span key={k} className="badge neutral" style={{ fontSize: 11.5, padding: '2px 8px' }}>
+                        <strong>{k}:</strong>&nbsp;{val}
+                      </span>
+                    ))}
+                    {attrEntries.length > 6 && (
+                      <details style={{ display: 'inline-block' }}>
+                        <summary
+                          className="badge neutral"
+                          style={{ fontSize: 11.5, padding: '2px 8px', cursor: 'pointer', listStyle: 'none' }}
+                        >
+                          +{attrEntries.length - 6} özellik daha ▾
+                        </summary>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                          {attrEntries.slice(6).map(([k, val]) => (
+                            <span key={k} className="badge neutral" style={{ fontSize: 11.5, padding: '2px 8px' }}>
+                              <strong>{k}:</strong>&nbsp;{val}
+                            </span>
+                          ))}
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                )}
+
+                {/* Barkodlar & Mağaza Kodları (Tek Satır Yatay Düzen) */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <span className="muted" style={{ fontSize: 12, fontWeight: 600 }}>
+                      BARKODLAR &amp; MAĞAZA KODLARI ({v.barcodes.length})
+                    </span>
+                    {can('catalog.write') && editable && (
+                      <button
+                        className="sm"
+                        onClick={() =>
+                          setModal({
+                            kind: 'barcode',
+                            variantId: v.id,
+                            sku: v.sku,
+                            code: '',
+                            codeType: 'EAN',
+                            isPrimary: v.barcodes.length === 0,
+                          })
+                        }
+                      >
+                        + Kod Ekle
+                      </button>
+                    )}
+                  </div>
+
+                  {v.barcodes.map((b) => (
+                    <div
+                      key={b.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        flexWrap: 'wrap',
+                        padding: '7px 10px',
+                        borderRadius: 8,
+                        background: 'var(--surface-subtle)',
+                        border: '1px solid var(--border)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <span className="badge neutral" style={{ fontSize: 11.5 }}>
+                          {BARCODE_TYPE_TR[b.codeType] ?? b.codeType}
+                        </span>
                         <span className="code-pill">{b.code}</span>
                         {b.isPrimary && <span className="badge neutral">Birincil</span>}
-                        {b.verified ? (
-                          <span className="badge ACTIVE">Doğrulandı</span>
-                        ) : (
-                          <>
-                            <span className="badge DRAFT">Onay bekliyor</span>
-                            {can('catalog.activate') && (
-                              <button className="sm" onClick={() => verify(b.id)}>
-                                Doğrula
-                              </button>
-                            )}
-                          </>
+                        {b.sharedWith && b.sharedWith.length > 0 && (
+                          <span className="badge DRAFT" title="Aynı barkodu/kodu taşıyan diğer ürünler">
+                            Ortak kod ({b.sharedWith.length} ürün):{' '}
+                            {b.sharedWith.map((s, idx) => (
+                              <span key={s.barcodeId}>
+                                {idx > 0 ? ', ' : ''}
+                                <Link to={`/urunler/${s.productId}`}>{s.productName}</Link>
+                              </span>
+                            ))}
+                          </span>
                         )}
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                         {can('catalog.write') && editable && (
                           <>
                             <button
@@ -1103,57 +1207,19 @@ export function ProductDetail({ me }: { me: Me }) {
                             </button>
                           </>
                         )}
-                        {b.sharedWith && b.sharedWith.length > 0 && (
-                          <span className="badge DRAFT" title="Aynı barkodu/kodu taşıyan diğer ürünler">
-                            Ortak kod ({b.sharedWith.length} ürün):{' '}
-                            {b.sharedWith.map((s, idx) => (
-                              <span key={s.barcodeId}>
-                                {idx > 0 ? ', ' : ''}
-                                <Link to={`/urunler/${s.productId}`}>{s.productName}</Link>
-                              </span>
-                            ))}
-                          </span>
-                        )}
                       </div>
-                    ))}
-                    {can('catalog.write') && editable && (
-                      <button
-                        className="sm"
-                        onClick={() =>
-                          setModal({
-                            kind: 'barcode',
-                            variantId: v.id,
-                            sku: v.sku,
-                            code: '',
-                            codeType: 'EAN',
-                            isPrimary: v.barcodes.length === 0,
-                          })
-                        }
-                        style={{ marginTop: v.barcodes.length ? 6 : 0 }}
-                      >
-                        + Kod Ekle
-                      </button>
-                    )}
-                  </td>
-                  <td>
-                    {can('catalog.write') && editable && (
-                      <button className="sm" onClick={() => openEditVariantModal(v)}>
-                        Fiyat &amp; Kod Düzenle
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
-            {p.variants.length === 0 && (
-              <tr>
-                <td colSpan={6} className="muted">
-                  Henüz varyant tanımlanmamış.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+          {p.variants.length === 0 && (
+            <div className="muted" style={{ padding: 12 }}>
+              Henüz varyant tanımlanmamış.
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Modallar */}
@@ -1655,6 +1721,13 @@ export function ProductDetail({ me }: { me: Me }) {
 
       {scanCodeModal !== null && <UniversalScanModal initialCode={scanCodeModal} onClose={() => setScanCodeModal(null)} />}
       {printLabels && <LabelPrintModal labels={printLabels} onClose={() => setPrintLabels(null)} />}
+      {previewImage && (
+        <ImageLightbox
+          src={previewImage.src}
+          alt={previewImage.alt}
+          onClose={() => setPreviewImage(null)}
+        />
+      )}
     </>
   );
 }

@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import { Me } from '../App';
 import { useTabItem } from '../context/TabContext';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 import { CategoryPath } from '../components/CategoryPath';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { QcCardModal } from '../components/QcCardModal';
@@ -271,6 +272,7 @@ type TabKey = 'handover' | 'requests' | 'inspect' | 'release' | 'history';
 export function QualityControl({ me }: { me: Me }) {
   const qc = useQueryClient();
   const { isActive } = useTabItem();
+  const { confirm } = useUiFeedback();
   const perms = new Set(me.permissions);
   const canHandover = perms.has('warehouse.handover') || perms.has('user.manage');
   const canWriteQc = perms.has('qc.write') || perms.has('user.manage');
@@ -521,7 +523,13 @@ export function QualityControl({ me }: { me: Me }) {
   };
 
   const handleCancelReq = async (id: string) => {
-    if (!window.confirm('Bu ürün talebini iptal etmek istediğinize emin misiniz?')) return;
+    const ok = await confirm({
+      title: 'Ürün Talebini İptal Et',
+      message: 'Bu ürün talebini iptal etmek istediğinize emin misiniz?',
+      confirmLabel: 'Talebi İptal Et',
+      danger: true,
+    });
+    if (!ok) return;
     setBusy(true);
     setError('');
     try {
@@ -1047,7 +1055,8 @@ export function QualityControl({ me }: { me: Me }) {
                 Her fişin Teslim Adet / Çıkış Yapılan / KALAN özeti ve seri bazlı detayı
               </span>
             </div>
-            <table>
+            <div style={{ overflowX: 'auto', width: '100%' }}>
+              <table style={{ minWidth: 860 }}>
               <thead>
                 <tr>
                   <th>Fiş No</th>
@@ -1220,6 +1229,7 @@ export function QualityControl({ me }: { me: Me }) {
                 )}
               </tbody>
             </table>
+            </div>
           </div>
         </>
       )}
@@ -1974,78 +1984,80 @@ export function QualityControl({ me }: { me: Me }) {
                 Yalnızca KK Yöneticisinin teslim aldığı cihazlar burada listelenir.
               </span>
             </div>
-            <table>
-              <thead>
-                <tr>
-                  <th>ERP Seri No</th>
-                  <th>Ürün &amp; Kategori</th>
-                  <th>Barkod</th>
-                  <th>Teslim Eden → Alan</th>
-                  <th>Teslim Alma Saati</th>
-                  <th>Durum</th>
-                  <th>İşlem</th>
-                </tr>
-              </thead>
-              <tbody>
-                {inspectingQueue.map((u) => (
-                  <tr key={u.id}>
-                    <td><span className="code-pill">{u.erpSerial}</span></td>
-                    <td>
-                      <Link to={`/urunler/${u.variant.product.id}`}>{u.variant.product.name}</Link>
-                      {u.categoryPath && u.categoryPath.length > 0 && (
-                        <CategoryPath categoryPath={u.categoryPath} style={{ marginTop: 2 }} />
-                      )}
-                    </td>
-                    <td><span className="code-pill">{u.barcodeCode ?? u.variant.barcodes[0]?.code ?? u.variant.sku}</span></td>
-                    <td style={{ fontSize: 12 }}>
-                      {u.latestTransfer ? (
-                        <div>
-                          <strong>{u.latestTransfer.handedOverByName ?? 'Depo'}</strong> ➔{' '}
-                          <strong>{u.latestTransfer.acceptedByName ?? 'KK'}</strong>
-                          <div className="muted" style={{ fontSize: 11 }}>{u.latestTransfer.transferNo}</div>
-                        </div>
-                      ) : (
-                        '—'
-                      )}
-                    </td>
-                    <td className="muted" style={{ fontSize: 12 }}>
-                      {fmt(u.qcStartedAt)}
-                      {u.qcStartedBy ? ` · ${u.qcStartedBy.name}` : ''}
-                    </td>
-                    <td><span className="badge DRAFT">{UNIT_STATUS_TR[u.status] ?? u.status}</span></td>
-                    <td>
-                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                        {canWriteQc && (
+            <div style={{ overflowX: 'auto', width: '100%' }}>
+              <table style={{ minWidth: 820 }}>
+                <thead>
+                  <tr>
+                    <th>ERP Seri No</th>
+                    <th>Ürün &amp; Kategori</th>
+                    <th>Barkod</th>
+                    <th>Teslim Eden → Alan</th>
+                    <th>Teslim Alma Saati</th>
+                    <th>Durum</th>
+                    <th>İşlem</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {inspectingQueue.map((u) => (
+                    <tr key={u.id}>
+                      <td><span className="code-pill">{u.erpSerial}</span></td>
+                      <td>
+                        <Link to={`/urunler/${u.variant.product.id}`}>{u.variant.product.name}</Link>
+                        {u.categoryPath && u.categoryPath.length > 0 && (
+                          <CategoryPath categoryPath={u.categoryPath} style={{ marginTop: 2 }} />
+                        )}
+                      </td>
+                      <td><span className="code-pill">{u.barcodeCode ?? u.variant.barcodes[0]?.code ?? u.variant.sku}</span></td>
+                      <td style={{ fontSize: 12 }}>
+                        {u.latestTransfer ? (
+                          <div>
+                            <strong>{u.latestTransfer.handedOverByName ?? 'Depo'}</strong> ➔{' '}
+                            <strong>{u.latestTransfer.acceptedByName ?? 'KK'}</strong>
+                            <div className="muted" style={{ fontSize: 11 }}>{u.latestTransfer.transferNo}</div>
+                          </div>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td className="muted" style={{ fontSize: 12 }}>
+                        {fmt(u.qcStartedAt)}
+                        {u.qcStartedBy ? ` · ${u.qcStartedBy.name}` : ''}
+                      </td>
+                      <td><span className="badge DRAFT">{UNIT_STATUS_TR[u.status] ?? u.status}</span></td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                          {canWriteQc && (
+                            <button
+                              type="button"
+                              className="sm primary"
+                              disabled={busy}
+                              onClick={() => startInspection(u.erpSerial)}
+                            >
+                              {u.status === 'QC_IN_PROGRESS' ? 'Muayeneye Devam Et' : 'Simülasyon: Okut'}
+                            </button>
+                          )}
                           <button
                             type="button"
-                            className="sm primary"
-                            disabled={busy}
-                            onClick={() => startInspection(u.erpSerial)}
+                            className="sm secondary"
+                            onClick={() => setSelectedCardSerial(u.erpSerial)}
+                            title="Muayene Kartı &amp; Teslim Zinciri"
                           >
-                            {u.status === 'QC_IN_PROGRESS' ? 'Muayeneye Devam Et' : 'Simülasyon: Okut'}
+                            📋 Kart
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          className="sm secondary"
-                          onClick={() => setSelectedCardSerial(u.erpSerial)}
-                          title="Muayene Kartı &amp; Teslim Zinciri"
-                        >
-                          📋 Kart
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-                {!queueQ.isLoading && inspectingQueue.length === 0 && (
-                  <tr>
-                    <td colSpan={7} className="muted">
-                      Muayene bekleyen cihaz yok. Önce "1. Depo → KK Teslim" sekmesinden teslim fişi onaylanmalıdır.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                  {!queueQ.isLoading && inspectingQueue.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="muted">
+                        Muayene bekleyen cihaz yok. Önce "1. Depo → KK Teslim" sekmesinden teslim fişi onaylanmalıdır.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </>
       )}
@@ -2085,143 +2097,145 @@ export function QualityControl({ me }: { me: Me }) {
               </div>
             )}
 
-            <table>
-              <thead>
-                <tr>
-                  {canManageQc && (
-                    <th style={{ width: 34 }}>
-                      <input
-                        type="checkbox"
-                        checked={
-                          releasableUnits.length > 0 &&
-                          selectedReleaseIds.length === releasableUnits.length
-                        }
-                        onChange={(e) =>
-                          setSelectedReleaseIds(e.target.checked ? releasableUnits.map((u) => u.id) : [])
-                        }
-                      />
-                    </th>
-                  )}
-                  <th>ERP Seri</th>
-                  <th>Ürün &amp; Kategori</th>
-                  <th>Giriş Fişi</th>
-                  <th>Derece</th>
-                  <th>QC Yorumu</th>
-                  <th>Eleman &amp; Saat</th>
-                  {canManageQc && <th>Önerilen Yönlendirme</th>}
-                  <th>İşlem</th>
-                </tr>
-              </thead>
-              <tbody>
-                {awaitingReleaseQueue.map((u) => {
-                  const lockedInRelease = Boolean(u.pendingRelease);
-                  const dec = getDecision(u.id);
-                  const bc = u.barcodeCode ?? u.variant.barcodes[0]?.code ?? u.variant.sku;
-                  return (
-                    <tr key={u.id}>
-                      {canManageQc && (
-                        <td>
-                          <input
-                            type="checkbox"
-                            disabled={lockedInRelease}
-                            checked={selectedReleaseIds.includes(u.id)}
-                            onChange={() => toggleReleaseUnit(u.id)}
-                          />
-                        </td>
-                      )}
-                      <td><span className="code-pill">{u.erpSerial}</span></td>
-                      <td>
-                        <Link to={`/urunler/${u.variant.product.id}`}>{u.variant.product.name}</Link>
-                        {u.categoryPath && u.categoryPath.length > 0 && (
-                          <CategoryPath categoryPath={u.categoryPath} style={{ marginTop: 2 }} />
+            <div style={{ overflowX: 'auto', width: '100%' }}>
+              <table style={{ minWidth: canManageQc ? 1080 : 860 }}>
+                <thead>
+                  <tr>
+                    {canManageQc && (
+                      <th style={{ width: 34 }}>
+                        <input
+                          type="checkbox"
+                          checked={
+                            releasableUnits.length > 0 &&
+                            selectedReleaseIds.length === releasableUnits.length
+                          }
+                          onChange={(e) =>
+                            setSelectedReleaseIds(e.target.checked ? releasableUnits.map((u) => u.id) : [])
+                          }
+                        />
+                      </th>
+                    )}
+                    <th style={{ whiteSpace: 'nowrap' }}>ERP Seri</th>
+                    <th style={{ minWidth: 200 }}>Ürün &amp; Kategori</th>
+                    <th style={{ whiteSpace: 'nowrap' }}>Giriş Fişi</th>
+                    <th style={{ whiteSpace: 'nowrap', textAlign: 'center' }}>Derece</th>
+                    <th style={{ minWidth: 140 }}>QC Yorumu</th>
+                    <th style={{ whiteSpace: 'nowrap' }}>Eleman &amp; Saat</th>
+                    {canManageQc && <th style={{ minWidth: 200 }}>Önerilen Yönlendirme</th>}
+                    <th style={{ whiteSpace: 'nowrap', textAlign: 'right', minWidth: 150 }}>İşlem</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {awaitingReleaseQueue.map((u) => {
+                    const lockedInRelease = Boolean(u.pendingRelease);
+                    const dec = getDecision(u.id);
+                    const bc = u.barcodeCode ?? u.variant.barcodes[0]?.code ?? u.variant.sku;
+                    return (
+                      <tr key={u.id}>
+                        {canManageQc && (
+                          <td style={{ width: 34 }}>
+                            <input
+                              type="checkbox"
+                              disabled={lockedInRelease}
+                              checked={selectedReleaseIds.includes(u.id)}
+                              onChange={() => toggleReleaseUnit(u.id)}
+                            />
+                          </td>
                         )}
-                      </td>
-                      <td>{u.latestTransfer ? <span className="code-pill">{u.latestTransfer.transferNo}</span> : '—'}</td>
-                      <td>
-                        <span className="badge ACTIVE" style={{ fontWeight: 800 }}>
-                          {u.qcGrade ?? '—'}
-                        </span>
-                      </td>
-                      <td style={{ fontSize: 13 }}>{u.qcNotes || <span className="muted">—</span>}</td>
-                      <td className="muted" style={{ fontSize: 12 }}>
-                        <div>{u.qcCompletedBy?.name ?? '—'}</div>
-                        <div>{fmt(u.qcCompletedAt)}</div>
-                      </td>
-                      {canManageQc && (
-                        <td>
-                          {lockedInRelease ? (
-                            <span className="badge DRAFT">Çıkış Fişinde: {u.pendingRelease?.releaseNo}</span>
-                          ) : (
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                              <select
-                                value={dec.decision}
-                                onChange={(e) => setDecisionField(u.id, { decision: e.target.value })}
-                                style={{ fontSize: 12.5, padding: '4px 6px' }}
-                              >
-                                {Object.entries(QC_RELEASE_DECISION_TR).map(([k, v]) => (
-                                  <option key={k} value={k}>
-                                    {v}
-                                  </option>
-                                ))}
-                              </select>
-                              {(dec.decision === 'SERVICE_INTERNAL' || dec.decision === 'SERVICE_EXTERNAL') && (
-                                <input
-                                  placeholder="Servis / arıza notu…"
-                                  value={dec.issueDescription}
-                                  onChange={(e) => setDecisionField(u.id, { issueDescription: e.target.value })}
-                                  style={{ fontSize: 12, padding: '4px 6px' }}
-                                />
-                              )}
-                              {dec.decision === 'SERVICE_EXTERNAL' && (
-                                <input
-                                  placeholder="Dış servis firması…"
-                                  value={dec.externalVendor}
-                                  onChange={(e) => setDecisionField(u.id, { externalVendor: e.target.value })}
-                                  style={{ fontSize: 12, padding: '4px 6px' }}
-                                />
-                              )}
-                            </div>
+                        <td style={{ whiteSpace: 'nowrap' }}><span className="code-pill">{u.erpSerial}</span></td>
+                        <td style={{ minWidth: 200 }}>
+                          <Link to={`/urunler/${u.variant.product.id}`}>{u.variant.product.name}</Link>
+                          {u.categoryPath && u.categoryPath.length > 0 && (
+                            <CategoryPath categoryPath={u.categoryPath} style={{ marginTop: 2 }} />
                           )}
                         </td>
-                      )}
-                      <td>
-                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                          {canManageQc && (
-                            <button type="button" className="sm" onClick={() => openCorrect(u)}>
-                              Düzenle
+                        <td style={{ whiteSpace: 'nowrap' }}>{u.latestTransfer ? <span className="code-pill">{u.latestTransfer.transferNo}</span> : '—'}</td>
+                        <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
+                          <span className="badge ACTIVE" style={{ fontWeight: 800 }}>
+                            {u.qcGrade ?? '—'}
+                          </span>
+                        </td>
+                        <td style={{ fontSize: 13, maxWidth: 220, wordBreak: 'break-word' }}>{u.qcNotes || <span className="muted">—</span>}</td>
+                        <td className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+                          <div>{u.qcCompletedBy?.name ?? '—'}</div>
+                          <div>{fmt(u.qcCompletedAt)}</div>
+                        </td>
+                        {canManageQc && (
+                          <td style={{ minWidth: 200 }}>
+                            {lockedInRelease ? (
+                              <span className="badge DRAFT">Çıkış Fişinde: {u.pendingRelease?.releaseNo}</span>
+                            ) : (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxWidth: 230 }}>
+                                <select
+                                  value={dec.decision}
+                                  onChange={(e) => setDecisionField(u.id, { decision: e.target.value })}
+                                  style={{ fontSize: 12.5, padding: '4px 6px', width: '100%' }}
+                                >
+                                  {Object.entries(QC_RELEASE_DECISION_TR).map(([k, v]) => (
+                                    <option key={k} value={k}>
+                                      {v}
+                                    </option>
+                                  ))}
+                                </select>
+                                {(dec.decision === 'SERVICE_INTERNAL' || dec.decision === 'SERVICE_EXTERNAL') && (
+                                  <input
+                                    placeholder="Servis / arıza notu…"
+                                    value={dec.issueDescription}
+                                    onChange={(e) => setDecisionField(u.id, { issueDescription: e.target.value })}
+                                    style={{ fontSize: 12, padding: '4px 6px', width: '100%' }}
+                                  />
+                                )}
+                                {dec.decision === 'SERVICE_EXTERNAL' && (
+                                  <input
+                                    placeholder="Dış servis firması…"
+                                    value={dec.externalVendor}
+                                    onChange={(e) => setDecisionField(u.id, { externalVendor: e.target.value })}
+                                    style={{ fontSize: 12, padding: '4px 6px', width: '100%' }}
+                                  />
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        )}
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'inline-flex', gap: 6, justifyContent: 'flex-end', alignItems: 'center' }}>
+                            {canManageQc && (
+                              <button type="button" className="sm" onClick={() => openCorrect(u)}>
+                                Düzenle
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="sm"
+                              onClick={() =>
+                                setPrintLabels([
+                                  {
+                                    unitId: u.id,
+                                    erpSerial: u.erpSerial,
+                                    barcodeCode: bc,
+                                    productName: u.variant.product.name,
+                                    grade: u.qcGrade ?? undefined,
+                                  },
+                                ])
+                              }
+                            >
+                              Etiket
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            className="sm"
-                            onClick={() =>
-                              setPrintLabels([
-                                {
-                                  unitId: u.id,
-                                  erpSerial: u.erpSerial,
-                                  barcodeCode: bc,
-                                  productName: u.variant.product.name,
-                                  grade: u.qcGrade ?? undefined,
-                                },
-                              ])
-                            }
-                          >
-                            Etiket
-                          </button>
-                        </div>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {!queueQ.isLoading && awaitingReleaseQueue.length === 0 && (
+                    <tr>
+                      <td colSpan={canManageQc ? 9 : 7} className="muted">
+                        Çıkış bekleyen cihaz yok.
                       </td>
                     </tr>
-                  );
-                })}
-                {!queueQ.isLoading && awaitingReleaseQueue.length === 0 && (
-                  <tr>
-                    <td colSpan={canManageQc ? 9 : 7} className="muted">
-                      Çıkış bekleyen cihaz yok.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+                  )}
+                </tbody>
+              </table>
+            </div>
 
             {canManageQc && releasableUnits.length > 0 && (
               <form
@@ -2269,144 +2283,146 @@ export function QualityControl({ me }: { me: Me }) {
                 Depo Yöneticisi teslim alırken her cihazın raf / servis / hurda kararını onaylar.
               </span>
             </div>
-            <table>
-              <thead>
-                <tr>
-                  <th>Çıkış Fişi No</th>
-                  <th>Teslimat Tarihi &amp; Saati</th>
-                  <th>Teslim Eden Kişi (KK)</th>
-                  <th>Teslim Alan Kişi (Depo)</th>
-                  <th>Teslim Adet</th>
-                  <th>Durum</th>
-                  <th>İşlem</th>
-                </tr>
-              </thead>
-              <tbody>
-                {releasesQ.data?.map((rel) => {
-                  const isExp = expandedReleaseId === rel.id;
-                  return (
-                    <Fragment key={rel.id}>
-                      <tr>
-                        <td><span className="code-pill">{rel.releaseNo}</span></td>
-                        <td className="muted" style={{ fontSize: 12.5 }}>{fmt(rel.releasedAt)}</td>
-                        <td><strong>{rel.releasedBy?.name ?? '—'}</strong></td>
-                        <td><strong>{rel.receivedBy?.name ?? '—'}</strong></td>
-                        <td><strong>{rel.itemCount}</strong></td>
-                        <td>
-                          <span
-                            className={`badge ${
-                              rel.status === 'ACCEPTED' ? 'ACTIVE' : rel.status === 'PENDING_ACCEPTANCE' ? 'DRAFT' : 'neutral'
-                            }`}
-                          >
-                            {QC_RELEASE_STATUS_TR[rel.status] ?? rel.status}
-                          </span>
-                        </td>
-                        <td>
-                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                            <button
-                              type="button"
-                              className="sm"
-                              onClick={() => setExpandedReleaseId(isExp ? null : rel.id)}
+            <div style={{ overflowX: 'auto', width: '100%' }}>
+              <table style={{ minWidth: 800 }}>
+                <thead>
+                  <tr>
+                    <th>Çıkış Fişi No</th>
+                    <th>Teslimat Tarihi &amp; Saati</th>
+                    <th>Teslim Eden Kişi (KK)</th>
+                    <th>Teslim Alan Kişi (Depo)</th>
+                    <th>Teslim Adet</th>
+                    <th>Durum</th>
+                    <th>İşlem</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {releasesQ.data?.map((rel) => {
+                    const isExp = expandedReleaseId === rel.id;
+                    return (
+                      <Fragment key={rel.id}>
+                        <tr>
+                          <td><span className="code-pill">{rel.releaseNo}</span></td>
+                          <td className="muted" style={{ fontSize: 12.5 }}>{fmt(rel.releasedAt)}</td>
+                          <td><strong>{rel.releasedBy?.name ?? '—'}</strong></td>
+                          <td><strong>{rel.receivedBy?.name ?? '—'}</strong></td>
+                          <td><strong>{rel.itemCount}</strong></td>
+                          <td>
+                            <span
+                              className={`badge ${
+                                rel.status === 'ACCEPTED' ? 'ACTIVE' : rel.status === 'PENDING_ACCEPTANCE' ? 'DRAFT' : 'neutral'
+                              }`}
                             >
-                              {isExp ? 'Gizle' : 'İncele'}
-                            </button>
-                            {rel.status === 'PENDING_ACCEPTANCE' && canHandover && (
-                              <button
-                                type="button"
-                                className="sm primary"
-                                disabled={busy}
-                                onClick={() => handleAcceptRelease(rel)}
-                              >
-                                Teslim Aldım (Onayla)
-                              </button>
-                            )}
-                            {rel.status === 'PENDING_ACCEPTANCE' && canManageQc && (
+                              {QC_RELEASE_STATUS_TR[rel.status] ?? rel.status}
+                            </span>
+                          </td>
+                          <td>
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                               <button
                                 type="button"
                                 className="sm"
-                                disabled={busy}
-                                onClick={() => handleCancelRelease(rel)}
+                                onClick={() => setExpandedReleaseId(isExp ? null : rel.id)}
                               >
-                                İptal
+                                {isExp ? 'Gizle' : 'İncele'}
                               </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                      {isExp && (
-                        <tr key={`${rel.id}-detail`}>
-                          <td colSpan={7} style={{ background: '#f8fafc', padding: '14px 18px' }}>
-                            <div style={{ fontWeight: 600, marginBottom: 8 }}>
-                              Çıkış Fişi İçeriği {rel.note ? `— Not: ${rel.note}` : ''}
+                              {rel.status === 'PENDING_ACCEPTANCE' && canHandover && (
+                                <button
+                                  type="button"
+                                  className="sm primary"
+                                  disabled={busy}
+                                  onClick={() => handleAcceptRelease(rel)}
+                                >
+                                  Teslim Aldım (Onayla)
+                                </button>
+                              )}
+                              {rel.status === 'PENDING_ACCEPTANCE' && canManageQc && (
+                                <button
+                                  type="button"
+                                  className="sm"
+                                  disabled={busy}
+                                  onClick={() => handleCancelRelease(rel)}
+                                >
+                                  İptal
+                                </button>
+                              )}
                             </div>
-                            <table style={{ background: '#fff' }}>
-                              <thead>
-                                <tr>
-                                  <th>ERP Seri</th>
-                                  <th>Ürün</th>
-                                  <th>Giriş Fişi</th>
-                                  <th>Derece</th>
-                                  <th>QC Yorumu</th>
-                                  <th>Karar (KK / Depo Onayı)</th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {rel.items.map((item) => {
-                                  const ov = acceptOverrides[item.unitId];
-                                  const currentDecision = ov?.decision ?? item.decision;
-                                  return (
-                                    <tr key={item.id}>
-                                      <td><span className="code-pill">{item.erpSerial}</span></td>
-                                      <td>{item.productName}</td>
-                                      <td>{item.transferNo ? <span className="code-pill">{item.transferNo}</span> : '—'}</td>
-                                      <td><strong>{item.grade}</strong></td>
-                                      <td style={{ fontSize: 12.5 }}>{item.notes || '—'}</td>
-                                      <td>
-                                        {rel.status === 'PENDING_ACCEPTANCE' && canHandover ? (
-                                          <select
-                                            value={currentDecision}
-                                            onChange={(e) =>
-                                              setAcceptOverrides((prev) => ({
-                                                ...prev,
-                                                [item.unitId]: {
-                                                  decision: e.target.value,
-                                                  issueDescription: ov?.issueDescription ?? item.issueDescription ?? '',
-                                                  externalVendor: ov?.externalVendor ?? item.externalVendor ?? '',
-                                                },
-                                              }))
-                                            }
-                                            style={{ fontSize: 12.5, padding: '4px 6px' }}
-                                          >
-                                            {Object.entries(QC_RELEASE_DECISION_TR).map(([k, v]) => (
-                                              <option key={k} value={k}>
-                                                {v}
-                                              </option>
-                                            ))}
-                                          </select>
-                                        ) : (
-                                          <span className="badge neutral">
-                                            {QC_RELEASE_DECISION_TR[item.decision] ?? item.decision}
-                                          </span>
-                                        )}
-                                      </td>
-                                    </tr>
-                                  );
-                                })}
-                              </tbody>
-                            </table>
                           </td>
                         </tr>
-                      )}
-                    </Fragment>
-                  );
-                })}
-                {!releasesQ.isLoading && (releasesQ.data?.length ?? 0) === 0 && (
-                  <tr>
-                    <td colSpan={7} className="muted">Henüz çıkış fişi oluşturulmamış.</td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+                        {isExp && (
+                          <tr key={`${rel.id}-detail`}>
+                            <td colSpan={7} style={{ background: '#f8fafc', padding: '14px 18px' }}>
+                              <div style={{ fontWeight: 600, marginBottom: 8 }}>
+                                Çıkış Fişi İçeriği {rel.note ? `— Not: ${rel.note}` : ''}
+                              </div>
+                              <table style={{ background: '#fff' }}>
+                                <thead>
+                                  <tr>
+                                    <th>ERP Seri</th>
+                                    <th>Ürün</th>
+                                    <th>Giriş Fişi</th>
+                                    <th>Derece</th>
+                                    <th>QC Yorumu</th>
+                                    <th>Karar (KK / Depo Onayı)</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {rel.items.map((item) => {
+                                    const ov = acceptOverrides[item.unitId];
+                                    const currentDecision = ov?.decision ?? item.decision;
+                                    return (
+                                      <tr key={item.id}>
+                                        <td><span className="code-pill">{item.erpSerial}</span></td>
+                                        <td>{item.productName}</td>
+                                        <td>{item.transferNo ? <span className="code-pill">{item.transferNo}</span> : '—'}</td>
+                                        <td><strong>{item.grade}</strong></td>
+                                        <td style={{ fontSize: 12.5 }}>{item.notes || '—'}</td>
+                                        <td>
+                                          {rel.status === 'PENDING_ACCEPTANCE' && canHandover ? (
+                                            <select
+                                              value={currentDecision}
+                                              onChange={(e) =>
+                                                setAcceptOverrides((prev) => ({
+                                                  ...prev,
+                                                  [item.unitId]: {
+                                                    decision: e.target.value,
+                                                    issueDescription: ov?.issueDescription ?? item.issueDescription ?? '',
+                                                    externalVendor: ov?.externalVendor ?? item.externalVendor ?? '',
+                                                  },
+                                                }))
+                                              }
+                                              style={{ fontSize: 12.5, padding: '4px 6px' }}
+                                            >
+                                              {Object.entries(QC_RELEASE_DECISION_TR).map(([k, v]) => (
+                                                <option key={k} value={k}>
+                                                  {v}
+                                                </option>
+                                              ))}
+                                            </select>
+                                          ) : (
+                                            <span className="badge neutral">
+                                              {QC_RELEASE_DECISION_TR[item.decision] ?? item.decision}
+                                            </span>
+                                          )}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    );
+                  })}
+                  {!releasesQ.isLoading && (releasesQ.data?.length ?? 0) === 0 && (
+                    <tr>
+                      <td colSpan={7} className="muted">Henüz çıkış fişi oluşturulmamış.</td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </>
       )}

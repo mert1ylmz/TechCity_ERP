@@ -162,3 +162,55 @@ export function checkMarketplaceReadiness(p: MarketplaceReadinessInput): Marketp
 
   return { score, isReady, checks, missingCount };
 }
+
+/**
+ * Türkiye KDV mevzuatına göre kategori yolu ve ürün adından otomatik KDV oranı tahmin eder:
+ * - E-Kitap, sesli kitap, dijital kitap, poşetli muzır neşriyat, basım hizmeti, kitap aksesuarları: %20
+ * - Dijital gazete ve dijital dergiler (e-dergi, e-gazete): %1
+ * - Boyama defteri/kitabı, yaprak test, kırtasiye (defter, kalem) ve tekstil/giyim/ayakkabı: %10
+ * - Basılı kitaplar (roman, ders kitabı, ansiklopedi, dini kitap, ikinci el kitap) ve basılı gazete/dergi (Md. 13/n - İstisna 350): %0
+ * - Elektronik ve genel ürünler: %20
+ */
+export function inferVatRateFromCategoryAndName(categoryPath?: string[] | null, name?: string | null): number {
+  const catText = (categoryPath ?? []).join(' ').toLocaleLowerCase('tr-TR');
+  const nameText = (name ?? '').toLocaleLowerCase('tr-TR');
+  const combined = `${catText} ${nameText}`.trim();
+
+  if (!combined) return 20;
+
+  // 1) E-Kitap / Sesli Kitap / Kitap Basım / Poşetli yayın / Kitap aksesuarı -> %20
+  if (
+    /(?:e-?kitap|e-?book|sesli\s*kitap|dijital\s*kitap|kitap\s*basım|poşetli\s*yayın|kitaplık|kitap\s*ayracı|kitap\s*okuma\s*lambası|kitap\s*standı|kitap\s*kılıfı)/i.test(
+      combined,
+    )
+  ) {
+    return 20;
+  }
+
+  // 2) Dijital Gazete ve Dergiler -> %1
+  if (/(?:e-?dergi|e-?gazete|dijital\s*dergi|dijital\s*gazete)/i.test(combined)) {
+    return 1;
+  }
+
+  // 3) Boyama Defterleri, Yaprak Testler, Kırtasiye ve Tekstil/Giyim -> %10
+  if (
+    /(?:boyama\s*defteri|boyama\s*kitabı|yaprak\s*test|kırtasiye|defter|tükenmez\s*kalem|kurşun\s*kalem|dolma\s*kalem)/i.test(
+      combined,
+    ) ||
+    /(?:giyim|tekstil|ayakkabı|çanta|tişört|pantolon|elbise|mont|ceket|gömlek)/i.test(catText)
+  ) {
+    return 10;
+  }
+
+  // 4) Basılı Kitaplar ve Süreli Yayınlar (KDV Kanunu Md. 13/n - Tam İstisna 350) -> %0
+  if (
+    /(?:^|[\s›>/])(?:kitap|kitaplar|dergi|gazete|roman|hikaye|öykü|şiir|ansiklopedi|sözlük|test\s*kitabı|ders\s*kitabı|çocuk\s*kitabı)(?:$|[\s›>/])/i.test(
+      combined,
+    ) ||
+    catText.includes('kitap')
+  ) {
+    return 0;
+  }
+
+  return 20;
+}

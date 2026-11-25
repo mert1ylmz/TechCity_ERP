@@ -5,6 +5,7 @@ import { api } from '../api';
 import type { Me } from '../App';
 import { CategoryPath } from '../components/CategoryPath';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 import { BARCODE_TYPE_TR, BATCH_ITEM_RESOLUTION_TR, PersonRef, UNIT_RECEIPT_KIND_TR, UNIT_STATUS_TR } from '../types';
 
 function playBeep(ok: boolean) {
@@ -42,6 +43,10 @@ interface TripSummary {
 interface TripDetail {
   id: string;
   batchId: string;
+  deliveryMode?: string;
+  blindMode?: boolean;
+  canViewCost?: boolean;
+  purchaserApprovedAt?: string | null;
   status: string;
   statusLabel: string;
   destinationName: string;
@@ -65,12 +70,18 @@ interface TripDetail {
     preAccepted: number;
     goodsReceived: number;
     waitingGoodsReceipt: number;
+    scannedCount?: number;
     extra?: number;
     substitute?: number;
     plannedExpected?: number;
     plannedReceived?: number;
     plannedShortage?: number;
   };
+  notFoundScans?: {
+    id: string;
+    at: string;
+    barcode: string;
+  }[];
   batch: {
     id: string;
     referenceNo: string;
@@ -166,6 +177,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
   const { tripId } = useParams();
   const nav = useNavigate();
   const qc = useQueryClient();
+  const { prompt } = useUiFeedback();
 
   const [mode, setMode] = useState<'CART' | 'INSTANT'>('CART');
   const [scanCode, setScanCode] = useState('');
@@ -181,7 +193,18 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [blindFeedback, setBlindFeedback] = useState<{
+    kind: 'FOUND' | 'NOT_FOUND' | 'EXTRA_CREATED';
+    message: string;
+    barcode?: string;
+    erpSerial?: string;
+    productName?: string;
+    imageUrl?: string | null;
+  } | null>(null);
+  const [printMode, setPrintMode] = useState<'INSTANT' | 'ACCUMULATE'>('INSTANT');
+  const [zoomImageUrl, setZoomImageUrl] = useState<{ url: string; title?: string } | null>(null);
   const scanInputRef = useRef<HTMLInputElement>(null);
+  const lastScanGuardRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
 
   // Bilinmeyen barkod / alternatif barkod / fazlalık karar modalı
   const [unknownScanModal, setUnknownScanModal] = useState<{
@@ -269,6 +292,9 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
   }, [activeTripId]);
 
   const trip = tripQ.data;
+  const canSeeExpectedList = me.permissions.includes('batch.assign') || me.permissions.includes('user.manage');
+  const isBlindMode = Boolean(trip?.blindMode) || !canSeeExpectedList;
+  const canViewCost = Boolean(trip?.canViewCost) && (me.permissions.includes('finance.view_cost') || me.permissions.includes('user.manage'));
   const canScan = trip?.status === 'AT_SUPPLIER' || trip?.status === 'PRE_ACCEPTING';
   const totalCartQty = cart.reduce((s, c) => s + c.qty, 0);
 
@@ -450,8 +476,79 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
     }
   };
 
+  const runBlindScan = async (code: string, confirmExtra = false) => {
+    if (!trip || !code.trim()) return;
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await api<{
+        outcome: 'FOUND' | 'NOT_FOUND' | 'EXTRA_CREATED';
+        message: string;
+        barcode?: string;
+        createdUnit?: PreAcceptRes['createdUnits'][number];
+      }>(`/workflow/trips/${trip.id}/blind-scan`, {
+        method: 'POST',
+        body: JSON.stringify({ barcode: code.trim(), confirmExtra }),
+      });
+      if (res.outcome === 'NOT_FOUND') {
+        playBeep(false);
+        setBlindFeedback({
+          kind: 'NOT_FOUND',
+          message: res.message,
+          barcode: res.barcode ?? code.trim(),
+        });
+        refreshAll();
+      } else if (res.createdUnit) {
+        playBeep(true);
+        const u = res.createdUnit as PreAcceptRes['createdUnits'][number] & { imageUrl?: string | null };
+        setBlindFeedback({
+          kind: res.outcome,
+          message: res.message,
+          barcode: u.barcodeCode,
+          erpSerial: u.erpSerial,
+          productName: u.productName,
+          imageUrl: u.imageUrl ?? null,
+        });
+        setInstantLog((prev) => [{ ...u, time: new Date().toLocaleTimeString('tr-TR') }, ...prev].slice(0, 30));
+        setSuccess(`${res.message} · ERP Seri: ${u.erpSerial}`);
+        refreshAll();
+        if (printMode === 'INSTANT') {
+          setLastCreated([u]);
+          setPrintLabels([
+            {
+              unitId: u.id,
+              erpSerial: u.erpSerial,
+              barcodeCode: u.barcodeCode,
+              productName: u.productName,
+              altCode: u.altCode ?? undefined,
+            },
+          ]);
+        } else {
+          setLastCreated((prev) => [u, ...prev.filter((x) => x.id !== u.id)]);
+        }
+      }
+    } catch (err) {
+      playBeep(false);
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+      scanInputRef.current?.focus();
+    }
+  };
+
   const processBarcode = async (code: string) => {
     if (!trip) return;
+    const norm = code.trim().toLowerCase();
+    const now = Date.now();
+    if (norm && lastScanGuardRef.current.code === norm && now - lastScanGuardRef.current.at < 1800) {
+      return;
+    }
+    lastScanGuardRef.current = { code: norm, at: now };
+    if (isBlindMode) {
+      await runBlindScan(code, false);
+      return;
+    }
     const matched = trip.batch.items.find(
       (i) =>
         i.barcodeCode.toLowerCase() === code.toLowerCase() ||
@@ -548,12 +645,18 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
 
   const handleMarkShortage = async (item: TripDetail['batch']['items'][number]) => {
     if (!trip) return;
-    const remaining = item.expectedQty - item.receivedQty - (item.shortageQty ?? 0);
+    const acceptedSubQty = (item.substitutions ?? [])
+      .filter((s) => s.decision === 'ACCEPTED')
+      .reduce((sum, s) => sum + s.qty, 0);
+    const remaining = Math.max(0, item.expectedQty - item.receivedQty - acceptedSubQty - (item.shortageQty ?? 0));
     if (remaining <= 0) return;
-    const note = window.prompt(
-      `"${item.variant.product.name}" ürünü için alınamayan (eksik) adet: ${remaining}.\nVarsa açıklama girin (veya boş bırakıp Onaylayın):`,
-      'Tedarikçi deposunda bulunamadı',
-    );
+    const note = await prompt({
+      title: 'Eksik / Alınamadı Bildirimi',
+      message: `"${item.variant.product.name}" ürünü için alınamayan (eksik) adet: ${remaining}.\nVarsa açıklama girin (veya varsayılan açıklamayla onaylayın):`,
+      defaultValue: 'Tedarikçi deposunda bulunamadı',
+      confirmLabel: 'Eksik Olarak İşaretle',
+      danger: true,
+    });
     if (note === null) return;
     setBusy(true);
     setError('');
@@ -831,7 +934,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                 })}
             </select>
           </div>
-          {canScan && (
+          {canScan && !isBlindMode && (
             <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
               <button type="button" className={mode === 'CART' ? 'primary' : ''} onClick={() => setMode('CART')}>
                 Kabul Sepeti (Biriktir &amp; Bas)
@@ -847,10 +950,25 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
       {error && <div className="error">{error}</div>}
       {success && <div className="success">{success}</div>}
 
+      {tripsQ.isLoading && (
+        <div className="skeleton-card">
+          <div className="skeleton-line" style={{ width: '35%', marginBottom: 10 }} />
+          <div className="skeleton-line" style={{ width: '60%', height: 16 }} />
+        </div>
+      )}
+
       {!trip && !tripsQ.isLoading && (
-        <div className="card muted">
-          Size atanmış dış kabul seferi bulunmuyor. Yönetici veya satın alma sorumlusu{' '}
-          <Link to="/alim-partileri">Alım Partileri</Link> üzerinden sefer görevlendirebilir.
+        <div className="empty-state-card">
+          <div className="empty-state-icon">🚚</div>
+          <div className="empty-state-title">Aktif dış kabul seferi bulunmuyor</div>
+          <div className="empty-state-desc">
+            Size atanmış bir dış kabul seferi yok veya yukarıdan henüz sefer seçmediniz. Yönetici veya satın alma sorumlusu yeni sefer görevlendirebilir.
+          </div>
+          {canSeeExpectedList && (
+            <Link to="/alim-partileri">
+              <button type="button" className="primary">Alım Partilerine Git →</button>
+            </Link>
+          )}
         </div>
       )}
 
@@ -865,9 +983,19 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                   <span className={`badge ${trip.status === 'COMPLETED' ? 'ACTIVE' : 'DRAFT'}`} style={{ marginLeft: 8 }}>
                     {trip.statusLabel}
                   </span>
+                  {isBlindMode && (
+                    <span className="badge neutral" style={{ marginLeft: 6, fontSize: 11 }}>
+                      🔒 Liste Gizli Mod
+                    </span>
+                  )}
                 </h2>
                 <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
-                  Parti: <Link to={`/alim-partileri/${trip.batchId}`}>{trip.batch.referenceNo}</Link>
+                  Parti:{' '}
+                  {canSeeExpectedList ? (
+                    <Link to={`/alim-partileri/${trip.batchId}`}>{trip.batch.referenceNo}</Link>
+                  ) : (
+                    <strong>{trip.batch.referenceNo}</strong>
+                  )}
                   {trip.assignees?.length
                     ? ` · Görevliler: ${trip.assignees.map((a) => a.name).join(', ')}`
                     : trip.assignedTo
@@ -876,26 +1004,37 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                   {trip.vehiclePlate ? ` · Plaka: ${trip.vehiclePlate}` : ''}
                   {trip.destinationNote ? ` · ${trip.destinationNote}` : ''}
                 </div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
-                  <span className="badge ACTIVE" style={{ fontSize: 12 }}>
-                    Planlanan: {trip.counts.plannedReceived ?? 0} / {trip.counts.plannedExpected ?? 0}
-                  </span>
-                  {(trip.counts.plannedShortage ?? 0) > 0 && (
-                    <span className="badge DRAFT" style={{ fontSize: 12, background: '#fee2e2', color: '#991b1b' }}>
-                      Alınamadı (Eksik): {trip.counts.plannedShortage}
+                {isBlindMode ? (
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
+                    <span className="badge ACTIVE" style={{ fontSize: 12 }}>
+                      Okutulan &amp; Seri Basılan: {trip.counts.preAccepted} adet
                     </span>
-                  )}
-                  {(trip.counts.substitute ?? 0) > 0 && (
-                    <span className="badge DRAFT" style={{ fontSize: 12, background: '#dbeafe', color: '#1e40af' }}>
-                      İkame Alınan: {trip.counts.substitute}
+                    <span className="badge neutral" style={{ fontSize: 12 }}>
+                      Kutu bitince Satın Alma&apos;yı arayarak sayımı teyit edin
                     </span>
-                  )}
-                  {(trip.counts.extra ?? 0) > 0 && (
-                    <span className="badge DRAFT" style={{ fontSize: 12, background: '#fef3c7', color: '#92400e' }}>
-                      +{trip.counts.extra} Fazlalık (Ekstra)
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
+                    <span className="badge ACTIVE" style={{ fontSize: 12 }}>
+                      Planlanan: {trip.counts.plannedReceived ?? 0} / {trip.counts.plannedExpected ?? 0}
                     </span>
-                  )}
-                </div>
+                    {(trip.counts.plannedShortage ?? 0) > 0 && (
+                      <span className="badge DRAFT" style={{ fontSize: 12, background: '#fee2e2', color: '#991b1b' }}>
+                        Alınamadı (Eksik): {trip.counts.plannedShortage}
+                      </span>
+                    )}
+                    {(trip.counts.substitute ?? 0) > 0 && (
+                      <span className="badge DRAFT" style={{ fontSize: 12, background: '#dbeafe', color: '#1e40af' }}>
+                        İkame Alınan: {trip.counts.substitute}
+                      </span>
+                    )}
+                    {(trip.counts.extra ?? 0) > 0 && (
+                      <span className="badge DRAFT" style={{ fontSize: 12, background: '#fef3c7', color: '#92400e' }}>
+                        +{trip.counts.extra} Fazlalık (Ekstra)
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -919,52 +1058,33 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                     Dış Kabule Başla
                   </button>
                 )}
-                {trip.status === 'PRE_ACCEPTING' && (() => {
-                  const unresolved = trip.batch.items.filter((i) => {
-                    if (i.replacesItemId || (i.shortageQty ?? 0) <= 0) return false;
-                    const subQty = trip.batch.items
-                      .filter((s) => s.replacesItemId === i.id)
-                      .reduce((sum, s) => sum + s.receivedQty, 0);
-                    return subQty < (i.shortageQty ?? 0);
-                  });
-                  return (
-                    <button
-                      className="primary"
-                      disabled={busy || unresolved.length > 0}
-                      title={
-                        unresolved.length > 0
-                          ? 'Eksik işaretlenen ürünler için ikame ürün alınmadan dış kabul bitirilemez'
-                          : undefined
-                      }
-                      onClick={() => transition('FINISH_PRE_ACCEPT', undefined, 'Dış kabul tamamlandı.')}
+                {trip.status === 'PRE_ACCEPTING' && (
+                  <button
+                    className="primary"
+                    disabled={busy || trip.counts.preAccepted === 0}
+                    onClick={() => transition('FINISH_PRE_ACCEPT', undefined, 'Dış kabul tamamlandı.')}
+                  >
+                    Dış Kabulü Bitir ({trip.counts.preAccepted} ürün)
+                  </button>
+                )}
+                {trip.status === 'PRE_ACCEPT_DONE' && (
+                  isBlindMode && !trip.purchaserApprovedAt ? (
+                    <span
+                      className="badge DRAFT"
+                      style={{ fontSize: 13, padding: '6px 12px', background: '#fef3c7', color: '#92400e', border: '1px solid #f59e0b' }}
                     >
-                      Dış Kabulü Bitir ({trip.counts.preAccepted} ürün)
-                    </button>
-                  );
-                })()}
-                {trip.status === 'PRE_ACCEPT_DONE' && (() => {
-                  const unresolved = trip.batch.items.filter((i) => {
-                    if (i.replacesItemId || (i.shortageQty ?? 0) <= 0) return false;
-                    const subQty = trip.batch.items
-                      .filter((s) => s.replacesItemId === i.id)
-                      .reduce((sum, s) => sum + s.receivedQty, 0);
-                    return subQty < (i.shortageQty ?? 0);
-                  });
-                  return (
+                      ⏳ Satın Alma Onayı Bekleniyor
+                    </span>
+                  ) : (
                     <button
                       className="primary"
-                      disabled={busy || unresolved.length > 0}
-                      title={
-                        unresolved.length > 0
-                          ? 'Eksik işaretlenen ürünler için ikame ürün alınmadan depodan ayrılınamaz'
-                          : undefined
-                      }
+                      disabled={busy}
                       onClick={() => transition('LOAD_AND_LEAVE', undefined, 'Ürünler araca yüklendi, yola çıkıldı.')}
                     >
                       Ürünleri Araca Yükledim, Yola Çıktım
                     </button>
-                  );
-                })()}
+                  )
+                )}
               </div>
             </div>
 
@@ -1080,17 +1200,207 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                     </strong>{' '}
                     ({fmt(trip.handedOverAt)})
                   </span>
-                  <Link to={`/mal-kabul/${trip.id}`}>
-                    <button className="sm">İç Kabul Ekranına Git →</button>
-                  </Link>
+                  {!isBlindMode &&
+                    (me.permissions.includes('goods_receipt.write') || me.permissions.includes('user.manage')) && (
+                      <Link to={`/mal-kabul/${trip.id}`}>
+                        <button className="sm">İç Kabul Ekranına Git →</button>
+                      </Link>
+                    )}
                 </div>
               )}
             </div>
           </div>
 
           {/* Okutma Paneli */}
-          {canScan && (
-            <div style={{ display: 'grid', gridTemplateColumns: '1.1fr 1fr', gap: 16, marginBottom: 16 }}>
+          {canScan && isBlindMode && (() => {
+            // Kenara ayrılanlar: son 200 bulunamayan okutmayı barkoda göre grupla
+            const groupedNotFound = Object.values(
+              (trip.notFoundScans ?? []).reduce<Record<string, { barcode: string; count: number; lastAt: string }>>(
+                (acc, ev) => {
+                  if (!ev.barcode) return acc;
+                  if (!acc[ev.barcode]) acc[ev.barcode] = { barcode: ev.barcode, count: 0, lastAt: ev.at };
+                  acc[ev.barcode].count += 1;
+                  return acc;
+                },
+                {},
+              ),
+            );
+            return (
+              <div className="responsive-split-grid">
+                <form className="card" style={{ marginBottom: 0 }} onSubmit={handleScanSubmit}>
+                  <h2 style={{ marginTop: 0 }}>📦 Barkod Okut (Kör Dış Kabul)</h2>
+                  <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>
+                    Kutudaki ürünlerin barkodunu tek tek okutun. Eşleşen ürünler için <strong>10 haneli ERP seri</strong> üretilir. Bulunamayan ürünleri kenara ayırıp kutu bitince tekrar okutun ve Satın Alma ile görüşün.
+                  </p>
+                  <div style={{ display: 'flex', gap: 8, marginBottom: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <span className="muted" style={{ fontSize: 12, fontWeight: 600 }}>Etiket Modu:</span>
+                    <button
+                      type="button"
+                      className={printMode === 'INSTANT' ? 'sm primary' : 'sm'}
+                      onClick={() => setPrintMode('INSTANT')}
+                    >
+                      🖨️ Anlık Etiket Bas
+                    </button>
+                    <button
+                      type="button"
+                      className={printMode === 'ACCUMULATE' ? 'sm primary' : 'sm'}
+                      onClick={() => setPrintMode('ACCUMULATE')}
+                    >
+                      📥 Biriktir &amp; İstenildiğinde Bas
+                    </button>
+                  </div>
+                  <div className="toolbar" style={{ marginBottom: 12 }}>
+                    <input
+                      ref={scanInputRef}
+                      autoFocus
+                      disabled={Boolean(printLabels)}
+                      placeholder="Ürün barkodunu okutun…"
+                      value={scanCode}
+                      onChange={(e) => setScanCode(e.target.value)}
+                      style={{ flex: 1, fontSize: 16, padding: '10px 12px', fontFamily: 'monospace' }}
+                    />
+                    <button
+                      className="primary"
+                      disabled={busy || !scanCode.trim() || Boolean(printLabels)}
+                    >
+                      Okut
+                    </button>
+                  </div>
+
+                  {blindFeedback && (
+                    <div
+                      style={{
+                        padding: '12px 14px',
+                        borderRadius: 8,
+                        border: '1.5px solid',
+                        borderColor: blindFeedback.kind === 'NOT_FOUND' ? '#ef4444' : '#16a34a',
+                        background: blindFeedback.kind === 'NOT_FOUND' ? '#fef2f2' : '#f0fdf4',
+                        color: blindFeedback.kind === 'NOT_FOUND' ? '#991b1b' : '#166534',
+                      }}
+                    >
+                      <div style={{ fontWeight: 700, fontSize: 14.5 }}>
+                        {blindFeedback.kind === 'NOT_FOUND'
+                          ? `⚠ Ürün Bulunamadı (${blindFeedback.barcode})`
+                          : blindFeedback.kind === 'EXTRA_CREATED'
+                            ? `➕ +1 Fazlalık Kaydedildi (${blindFeedback.erpSerial})`
+                            : `✓ Ürün Bulundu (${blindFeedback.erpSerial})`}
+                      </div>
+                      <div style={{ fontSize: 13, marginTop: 4 }}>{blindFeedback.message}</div>
+                      {blindFeedback.productName && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 8 }}>
+                          {blindFeedback.imageUrl && (
+                            <img
+                              src={blindFeedback.imageUrl}
+                              alt={blindFeedback.productName}
+                              onClick={() =>
+                                setZoomImageUrl({
+                                  url: blindFeedback.imageUrl!,
+                                  title: blindFeedback.productName,
+                                })
+                              }
+                              title="Görseli büyütmek için tıklayın"
+                              style={{
+                                width: 52,
+                                height: 52,
+                                objectFit: 'contain',
+                                borderRadius: 6,
+                                border: '1px solid var(--border)',
+                                background: '#fff',
+                                cursor: 'zoom-in',
+                                flexShrink: 0,
+                              }}
+                            />
+                          )}
+                          <div style={{ fontSize: 12.5 }}>
+                            <strong>{blindFeedback.productName}</strong>
+                            {blindFeedback.imageUrl && (
+                              <div className="muted" style={{ fontSize: 11 }}>Görseli büyütmek için tıklayın</div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                      {blindFeedback.kind === 'NOT_FOUND' && blindFeedback.barcode && (
+                        <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="sm"
+                            disabled={busy}
+                            onClick={() => runBlindScan(blindFeedback.barcode!, false)}
+                          >
+                            🔄 Tekrar Okut
+                          </button>
+                          <button
+                            type="button"
+                            className="sm"
+                            style={{ background: '#f59e0b', color: '#fff', borderColor: '#d97706' }}
+                            disabled={busy}
+                            onClick={() => runBlindScan(blindFeedback.barcode!, true)}
+                          >
+                            +1 Fazlalık Olarak Kaydet &amp; Seri Bas
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </form>
+
+                <div className="card flush" style={{ marginBottom: 0 }}>
+                  <div className="card-header">
+                    <h2>Kenara Ayrılanlar / Bulunamayan Okutmalar ({groupedNotFound.length})</h2>
+                  </div>
+                  {groupedNotFound.length === 0 ? (
+                    <div className="muted" style={{ padding: '16px 20px', fontSize: 13 }}>
+                      &quot;Ürün bulunamadı&quot; uyarısı veren barkodlar burada toplanır. Kutu bitince tekrar okutabilir veya Satın Alma onayıyla +1 Fazlalık olarak işleyebilirsiniz.
+                    </div>
+                  ) : (
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Okutulan Barkod</th>
+                          <th>Deneme</th>
+                          <th>Son Saat</th>
+                          <th>İşlem</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {groupedNotFound.map((nf) => (
+                          <tr key={nf.barcode}>
+                            <td><span className="code-pill">{nf.barcode}</span></td>
+                            <td>{nf.count}</td>
+                            <td className="muted" style={{ fontSize: 12 }}>{fmt(nf.lastAt)}</td>
+                            <td>
+                              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                <button
+                                  type="button"
+                                  className="sm"
+                                  disabled={busy}
+                                  onClick={() => runBlindScan(nf.barcode, false)}
+                                >
+                                  🔄 Tekrar Okut
+                                </button>
+                                <button
+                                  type="button"
+                                  className="sm"
+                                  style={{ background: '#f59e0b', color: '#fff', borderColor: '#d97706' }}
+                                  disabled={busy}
+                                  onClick={() => runBlindScan(nf.barcode, true)}
+                                >
+                                  +1 Fazlalık
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
+          {canScan && !isBlindMode && (
+            <div className="responsive-split-grid">
               <form className="card" style={{ marginBottom: 0 }} onSubmit={handleScanSubmit}>
                 <h2 style={{ marginTop: 0 }}>
                   {mode === 'CART' ? 'Barkod Okut (Sepete Ekle)' : 'Barkod Okut (Anlık ERP Seri Üret)'}
@@ -1104,12 +1414,16 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                   <input
                     ref={scanInputRef}
                     autoFocus
+                    disabled={Boolean(unknownScanModal || substitutionModal || printLabels)}
                     placeholder="Ürün barkodu, mağaza kodu veya SKU okutun…"
                     value={scanCode}
                     onChange={(e) => setScanCode(e.target.value)}
                     style={{ flex: 1, fontSize: 15, padding: '10px 12px' }}
                   />
-                  <button className="primary" disabled={busy || !scanCode.trim()}>
+                  <button
+                    className="primary"
+                    disabled={busy || !scanCode.trim() || Boolean(unknownScanModal || substitutionModal || printLabels)}
+                  >
                     {mode === 'CART' ? 'Sepete Ekle' : 'Seri Üret'}
                   </button>
                 </div>
@@ -1306,7 +1620,8 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
             </div>
           )}
 
-          {/* Parti Kalemleri */}
+          {/* Parti Kalemleri (Yalnızca Yönetici / Satın Alma görür; Dış Kabulcü kör modda göremez) */}
+          {!isBlindMode && (
           <div className="card flush">
             <div className="card-header">
               <div>
@@ -1340,7 +1655,11 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                 {trip.batch.items.map((item) => {
                   const inCart = cart.find((c) => c.batchItemId === item.id)?.qty ?? 0;
                   const shortage = item.shortageQty ?? 0;
-                  const remaining = Math.max(0, item.expectedQty - item.receivedQty - shortage);
+                  const acceptedSubQty = (item.substitutions ?? [])
+                    .filter((s) => s.decision === 'ACCEPTED')
+                    .reduce((sum, s) => sum + s.qty, 0);
+                  const effectiveReceived = item.receivedQty + acceptedSubQty;
+                  const remaining = Math.max(0, item.expectedQty - effectiveReceived - shortage);
                   return (
                     <tr
                       key={item.id}
@@ -1384,7 +1703,12 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                       </td>
                       <td>{item.expectedQty}</td>
                       <td>
-                        <strong>{item.receivedQty}</strong>
+                        <strong>{effectiveReceived}</strong>
+                        {acceptedSubQty > 0 && (
+                          <div style={{ fontSize: 11, color: '#1d4ed8', fontWeight: 600 }}>
+                            İkame: {acceptedSubQty}
+                          </div>
+                        )}
                         {shortage > 0 && (
                           <div style={{ fontSize: 11.5, color: '#b91c1c', fontWeight: 600 }}>
                             Alınamadı: {shortage}
@@ -1490,29 +1814,32 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
               </tbody>
             </table>
           </div>
+          )}
 
-          {/* Bu Seferde Etiketlenen Cihazlar */}
+          {/* Bu Seferde Etiketlenen Cihazlar (Kör modda yalnızca son 3 ürün gösterilir) */}
           {trip.units.length > 0 && (
             <div className="card flush">
               <div className="card-header">
-                <h2>Bu Seferde Dış Kabul Edilen Cihazlar ({trip.counts.preAccepted})</h2>
-                <button
-                  type="button"
-                  className="sm primary"
-                  onClick={() =>
-                    setPrintLabels(
-                      trip.units.map((u) => ({
-                        unitId: u.id,
-                        erpSerial: u.erpSerial,
-                        barcodeCode: u.barcodeCode ?? u.sku,
-                        productName: u.productName,
-                        altCode: u.altCode ?? undefined,
-                      })),
-                    )
-                  }
-                >
-                  Tüm Etiketleri Yazdır ({trip.units.length})
-                </button>
+                <h2>{isBlindMode ? 'Son Okutulan 3 Ürün' : `Bu Seferde Dış Kabul Edilen Cihazlar (${trip.counts.preAccepted})`}</h2>
+                {!isBlindMode && (
+                  <button
+                    type="button"
+                    className="sm primary"
+                    onClick={() =>
+                      setPrintLabels(
+                        trip.units.map((u) => ({
+                          unitId: u.id,
+                          erpSerial: u.erpSerial,
+                          barcodeCode: u.barcodeCode ?? u.sku,
+                          productName: u.productName,
+                          altCode: u.altCode ?? undefined,
+                        })),
+                      )
+                    }
+                  >
+                    Tüm Etiketleri Yazdır ({trip.units.length})
+                  </button>
+                )}
               </div>
               <table>
                 <thead>
@@ -1527,7 +1854,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                   </tr>
                 </thead>
                 <tbody>
-                  {trip.units.slice(0, 50).map((u) => (
+                  {(isBlindMode ? trip.units.slice(0, 3) : trip.units.slice(0, 50)).map((u) => (
                     <tr key={u.id}>
                       <td><span className="code-pill">{u.erpSerial}</span></td>
                       <td>
@@ -1545,19 +1872,60 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                         </span>
                       </td>
                       <td>
-                        {u.productName}
-                        {u.altCode && (
-                          <span
-                            className="badge"
-                            style={{ marginLeft: 6, background: '#ede9fe', color: '#5b21b6', fontWeight: 700, fontSize: 10.5 }}
-                          >
-                            🔗 {u.altCode}
-                          </span>
-                        )}
-                        {u.extraNote && <div className="muted" style={{ fontSize: 11.5 }}>{u.extraNote}</div>}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          {(u as { imageUrl?: string | null }).imageUrl && (
+                            <img
+                              src={(u as { imageUrl?: string | null }).imageUrl!}
+                              alt={u.productName}
+                              onClick={() =>
+                                setZoomImageUrl({
+                                  url: (u as { imageUrl?: string | null }).imageUrl!,
+                                  title: u.productName,
+                                })
+                              }
+                              title="Görseli büyütmek için tıklayın"
+                              style={{
+                                width: 38,
+                                height: 38,
+                                objectFit: 'contain',
+                                borderRadius: 6,
+                                border: '1px solid var(--border)',
+                                background: '#fff',
+                                cursor: 'zoom-in',
+                                flexShrink: 0,
+                              }}
+                            />
+                          )}
+                          <div>
+                            {u.productName}
+                            {u.altCode && (
+                              <span
+                                className="badge"
+                                style={{ marginLeft: 6, background: '#ede9fe', color: '#5b21b6', fontWeight: 700, fontSize: 10.5 }}
+                              >
+                                🔗 {u.altCode}
+                              </span>
+                            )}
+                            {u.extraNote && <div className="muted" style={{ fontSize: 11.5 }}>{u.extraNote}</div>}
+                          </div>
+                        </div>
                       </td>
                       <td><span className="code-pill">{u.barcodeCode ?? u.sku}</span></td>
-                      <td><span className="badge DRAFT">{UNIT_STATUS_TR[u.status] ?? u.status}</span></td>
+                      <td>
+                        <span
+                          className={`badge ${
+                            u.status === 'GOODS_RECEIVED' || trip.status === 'HANDED_OVER' || trip.status === 'RECEIVING'
+                              ? 'ACTIVE'
+                              : 'DRAFT'
+                          }`}
+                        >
+                          {u.status === 'PRE_ACCEPTED' && trip.status === 'HANDED_OVER'
+                            ? 'İç Kabulde (Teslim Edildi)'
+                            : u.status === 'PRE_ACCEPTED' && trip.status === 'RECEIVING'
+                              ? 'İç Kabulde (Okutuluyor)'
+                              : UNIT_STATUS_TR[u.status] ?? u.status}
+                        </span>
+                      </td>
                       <td className="muted" style={{ fontSize: 12.5 }}>{fmt(u.preAcceptedAt)}</td>
                       <td>
                         <button
@@ -1748,27 +2116,29 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                 <strong>Beklenen (Eksik) Ürün B:</strong> {substitutionModal.item.variant.product.name}{' '}
                 <span className="code-pill">{substitutionModal.item.barcodeCode}</span>
               </div>
-              <div className="muted" style={{ marginTop: 2 }}>
-                Referans Birim Fiyat:{' '}
-                <strong>
-                  {(
-                    substitutionModal.item.expectedUnitPrice ??
-                    substitutionModal.item.variant.salePrice ??
-                    substitutionModal.item.variant.listPrice
-                  ) !== null &&
-                  (
-                    substitutionModal.item.expectedUnitPrice ??
-                    substitutionModal.item.variant.salePrice ??
-                    substitutionModal.item.variant.listPrice
-                  ) !== undefined
-                    ? `${Number(
-                        substitutionModal.item.expectedUnitPrice ??
-                          substitutionModal.item.variant.salePrice ??
-                          substitutionModal.item.variant.listPrice,
-                      ).toLocaleString('tr-TR')} ₺`
-                    : 'Tanımlı fiyat yok'}
-                </strong>
-              </div>
+              {canViewCost && (
+                <div className="muted" style={{ marginTop: 2 }}>
+                  Referans Birim Fiyat:{' '}
+                  <strong>
+                    {(
+                      substitutionModal.item.expectedUnitPrice ??
+                      substitutionModal.item.variant.salePrice ??
+                      substitutionModal.item.variant.listPrice
+                    ) !== null &&
+                    (
+                      substitutionModal.item.expectedUnitPrice ??
+                      substitutionModal.item.variant.salePrice ??
+                      substitutionModal.item.variant.listPrice
+                    ) !== undefined
+                      ? `${Number(
+                          substitutionModal.item.expectedUnitPrice ??
+                            substitutionModal.item.variant.salePrice ??
+                            substitutionModal.item.variant.listPrice,
+                        ).toLocaleString('tr-TR')} ₺`
+                      : 'Tanımlı fiyat yok'}
+                  </strong>
+                </div>
+              )}
             </div>
 
             <form onSubmit={handleLookupSubstitution} style={{ display: 'flex', gap: 8, marginTop: 12 }}>
@@ -1780,7 +2150,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                 required
               />
               <button type="submit" className="primary" disabled={busy}>
-                Sorgula &amp; Fiyat Karşılaştır
+                {canViewCost ? 'Sorgula & Fiyat Karşılaştır' : 'Ürünü Sorgula'}
               </button>
             </form>
 
@@ -1793,7 +2163,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                       : '⚠ Katalogda Kayıtlı Değil (Onaylanırsa Taslak Kart Açılacak)'}
                   </strong>
                 </div>
-                {(() => {
+                {canViewCost && (() => {
                   const origP = substitutionModal.lookup.original.price;
                   const candP =
                     substitutionModal.offeredPrice.trim() !== ''
@@ -1824,7 +2194,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
               </div>
             )}
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 130px 90px', gap: 10, marginTop: 12 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: canViewCost ? '1fr 130px 90px' : '1fr 90px', gap: 10, marginTop: 12 }}>
               <div className="field" style={{ marginBottom: 0 }}>
                 <label>Teklif Edilen Ürün Adı (C / D)</label>
                 <input
@@ -1833,17 +2203,19 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                   placeholder="Katalogda yoksa ürün adını yazın…"
                 />
               </div>
-              <div className="field" style={{ marginBottom: 0 }}>
-                <label>Teklif Fiyatı (₺)</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min={0}
-                  value={substitutionModal.offeredPrice}
-                  onChange={(e) => setSubstitutionModal({ ...substitutionModal, offeredPrice: e.target.value })}
-                  placeholder="Örn. 1250"
-                />
-              </div>
+              {canViewCost && (
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label>Teklif Fiyatı (₺)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min={0}
+                    value={substitutionModal.offeredPrice}
+                    onChange={(e) => setSubstitutionModal({ ...substitutionModal, offeredPrice: e.target.value })}
+                    placeholder="Örn. 1250"
+                  />
+                </div>
+              )}
               <div className="field" style={{ marginBottom: 0 }}>
                 <label>Adet</label>
                 <input
@@ -1873,7 +2245,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                 {substitutionModal.item.substitutions.map((s) => (
                   <div key={s.id} className="muted">
                     • {s.decision === 'ACCEPTED' ? '✓ Kabul' : '✗ Red'}: {s.offeredName} ({s.offeredBarcode})
-                    {s.priceDiff !== null ? ` · Fark: ${s.priceDiff >= 0 ? '+' : ''}${s.priceDiff} ₺` : ''}
+                    {canViewCost && s.priceDiff !== null ? ` · Fark: ${s.priceDiff >= 0 ? '+' : ''}${s.priceDiff} ₺` : ''}
                   </div>
                 ))}
               </div>
@@ -1905,6 +2277,40 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
       )}
 
       {printLabels && <LabelPrintModal labels={printLabels} onClose={() => setPrintLabels(null)} />}
+
+      {zoomImageUrl && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setZoomImageUrl(null)}
+          style={{ zIndex: 10000, cursor: 'zoom-out' }}
+        >
+          <div
+            className="card"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              maxWidth: '90vw',
+              maxHeight: '90vh',
+              padding: 16,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: 10,
+            }}
+          >
+            {zoomImageUrl.title && (
+              <div style={{ fontWeight: 700, fontSize: 14, textAlign: 'center' }}>{zoomImageUrl.title}</div>
+            )}
+            <img
+              src={zoomImageUrl.url}
+              alt={zoomImageUrl.title ?? 'Ürün Görseli'}
+              style={{ maxWidth: '80vw', maxHeight: '72vh', objectFit: 'contain', borderRadius: 8, background: '#fff' }}
+            />
+            <button type="button" className="sm" onClick={() => setZoomImageUrl(null)}>
+              Kapat
+            </button>
+          </div>
+        </div>
+      )}
     </>
   );
 }

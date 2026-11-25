@@ -117,6 +117,12 @@ export class CatalogController {
   }
 
   @RequirePermissions('catalog.write')
+  @Delete('equivalence/:id')
+  deleteEquivalenceGroup(@AuditCtx() c: AuditContext, @Param('id', ParseUUIDPipe) id: string) {
+    return this.equivalence.deleteGroup(c, id);
+  }
+
+  @RequirePermissions('catalog.write')
   @Post('equivalence/:id/merge')
   mergeEquivalenceGroups(
     @AuditCtx() c: AuditContext,
@@ -153,6 +159,34 @@ export class CatalogController {
   @Get('products')
   list(@Query() query: ListProductsQueryDto) {
     return this.svc.listProducts(query);
+  }
+
+  @RequirePermissions('catalog.write')
+  @Get('products/rescan-missing/candidates')
+  listMissingImageCandidates() {
+    return this.enrichment.listMissingImageProductIds();
+  }
+
+  @RequirePermissions('catalog.write')
+  @Post('products/rescan-missing')
+  rescanMissingProducts(
+    @AuditCtx() c: AuditContext,
+    @Body() body: { productIds: string[] },
+  ) {
+    return this.enrichment.rescanMissingCatalogProducts(c, body?.productIds ?? []);
+  }
+
+  @RequirePermissions('catalog.read')
+  @Get('export')
+  async exportCatalog(@Query('status') status: string | undefined, @Res({ passthrough: true }) res: Response) {
+    const { buffer } = await this.svc.exportCatalogExcel(status);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const fileName = `TechCity_Urun_Katalogu_${stamp}.xlsx`;
+    res.set({
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+    });
+    return new StreamableFile(buffer);
   }
 
   @RequirePermissions('catalog.read')
@@ -237,7 +271,7 @@ export class CatalogController {
   @RequirePermissions('catalog.write')
   @Post('products/fetch-from-url')
   fetchFromUrl(@Body() body: FetchFromUrlDto) {
-    return this.hb.fetchFromUrl(body.url);
+    return this.enrichment.fetchAndTranslateFromUrl(body.url);
   }
 
   @RequirePermissions('catalog.write')

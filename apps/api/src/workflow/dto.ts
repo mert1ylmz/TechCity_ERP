@@ -130,3 +130,64 @@ export class SubstituteBatchItemDto {
   @IsEnum(['REJECTED', 'ACCEPTED']) decision: 'REJECTED' | 'ACCEPTED';
   @IsOptional() @IsString() @MaxLength(500) note?: string;
 }
+
+export class ConfirmPurchaseItemQtyDto {
+  @IsUUID() itemId: string;
+  @Type(() => Number) @IsInt() @Min(1) expectedQty: number;
+}
+
+export class ConfirmPurchaseDto {
+  @IsOptional() @IsString() @MaxLength(500) note?: string;
+  @IsOptional() @IsArray() @IsUUID('4', { each: true }) cancelledItemIds?: string[];
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ConfirmPurchaseItemQtyDto)
+  itemQuantities?: ConfirmPurchaseItemQtyDto[];
+}
+
+export class ToggleBatchItemCancelDto {
+  @IsBoolean() isCancelled: boolean;
+  @IsOptional() @IsString() @MaxLength(500) note?: string;
+}
+
+export class CreateDirectReceiptDto {
+  @IsArray() @ArrayMinSize(1) @IsUUID('4', { each: true }) receiverIds: string[];
+  @IsOptional() @IsBoolean() prepareSerialsNow?: boolean;
+  @IsOptional() @IsString() @MaxLength(500) note?: string;
+}
+
+export class BlindScanDto {
+  @IsString() @MinLength(2) @MaxLength(120) barcode: string;
+  @IsOptional() @IsBoolean() confirmExtra?: boolean;
+}
+
+export class UpdateBatchWaybillDto {
+  @IsOptional() @IsString() @MaxLength(120) waybillNo?: string;
+  @IsOptional() @IsString() @MaxLength(500) note?: string;
+}
+
+export class ResolveExtraUnitDto {
+  @IsEnum(['INCLUDE_IN_WAYBILL', 'LINK_AS_ALTERNATE', 'LINK_AS_SUBSTITUTE', 'ASSIGN_CARD_WORK'])
+  action: 'INCLUDE_IN_WAYBILL' | 'LINK_AS_ALTERNATE' | 'LINK_AS_SUBSTITUTE' | 'ASSIGN_CARD_WORK';
+
+  @IsOptional() @IsUUID() targetItemId?: string;
+  @IsOptional() @IsUUID() assigneeId?: string;
+  @IsOptional() @IsString() @MaxLength(120) waybillNo?: string;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) costPrice?: number;
+  @IsOptional() @IsString() @MaxLength(500) note?: string;
+}
+
+export class ApproveBatchSubstitutionDto {
+  @IsString() @MinLength(2) @MaxLength(120) offeredBarcode: string;
+  @IsOptional() @IsString() @MaxLength(200) offeredName?: string;
+  @IsOptional() @IsUUID() offeredVariantId?: string;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) offeredPrice?: number;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) qty?: number;
+  @IsOptional() @IsString() @MaxLength(500) note?: string;
+}
+
+export class BindBatchItemBarcodeDto {
+  @IsString() @MinLength(2) @MaxLength(120) barcode: string;
+  @IsOptional() @IsString() @MaxLength(500) note?: string;
+}

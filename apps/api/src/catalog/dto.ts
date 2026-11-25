@@ -8,6 +8,7 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  Max,
   IsUUID,
   Min,
   MinLength,
@@ -29,6 +30,7 @@ export class CreateProductDto {
   @IsOptional() @IsString() initialBarcode?: string;
   @IsOptional() @IsEnum(BarcodeType) initialCodeType?: BarcodeType;
   @IsOptional() @IsEnum(['DRAFT', 'ACTIVE']) initialStatus?: 'DRAFT' | 'ACTIVE';
+  @IsOptional() @Type(() => Number) @IsInt() @Min(0) @Max(100) initialVatRate?: number;
   @IsOptional() @IsObject() initialAttributes?: Record<string, string>;
   @IsOptional() @IsBoolean() createPurchaseBatch?: boolean;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) initialQty?: number;

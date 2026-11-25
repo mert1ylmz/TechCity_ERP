@@ -34,6 +34,7 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
   const [showPersonaModal, setShowPersonaModal] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [showScanModal, setShowScanModal] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -88,13 +89,29 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
 
   return (
     <div className="layout">
-      <aside className="sidebar">
+      {mobileNavOpen && <div className="sidebar-backdrop" onClick={() => setMobileNavOpen(false)} />}
+      <aside
+        className={`sidebar${mobileNavOpen ? ' open' : ''}`}
+        onClick={(e) => {
+          if ((e.target as HTMLElement).closest('a')) {
+            setMobileNavOpen(false);
+          }
+        }}
+      >
         <div className="brand-bar">
           <div className="brand-mark">TC</div>
-          <div>
+          <div style={{ flex: 1 }}>
             <div className="brand-title">Tech City</div>
             <div className="brand-sub">Kurumsal ERP</div>
           </div>
+          <button
+            type="button"
+            className="btn-sidebar-close"
+            onClick={() => setMobileNavOpen(false)}
+            aria-label="Menüyü kapat"
+          >
+            ✕
+          </button>
         </div>
 
         <nav className="nav" style={{ paddingTop: 10 }}>
@@ -112,7 +129,9 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
               {has('catalog.read') && <NavLink to="/alternatif-kodlar">Alternatif Kodlar (TCH-ALT)</NavLink>}
               {has('catalog.read') && <NavLink to="/markalar">Markalar</NavLink>}
               {has('catalog.write') && <NavLink to="/excel-aktarim">Excel İçe Aktarım</NavLink>}
-              {has('catalog.read') && <NavLink to="/alim-partileri">Alım Partileri</NavLink>}
+              {(has('batch.assign') || has('catalog.write') || has('goods_receipt.write') || has('user.manage')) && (
+                <NavLink to="/alim-partileri">Alım Partileri</NavLink>
+              )}
             </nav>
           </>
         )}
@@ -174,8 +193,19 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
 
       <div className="content-shell">
         <header className="topbar">
-          <div className="topbar-title">
-            Tech City ERP / <strong>{pageName}</strong>
+          <div className="topbar-title" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <button
+              type="button"
+              className="btn-hamburger"
+              onClick={() => setMobileNavOpen((v) => !v)}
+              aria-label="Menüyü aç"
+            >
+              ☰
+            </button>
+            <span>
+              <span className="hide-on-xs">Tech City ERP / </span>
+              <strong>{pageName}</strong>
+            </span>
           </div>
           <div className="topbar-meta">
             {/* 3 Seviyeli Barkod / Alternatif Kod / ERP Seri Sorgulayıcı */}
@@ -185,7 +215,7 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
               onClick={() => setShowScanModal(true)}
               title="TCH-ALT / EAN / ERP Seri 3 Seviyeli Sorgula (Kısayol: F2 veya Ctrl+K)"
             >
-              🔍 Barkod / Seri Sorgula
+              🔍 <span className="hide-on-xs">Barkod / </span>Sorgula
             </button>
 
             {/* Manuel Yenile Butonu (Diğer sekmelerdeki değişiklikleri çekmek için) */}
@@ -195,7 +225,7 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
               onClick={() => qc.invalidateQueries()}
               title="Tüm verileri PostgreSQL'den anında yeniden yükle"
             >
-              🔄 Yenile
+              🔄 <span className="hide-on-xs">Yenile</span>
             </button>
 
             {/* Hızlı Demo Persona Değiştirici */}

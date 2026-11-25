@@ -244,10 +244,10 @@ export function parseHtmlMarketplaceProduct(html: string, url: string): Marketpl
     source: url.includes('hepsiburada.com')
       ? 'Hepsiburada Sayfa Linki'
       : url.includes('trendyol.com')
-      ? 'Trendyol Sayfa Linki'
-      : isAmazonUrl
-      ? 'Amazon Sayfa Linki'
-      : 'Pazaryeri Sayfa Linki',
+        ? 'Trendyol Sayfa Linki'
+        : isAmazonUrl
+          ? 'Amazon Sayfa Linki'
+          : 'Pazaryeri Sayfa Linki',
   };
 
   const hbMatch = url.match(/-(?:p|pm)-([A-Z0-9]{8,})/i) ?? url.match(/\b(HB(?:CV|V)[A-Z0-9]+)\b/i);
@@ -454,6 +454,20 @@ export function parseHtmlMarketplaceProduct(html: string, url: string): Marketpl
     if (txt.length >= 20) descCandidates.push(txt);
   }
 
+  // Amazon kitap açıklaması (#bookDescription_feature_div) ve standart #productDescription
+  const bookDescBlock = extractBalancedDiv(/<div[^>]*id=["']bookDescription_feature_div["'][^>]*>/i, 20000);
+  if (bookDescBlock) {
+    const txt = htmlToText(bookDescBlock)
+      .replace(/\s*(?:Devamını oku|Daha az oku|Read more|Read less)\s*$/i, '')
+      .trim();
+    if (txt.length >= 20) descCandidates.push(txt);
+  }
+  const amazonProdDesc = extractBalancedDiv(/<div[^>]*id=["']productDescription["'][^>]*>/i, 20000);
+  if (amazonProdDesc) {
+    const txt = htmlToText(amazonProdDesc);
+    if (txt.length >= 20) descCandidates.push(txt);
+  }
+
   // Amazon feature bullets (Madde imleri)
   const bulletBlock = extractBalancedDiv(/<div[^>]*id=["']feature-bullets["'][^>]*>/i, 20000);
   if (bulletBlock) {
@@ -464,7 +478,9 @@ export function parseHtmlMarketplaceProduct(html: string, url: string): Marketpl
           s.length >= 10 &&
           !s.includes('JavaScript') &&
           !s.includes('function(') &&
-          !/^(?:Bu ürün hakkında|Daha fazla ürün bilgisi göster)$/i.test(s),
+          !/^(?:Bu ürün hakkında|Daha fazla ürün bilgisi göster|About this item|Info zu diesem Artikel|À propos de cet article|Informazioni su questo articolo|Acerca de este producto)$/i.test(
+            s,
+          ),
       );
     if (bullets.length > 0) {
       descCandidates.push(bullets.map((b) => `• ${b}`).join('\n\n'));
@@ -552,7 +568,7 @@ export function parseHtmlMarketplaceProduct(html: string, url: string): Marketpl
 
   // 3. HTML teknik özellik tablolarından, listelerden ve gömülü JSON alanlarından tanımlayıcı özellikleri çıkar
   const ignoredAttrKeys =
-    /^(stok adedi|stok kodu|satıcı|kargo|değerlendirme|puan|yorum|fiyat|non-segmented-price|müşteri yorumları|en çok satanlar(?:\s+sıralaması)?|ilk kullanılabilirlik tarihi|garanti ve destek|üretici tarafından sonlandırıldı|asin)$/i;
+    /^(stok adedi|stok kodu|satıcı|kargo|değerlendirme|puan|yorum|fiyat|non-segmented-price|müşteri yorumları|en çok satanlar(?:\s+sıralaması)?|ilk kullanılabilirlik tarihi|garanti ve destek|üretici tarafından sonlandırıldı|asin|customer reviews|best sellers rank|amazon best sellers rank|date first available|is discontinued by manufacturer|warranty & support|feedback|durchschnittliche kundenbewertung|amazon bestseller-rang|im angebot von amazon(?:\.[a-z.]+)? seit|auslaufartikel|moyenne des commentaires client|classement des meilleures ventes d'amazon|date de mise en ligne|media recensioni|posizione nella classifica bestseller|disponibile su amazon|valoración media de los clientes|clasificación en los más vendidos de amazon|producto en amazon(?:\.[a-z.]+)? desde)$/i;
   const safeAddAttr = (k: unknown, v: unknown) => {
     if (typeof k !== 'string' || typeof v !== 'string') return;
     const key = decodeHtmlEntities(k).replace(/[:：]+$/, '').trim();
@@ -590,8 +606,8 @@ export function parseHtmlMarketplaceProduct(html: string, url: string): Marketpl
     }
 
     if (!result.brandName) {
-      if (attrs['Marka']) {
-        result.brandName = attrs['Marka'];
+      if (attrs['Marka'] || attrs['Brand'] || attrs['Marke'] || attrs['Marque'] || attrs['Marca']) {
+        result.brandName = attrs['Marka'] || attrs['Brand'] || attrs['Marke'] || attrs['Marque'] || attrs['Marca'];
       } else {
         const amazonBrandMatch =
           /<a[^>]*id=["']bylineInfo["'][^>]*>([\s\S]*?)<\/a>/i.exec(html) ||
@@ -600,11 +616,11 @@ export function parseHtmlMarketplaceProduct(html: string, url: string): Marketpl
           const cleanBrand = decodeHtmlEntities(
             amazonBrandMatch[1].replace(/<!--[\s\S]*?-->/g, '').replace(/<[^>]+>/g, ' '),
           )
-            .replace(/^Marka:\s*/i, '')
-            .replace(/^Visit\s+the\s+/i, '')
+            .replace(/^(?:Marka|Brand|Marke|Marque|Marca):\s*/i, '')
+            .replace(/^(?:Visit\s+the|Besuchen\s+Sie\s+den|Visiter\s+la\s+boutique|Visita\s+lo\s+Store\s+di|Visita\s+la\s+tienda\s+de)\s+/i, '')
             .replace(/^(?:Ziyaret\s+Et|Mağaza):\s*/i, '')
             .replace(
-              /\s*(?:Store['’]?u\s+ziyaret\s+edin|Mağazasını\s+ziyaret\s+edin|ziyaret\s+edin|Store['’]?u|Store|Mağazası|Brand)\s*$/i,
+              /\s*(?:Store['’]?u\s+ziyaret\s+edin|Mağazasını\s+ziyaret\s+edin|ziyaret\s+edin|Store['’]?u|-?Store|Store|Mağazası|Brand|Boutique)\s*$/i,
               '',
             )
             .trim();
@@ -672,12 +688,18 @@ export function parseHtmlMarketplaceProduct(html: string, url: string): Marketpl
   }
   if (Object.keys(attrs).length > 0) {
     result.attributes = attrs;
-    if (!result.model && attrs['Ürün Model Numarası']) {
-      result.model = attrs['Ürün Model Numarası'];
-    } else if (!result.model && attrs['Model Numarası']) {
-      result.model = attrs['Model Numarası'];
-    } else if (!result.model && attrs['Model Adı']) {
-      result.model = attrs['Model Adı'];
+    if (!result.model) {
+      result.model =
+        attrs['Ürün Model Numarası'] ||
+        attrs['Model Numarası'] ||
+        attrs['Model Adı'] ||
+        attrs['Item model number'] ||
+        attrs['Modellnummer'] ||
+        attrs['Model Number'] ||
+        attrs['Model Name'] ||
+        attrs['Modellname'] ||
+        attrs['Numéro du modèle'] ||
+        attrs['Numero modello articolo'];
     }
   }
 
@@ -704,9 +726,25 @@ export const ALLOWED_MARKETPLACE_DOMAINS = [
   'trendyol.com',
   'amazon.com.tr',
   'amazon.com',
+  'amazon.de',
+  'amazon.co.uk',
+  'amazon.fr',
+  'amazon.it',
+  'amazon.es',
+  'amazon.nl',
+  'amazon.se',
+  'amazon.pl',
+  'amazon.ca',
+  'amazon.co.jp',
+  'amazon.com.be',
+  'amazon.com.au',
+  'amazon.ae',
   'idefix.com',
   'pttavm.com',
   'n11.com',
+  'ebay.com',
+  'ebay.de',
+  'ebay.co.uk',
 ];
 
 export function mergeMarketplaceData(
@@ -750,7 +788,10 @@ export function mergeMarketplaceData(
   };
 }
 
-export function isAllowedMarketplaceUrl(url: URL): boolean {
+export function isPublicSafeUrl(url: URL): boolean {
+  if (!['http:', 'https:'].includes(url.protocol)) {
+    return false;
+  }
   const hostname = url.hostname.toLowerCase();
   // IP adresi, localhost, yerel ağ ve portlu dahili istekleri kesinlikle engelle (SSRF koruması)
   if (
@@ -758,10 +799,17 @@ export function isAllowedMarketplaceUrl(url: URL): boolean {
     hostname === 'localhost' ||
     hostname.endsWith('.local') ||
     hostname.endsWith('.internal') ||
-    hostname.includes(':')
+    hostname.includes(':') ||
+    (url.port && url.port !== '80' && url.port !== '443')
   ) {
     return false;
   }
+  return true;
+}
+
+export function isAllowedMarketplaceUrl(url: URL): boolean {
+  if (!isPublicSafeUrl(url)) return false;
+  const hostname = url.hostname.toLowerCase();
   return ALLOWED_MARKETPLACE_DOMAINS.some(
     (domain) => hostname === domain || hostname.endsWith('.' + domain),
   );
@@ -780,20 +828,120 @@ function toAsciiSlugTokens(text: string): string[] {
     .filter((t) => t.length >= 2 && !['ile', 'uyumlu', 'icin', 've', 'seri', 'series'].includes(t));
 }
 
+const GENERIC_STOP_WORDS = new Set([
+  'turkiye',
+  'turk',
+  'turkey',
+  'garantili',
+  'garanti',
+  'garantisi',
+  'ithalatci',
+  'distributor',
+  'orijinal',
+  'original',
+  'dahil',
+  'ozel',
+  'adet',
+  'paket',
+  'yeni',
+  'model',
+  'modelleri',
+  'serisi',
+  'seri',
+  'renk',
+  'siyah',
+  'black',
+  'beyaz',
+  'white',
+  'gri',
+  'gray',
+  'grey',
+  'mavi',
+  'blue',
+  'gold',
+  'altin',
+  'gumus',
+  'silver',
+  'pro',
+  'max',
+  'plus',
+  'ultra',
+  'mini',
+  'lite',
+  'se',
+  'ile',
+  'icin',
+  've',
+  'veya',
+  'uyumlu',
+  'telefon',
+  'aksesuar',
+  'urun',
+  'kutulu',
+]);
+
+const KNOWN_ELECTRONIC_BRANDS = [
+  'samsung',
+  'apple',
+  'philips',
+  'xiaomi',
+  'huawei',
+  'amazfit',
+  'spigen',
+  'baseus',
+  'anker',
+  'jbl',
+  'logitech',
+  'qcy',
+  'tcl',
+  'sony',
+  'asus',
+  'lenovo',
+  'ugreen',
+  'mcdodo',
+  'ttec',
+  'robor',
+  'braun',
+  'tefal',
+  'arzum',
+  'beko',
+  'bosch',
+  'siemens',
+  'dyson',
+  'delonghi',
+  'stanley',
+  'marshall',
+];
+
+const KNOWN_ELECTRONIC_BRANDS_SET = new Set(KNOWN_ELECTRONIC_BRANDS);
+
+/** Metinde geçen İLK bilinen markayı döndürür (örn. "Spigen Apple Watch" -> 'spigen', 'apple' değil!) */
+function detectLeadingKnownBrand(tokens: string[]): string | undefined {
+  return tokens.find((t) => KNOWN_ELECTRONIC_BRANDS_SET.has(t));
+}
+
 function scoreProductUrlAgainstQuery(urlPath: string, queryText: string, brand?: string, model?: string): number {
   const slug = urlPath.toLowerCase();
   const tokens = toAsciiSlugTokens(queryText);
   if (tokens.length === 0) return 0;
 
-  if (brand && brand !== 'Genel') {
-    const brandAscii = toAsciiSlugTokens(brand)[0];
+  // Marka çatışması: Sorgu markası ile URL slug'ındaki rakip marka uyuşmazlığı
+  const queryBrand =
+    (brand && brand !== 'Genel' ? brand.toLowerCase() : undefined) ||
+    detectLeadingKnownBrand(tokens);
+  if (queryBrand) {
+    const brandAscii = toAsciiSlugTokens(queryBrand)[0];
     if (brandAscii && !slug.includes(brandAscii)) {
+      // Slug başka bir bilinen markayı barındırıyorsa bu linki hemen ele
+      const rivalBrand = KNOWN_ELECTRONIC_BRANDS.find((b) => b !== brandAscii && slug.includes(b));
+      if (rivalBrand) return -50;
       return -10;
     }
   }
 
   let score = 0;
   for (const t of tokens) {
+    if (GENERIC_STOP_WORDS.has(t)) continue; // Genel kelimeleri puana katma
     if (slug.includes(t)) {
       score += t.length >= 5 ? 3 : 1;
     }
@@ -807,6 +955,17 @@ function scoreProductUrlAgainstQuery(urlPath: string, queryText: string, brand?:
   return score;
 }
 
+function isHbNoResultsHtml(html: string): boolean {
+  const visible = html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ');
+  return /aramana uygun ürün bulunamadı|için sonuç bulunamadı|kriterlere uygun ürün bulunamadı|arama sonucu bulunamadı/i.test(
+    visible,
+  );
+}
+
+const UNIT_MEASUREMENT_TOKEN_RE = /^\d+(?:[.,]\d+)?(?:mm|cm|m|km|ml|l|lt|g|gr|kg|mg|mah|w|wh|v|a|hz|khz|mhz|ghz|p|mp|gb|tb|mb|kb|k|x)$/i;
+
 export function doesProductMatchQuery(
   pageData: MarketplaceProductData,
   queryText: string,
@@ -816,7 +975,11 @@ export function doesProductMatchQuery(
     const eanNorm = stripInvisibleChars(ean).replace(/^0+/, '');
     if (eanNorm.length >= 8) {
       const pageBarcodeNorm = pageData.barcode ? stripInvisibleChars(pageData.barcode).replace(/^0+/, '') : '';
-      if (pageBarcodeNorm && pageBarcodeNorm === eanNorm) return true;
+      if (pageBarcodeNorm) {
+        if (pageBarcodeNorm === eanNorm) return true;
+        // Sayfada farklı bir barkod varsa kesinlikle eşleşmez (farklı ürün)
+        return false;
+      }
       if (pageData.attributes) {
         for (const [k, v] of Object.entries(pageData.attributes)) {
           if (/^(?:upc|ean|gtin|barkod)$/i.test(k.trim()) && typeof v === 'string') {
@@ -832,22 +995,37 @@ export function doesProductMatchQuery(
   const queryTokens = [...new Set(toAsciiSlugTokens(repairedQuery))];
   if (queryTokens.length === 0) return true;
 
+  // 1. Marka Çatışması Kontrolü (Query markası ile Sayfa markası farklı ise kesinlikle eşleşemez)
+  const queryBrand = detectLeadingKnownBrand(queryTokens);
+  const pageBrandTokens = toAsciiSlugTokens(`${pageData.brandName ?? ''} ${pageData.name ?? ''}`);
+  const pageBrand = detectLeadingKnownBrand(pageBrandTokens);
+
+  if (queryBrand && pageBrand && queryBrand !== pageBrand) {
+    return false; // Örn: Amazfit != Samsung
+  }
+
   const targetList = toAsciiSlugTokens(`${pageData.name ?? ''} ${pageData.brandName ?? ''} ${pageData.model ?? ''}`);
   const targetTokens = new Set(targetList);
   const targetJoined = targetList.join(' ');
 
+  // 2. Anlamlı (ayırt edici) kelimeleri kontrol et - genel kelimeleri ve ölçü birimlerini ele
+  const distinctiveTokens = queryTokens.filter(
+    (qt) => !GENERIC_STOP_WORDS.has(qt) && !UNIT_MEASUREMENT_TOKEN_RE.test(qt) && qt.length >= 2,
+  );
+  if (distinctiveTokens.length === 0) return true;
+
   let matchedCount = 0;
   let hasStrongModelMatch = false;
-  for (const qt of queryTokens) {
+  for (const qt of distinctiveTokens) {
     if (targetTokens.has(qt) || (qt.length >= 4 && targetJoined.includes(qt))) {
       matchedCount += 1;
-      if (qt.length >= 4 && /[a-z]/i.test(qt) && /\d/.test(qt)) {
+      if (qt.length >= 3 && /[a-z]/i.test(qt) && /\d/.test(qt) && !UNIT_MEASUREMENT_TOKEN_RE.test(qt)) {
         hasStrongModelMatch = true;
       }
     }
   }
 
-  if (matchedCount >= Math.min(2, queryTokens.length)) return true;
+  if (matchedCount >= Math.min(2, distinctiveTokens.length)) return true;
   if (hasStrongModelMatch && matchedCount >= 1) return true;
   return false;
 }
@@ -861,19 +1039,38 @@ export class HepsiburadaService {
   // 1 saatlik (3600 sn) O(1) bellek içi TTL sorgu önbelleği (Network gecikmesini sıfıra indirir)
   private lookupTtlCache = new Map<string, { at: number; data: MarketplaceProductData | null }>();
 
-  // Web WAF / Rate-Limit Koruması: Aynı anda en fazla 3 HB web isteği ve istekler arası min 220ms boşluk
+  // Web WAF / Rate-Limit Koruması: Aynı anda en fazla 6 web isteği ve istekler arası min 80ms boşluk
   private activeWebRequests = 0;
   private webQueue: (() => void)[] = [];
   private lastWebRequestAt = 0;
+  // Amazon geçici bot/hız sınırı devre kesicisi (engelli IP'de her üründe 15 sn beklemeyi önler)
+  private amazonBlockedStreak = 0;
+  private amazonGatedUntil = 0;
+
+  isAmazonTemporarilyGated(): boolean {
+    return Date.now() < this.amazonGatedUntil;
+  }
+
+  private recordAmazonGate() {
+    this.amazonBlockedStreak += 1;
+    if (this.amazonBlockedStreak >= 2) {
+      this.amazonGatedUntil = Date.now() + 60_000;
+    }
+  }
+
+  private recordAmazonSuccess() {
+    this.amazonBlockedStreak = 0;
+    this.amazonGatedUntil = 0;
+  }
 
   private async acquireWebSlot(): Promise<void> {
-    if (this.activeWebRequests >= 3) {
+    if (this.activeWebRequests >= 6) {
       await new Promise<void>((resolve) => this.webQueue.push(resolve));
     }
     this.activeWebRequests += 1;
     const elapsed = Date.now() - this.lastWebRequestAt;
-    if (elapsed < 220) {
-      await new Promise((r) => setTimeout(r, 220 - elapsed));
+    if (elapsed < 80) {
+      await new Promise((r) => setTimeout(r, 80 - elapsed));
     }
     this.lastWebRequestAt = Date.now();
   }
@@ -885,11 +1082,24 @@ export class HepsiburadaService {
   }
 
   private async fetchWebPolite(url: string, timeoutMs = 5500): Promise<Response> {
+    const isTurkishSite =
+      url.includes('.com.tr') ||
+      url.includes('hepsiburada.com') ||
+      url.includes('trendyol.com') ||
+      url.includes('n11.com') ||
+      url.includes('idefix.com') ||
+      url.includes('pttavm.com');
+    const acceptLang = isTurkishSite
+      ? 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7'
+      : url.includes('amazon.de') || url.includes('ebay.de')
+        ? 'de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7'
+        : 'en-US,en;q=0.9,de;q=0.8';
+
     const headers = {
       'User-Agent':
         'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
+      'Accept-Language': acceptLang,
       'Cache-Control': 'no-cache',
       'Sec-Fetch-Dest': 'document',
       'Sec-Fetch-Mode': 'navigate',
@@ -897,22 +1107,22 @@ export class HepsiburadaService {
       'Upgrade-Insecure-Requests': '1',
     };
 
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let res: Response;
       await this.acquireWebSlot();
       try {
-        const res = await fetch(url, {
+        res = await fetch(url, {
           headers,
           signal: AbortSignal.timeout(timeoutMs),
         });
-        if ((res.status === 429 || res.status === 403 || res.status === 503) && attempt < 2) {
-          const backoffMs = (attempt + 1) * 1500;
-          await new Promise((r) => setTimeout(r, backoffMs));
-          continue;
-        }
-        return res;
       } finally {
         this.releaseWebSlot();
       }
+      if ((res.status === 429 || res.status === 503) && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 600));
+        continue;
+      }
+      return res;
     }
     return fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
   }
@@ -921,7 +1131,9 @@ export class HepsiburadaService {
     const key = stripInvisibleChars(code).toUpperCase();
     const hit = this.lookupTtlCache.get(key);
     if (!hit) return undefined;
-    if (Date.now() - hit.at > 3600_000) {
+    // Pozitif sonuçlar 1 saat, bulunamayan (null) sonuçlar yalnızca 45 saniye tutulur
+    const ttlMs = hit.data ? 3600_000 : 45_000;
+    if (Date.now() - hit.at > ttlMs) {
       this.lookupTtlCache.delete(key);
       return undefined;
     }
@@ -1062,10 +1274,10 @@ export class HepsiburadaService {
     const rawDesc = typeof item.description === 'string' ? item.description.trim() : '';
     const formattedDesc = rawDesc
       ? rawDesc
-          .replace(/;\s*✔/g, '\n✔')
-          .replace(/;\s*•/g, '\n•')
-          .replace(/;\s+/g, '\n')
-          .trim()
+        .replace(/;\s*✔/g, '\n✔')
+        .replace(/;\s*•/g, '\n•')
+        .replace(/;\s+/g, '\n')
+        .trim()
       : undefined;
 
     const rawBarcode = item.barcode ? stripInvisibleChars(String(item.barcode)) : undefined;
@@ -1352,6 +1564,12 @@ export class HepsiburadaService {
       const res = await this.fetchWebPolite(`https://www.hepsiburada.com/ara?q=${encodeURIComponent(clean)}`, 5500);
       if (!res.ok) return null;
       const html = await res.text();
+
+      // Hepsiburada arama sonucu boşsa (yalnızca görünür HTML'de kontrol et; <script> i18n paketlerini sayma)
+      if (isHbNoResultsHtml(html)) {
+        return null;
+      }
+
       const links = [
         ...new Set(
           [
@@ -1368,20 +1586,20 @@ export class HepsiburadaService {
         links.sort((a, b) => scoreProductUrlAgainstQuery(b, hintName) - scoreProductUrlAgainstQuery(a, hintName));
       }
 
-      const normClean = normalizeBarcode(clean).replace(/^0+/, '');
       for (const targetLink of links.slice(0, 3)) {
+        if (hintName && scoreProductUrlAgainstQuery(targetLink, hintName) < 0) {
+          continue; // Marka çatışması olan linkleri atla
+        }
+
         const pageData = await this.fetchFromUrl(`https://www.hepsiburada.com${targetLink}`).catch(() => null);
         if (!pageData) continue;
 
-        // Doğrulama: Sayfadaki barkod aranan barkodla eşleşiyor mu? (Örn. sponsorlu / alakasız ürünleri ele)
-        const normPage = pageData.barcode ? normalizeBarcode(pageData.barcode).replace(/^0+/, '') : '';
-        if (normPage) {
-          if (normPage !== normClean) continue;
-        } else if (hintName && links.length > 1) {
-          const overlap = scoreProductUrlAgainstQuery(targetLink, hintName);
-          if (overlap < 2) continue;
+        // Doğrulama: Sayfadaki barkod veya isim aranan barkod/ürünle eşleşiyor mu?
+        if (!doesProductMatchQuery(pageData, hintName || '', clean)) {
+          continue;
         }
 
+        pageData.barcode = pageData.barcode || clean;
         pageData.source = `Hepsiburada Barkod Arama (${clean})`;
         return pageData;
       }
@@ -1410,6 +1628,10 @@ export class HepsiburadaService {
     for (const hbCode of hbCodes) {
       const pageData = await this.fetchFromUrl(`https://www.hepsiburada.com/urun-p-${hbCode}`).catch(() => null);
       if (pageData && (pageData.name || pageData.imageUrl || pageData.description)) {
+        // Eğer ipucu isim varsa marka/ürün çatışmasını kontrol et
+        if (hintName && !doesProductMatchQuery(pageData, hintName)) {
+          continue;
+        }
         pageData.hbSku = pageData.hbSku || hbCode;
         pageData.source = `Hepsiburada Satıcı/HB Kodu (${hbCode})`;
         return pageData;
@@ -1423,6 +1645,12 @@ export class HepsiburadaService {
         const res = await this.fetchWebPolite(`https://www.hepsiburada.com/ara?q=${encodeURIComponent(code)}`, 5000);
         if (!res.ok) continue;
         const html = await res.text();
+
+        // Hepsiburada arama sonucu bulunamadıysa (yalnızca görünür HTML'de kontrol et)
+        if (isHbNoResultsHtml(html)) {
+          continue;
+        }
+
         const links = [
           ...new Set(
             [
@@ -1442,12 +1670,15 @@ export class HepsiburadaService {
             : undefined);
 
         if (!candidateLink) continue;
-        if (!matchingLink && hintName && scoreProductUrlAgainstQuery(candidateLink, hintName) < 4) {
+        if (!matchingLink && hintName && scoreProductUrlAgainstQuery(candidateLink, hintName) < 2) {
           continue;
         }
 
         const pageData = await this.fetchFromUrl(`https://www.hepsiburada.com${candidateLink}`).catch(() => null);
         if (pageData && (pageData.name || pageData.imageUrl)) {
+          if (hintName && !doesProductMatchQuery(pageData, hintName)) {
+            continue;
+          }
           pageData.source = `Hepsiburada Satıcı Kodu Arama (${code})`;
           return pageData;
         }
@@ -1470,15 +1701,30 @@ export class HepsiburadaService {
     model?: string,
     rawHint?: string,
   ): Promise<MarketplaceProductData | null> {
-    const queryBase = repairTurkishMojibake(rawHint || productName || '')
-      .replace(/["']/g, ' ')
+    const rawClean = repairTurkishMojibake(rawHint || productName || '')
+      .replace(/["'()[\]]/g, ' ')
+      .replace(/\s+/g, ' ')
       .trim();
-    if (queryBase.length < 4) return null;
+    if (rawClean.length < 4) return null;
 
-    try {
-      const res = await this.fetchWebPolite(`https://www.hepsiburada.com/ara?q=${encodeURIComponent(queryBase)}`, 5500);
-      if (res.ok) {
+    // Hepsiburada araması uzun/kesikli/eğik çizgili ("4/3/2/1", "12/11/10", "ile uyumlu") başlıklarda 0 dönebiliyor;
+    // önce temiz kompakt sorguyu (marka + model + ilk 5 anlamlı kelime), olmazsa tam başlığı dene.
+    const compactTokens = rawClean
+      .replace(/\b\d+\/\d+(?:\/\d+)*\b/g, ' ')
+      .replace(/\bile\s+uyumlu\b/gi, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 2 && !/^[-/|•,]+$/.test(w));
+    const compactQuery = compactTokens.slice(0, 6).join(' ').trim();
+    const queryList = [...new Set([compactQuery, rawClean].filter((q) => q.length >= 4))];
+
+    for (const queryBase of queryList) {
+      try {
+        const res = await this.fetchWebPolite(`https://www.hepsiburada.com/ara?q=${encodeURIComponent(queryBase)}`, 5000);
+        if (!res.ok) continue;
         const html = await res.text();
+        if (isHbNoResultsHtml(html)) {
+          continue;
+        }
         const links = [
           ...new Set(
             [
@@ -1488,118 +1734,192 @@ export class HepsiburadaService {
             ].map((m) => m[1]),
           ),
         ];
-        if (links.length > 0) {
-          const scoreTarget = `${productName} ${rawHint || ''}`.trim();
-          const scored = links
-            .map((link) => ({
-              link,
-              score: scoreProductUrlAgainstQuery(link, scoreTarget, brand, model),
-            }))
-            .filter((x) => x.score >= 3)
-            .sort((a, b) => b.score - a.score);
+        if (links.length === 0) continue;
 
-          if (scored.length > 0) {
-            const pageData = await this.fetchFromUrl(`https://www.hepsiburada.com${scored[0].link}`).catch(() => null);
-            if (pageData && (pageData.imageUrl || pageData.description)) {
-              pageData.source = 'Hepsiburada Ürün Eşleşmesi';
-              return pageData;
+        const scoreTarget = repairTurkishMojibake(`${rawHint || ''} ${productName}`.trim());
+        const scored = links
+          .map((link) => ({
+            link,
+            score: scoreProductUrlAgainstQuery(link, scoreTarget, brand, model),
+          }))
+          .filter((x) => x.score >= 3)
+          .sort((a, b) => b.score - a.score);
+
+        for (const item of scored.slice(0, 2)) {
+          const pageData = await this.fetchFromUrl(`https://www.hepsiburada.com${item.link}`).catch(() => null);
+          if (pageData && (pageData.imageUrl || pageData.description)) {
+            if (!doesProductMatchQuery(pageData, scoreTarget)) {
+              continue;
             }
+            pageData.source = 'Hepsiburada Ürün Eşleşmesi';
+            return pageData;
           }
         }
+      } catch {
+        // yoksay
       }
-    } catch {
-      // yoksay
     }
 
     return null;
   }
 
+  private formatAmazonRegionLabel(domain: string): string {
+    const clean = domain.replace(/^www\./i, '').toLowerCase();
+    return clean.charAt(0).toUpperCase() + clean.slice(1);
+  }
+
   /**
-   * Amazon TR üzerinde doğrudan ASIN link şablonu (`https://www.amazon.com.tr/dp/{ASIN}?psc=1`)
-   * üzerinden ürün detaylarını (başlık, marka, görsel, kategori, özellikler) çeker.
+   * Amazon TR (öncelikli) ve bulunamazsa uluslararası Amazon siteleri (.com, .de, .co.uk, .fr, .it, .es vb.)
+   * üzerinden doğrudan ASIN şablonuyla ürün detaylarını çeker.
    */
-  async fetchAmazonByAsin(asin: string): Promise<MarketplaceProductData | null> {
+  async fetchAmazonByAsin(asin: string, preferredDomain?: string): Promise<MarketplaceProductData | null> {
     const clean = stripInvisibleChars(asin).toUpperCase();
     if (!/^B[0-9][A-Z0-9]{8}$/.test(clean) && !/^\d{9}[\dX]$/.test(clean)) return null;
 
-    const cacheKey = `AMAZON_ASIN_${clean}`;
+    const cacheKey = preferredDomain ? `AMAZON_ASIN_${preferredDomain}_${clean}` : `AMAZON_ASIN_${clean}`;
     const cached = this.getCached(cacheKey);
     if (cached !== undefined) return cached;
+    if (this.isAmazonTemporarilyGated()) return null;
 
-    const candidateUrls = [
-      `https://www.amazon.com.tr/dp/${clean}?psc=1`,
-      `https://www.amazon.com.tr/urun/dp/${clean}?psc=1`,
-    ];
-
-    for (const url of candidateUrls) {
+    const tryDomain = async (domain: string): Promise<MarketplaceProductData | null> => {
+      const host = domain.startsWith('www.') ? domain : `www.${domain}`;
+      const url = `https://${host}/dp/${clean}?psc=1`;
       const pageData = await this.fetchFromUrl(url).catch(() => null);
       if (pageData && (pageData.name || pageData.imageUrl || pageData.description)) {
         pageData.hbSku = clean;
-        pageData.sourceUrl = `https://www.amazon.com.tr/dp/${clean}`;
-        pageData.source = `Amazon.com.tr ASIN (${clean})`;
+        pageData.sourceUrl = `https://${host}/dp/${clean}`;
+        pageData.source = `${this.formatAmazonRegionLabel(host)} ASIN (${clean})`;
         pageData.attributes = { ...(pageData.attributes ?? {}), ASIN: clean };
-        this.setCached(cacheKey, pageData);
         return pageData;
       }
+      return null;
+    };
+
+    // 1. Öncelik: Tercih edilen domain veya Amazon Türkiye (tek temiz URL)
+    if (preferredDomain) {
+      const hit = await tryDomain(preferredDomain);
+      if (hit) {
+        this.setCached(cacheKey, hit);
+        return hit;
+      }
+    }
+    if (preferredDomain !== 'www.amazon.com.tr' && preferredDomain !== 'amazon.com.tr') {
+      const trHit = await tryDomain('www.amazon.com.tr');
+      if (trHit) {
+        this.setCached(cacheKey, trHit);
+        return trHit;
+      }
+    }
+
+    // 2. Amazon TR'de yoksa: Uluslararası Amazon bölgelerinde (.com, .de, .co.uk) tek URL ile paralel tara
+    const intlResults = await Promise.all(
+      ['www.amazon.com', 'www.amazon.de', 'www.amazon.co.uk']
+        .filter((d) => d !== preferredDomain)
+        .map((d) => tryDomain(d).catch(() => null)),
+    );
+    const intlHit = intlResults.find((r): r is MarketplaceProductData => Boolean(r));
+    if (intlHit) {
+      this.setCached(cacheKey, intlHit);
+      return intlHit;
     }
 
     this.setCached(cacheKey, null);
     return null;
   }
 
-  /** Amazon TR veya DuckDuckGo aramasından tekilleştirilmiş ASIN adaylarını çıkarır. */
-  private async collectAmazonSearchAsins(query: string): Promise<{ asin: string; slug: string }[]> {
+  /** Amazon TR ve bulunamazsa uluslararası Amazon sitelerinden tekilleştirilmiş ASIN adaylarını çıkarır. */
+  private async collectAmazonSearchAsins(
+    query: string,
+  ): Promise<{ asin: string; slug: string; domain: string }[]> {
+    if (this.isAmazonTemporarilyGated()) return [];
+
+    // 1. Öncelik: Amazon TR doğrudan arama
     try {
-      const res = await this.fetchWebPolite(`https://www.amazon.com.tr/s?k=${encodeURIComponent(query)}`, 6500);
+      const res = await this.fetchWebPolite(`https://www.amazon.com.tr/s?k=${encodeURIComponent(query)}`, 5000);
       if (res.ok) {
         const html = await res.text();
         const found = extractAmazonSearchAsins(html);
-        if (found.length > 0) return found;
+        if (found.length > 0) {
+          this.recordAmazonSuccess();
+          return found.map((f) => ({ ...f, domain: 'www.amazon.com.tr' }));
+        }
+      } else if (res.status === 503 || res.status === 429 || res.status === 403) {
+        this.recordAmazonGate();
+        if (this.isAmazonTemporarilyGated()) return [];
       }
     } catch {
       // devam et
     }
 
-    try {
-      const ddgRes = await fetch(
-        `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:amazon.com.tr ${query}`)}`,
+    const extractDdgAmazonCandidates = (ddgHtml: string, allowedDomainRegex: RegExp) => {
+      const seen = new Map<string, { asin: string; slug: string; domain: string }>();
+      for (const m of ddgHtml.matchAll(/uddg=([^&]+)/g)) {
+        let decoded = m[1];
+        try {
+          decoded = decodeURIComponent(m[1]);
+        } catch {
+          // ham hali kullan
+        }
+        if (!allowedDomainRegex.test(decoded)) continue;
+        try {
+          const parsed = new URL(decoded);
+          const asinMatch = decoded.match(/(?:\/([^/]+))?\/(?:dp|gp\/product)\/(B[0-9][A-Z0-9]{8}|\d{9}[\dX])/i);
+          if (asinMatch) {
+            const asin = asinMatch[2].toUpperCase();
+            if (!seen.has(asin)) {
+              seen.set(asin, { asin, slug: asinMatch[1] ?? '', domain: parsed.hostname });
+            }
+          }
+        } catch {
+          // geçersiz URL
+        }
+      }
+      return [...seen.values()];
+    };
+
+    // 2. Amazon TR bulunamazsa: DDG (amazon.com.tr & yurtdışı amazon) + Amazon.com & Amazon.de doğrudan aramasını PARALEL çalıştır
+    const parallelResults = await Promise.allSettled([
+      fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:amazon.com.tr ${query}`)}`, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml',
+          'Accept-Language': 'tr-TR,tr;q=0.9,en;q=0.8',
+        },
+        signal: AbortSignal.timeout(3500),
+      }).then(async (r) => (r.ok ? extractDdgAmazonCandidates(await r.text(), /amazon\.com\.tr/i) : [])),
+      this.fetchWebPolite(`https://www.amazon.com/s?k=${encodeURIComponent(query)}`, 4500).then(async (r) =>
+        r.ok ? extractAmazonSearchAsins(await r.text()).map((f) => ({ ...f, domain: 'www.amazon.com' })) : [],
+      ),
+      this.fetchWebPolite(`https://www.amazon.de/s?k=${encodeURIComponent(query)}`, 4500).then(async (r) =>
+        r.ok ? extractAmazonSearchAsins(await r.text()).map((f) => ({ ...f, domain: 'www.amazon.de' })) : [],
+      ),
+      fetch(
+        `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:amazon.com OR site:amazon.de OR site:amazon.co.uk ${query}`)}`,
         {
           headers: {
             'User-Agent':
               'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
             Accept: 'text/html,application/xhtml+xml',
-            'Accept-Language': 'tr-TR,tr;q=0.9,en;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9,de;q=0.8',
           },
-          signal: AbortSignal.timeout(6000),
+          signal: AbortSignal.timeout(3500),
         },
-      );
-      if (ddgRes.ok) {
-        const ddgHtml = await ddgRes.text();
-        const seen = new Map<string, string>();
-        for (const m of ddgHtml.matchAll(/uddg=([^&]+)/g)) {
-          let decoded = m[1];
-          try {
-            decoded = decodeURIComponent(m[1]);
-          } catch {
-            // ham hali kullan
-          }
-          if (!decoded.includes('amazon.com.tr')) continue;
-          const asinMatch = decoded.match(/(?:\/([^/]+))?\/(?:dp|gp\/product)\/(B[0-9][A-Z0-9]{8}|\d{9}[\dX])/i);
-          if (asinMatch) {
-            const asin = asinMatch[2].toUpperCase();
-            if (!seen.has(asin)) seen.set(asin, asinMatch[1] ?? '');
-          }
-        }
-        return [...seen.entries()].map(([asin, slug]) => ({ asin, slug }));
-      }
-    } catch {
-      // devam et
-    }
+      ).then(async (r) =>
+        r.ok ? extractDdgAmazonCandidates(await r.text(), /amazon\.(?:com|de|co\.uk|fr|it|es)/i) : [],
+      ),
+    ]);
 
-    return [];
+    const combined: { asin: string; slug: string; domain: string }[] = [];
+    for (const res of parallelResults) {
+      if (res.status === 'fulfilled' && res.value.length > 0) {
+        combined.push(...res.value);
+      }
+    }
+    return combined;
   }
 
-  /** Amazon TR web araması üzerinden EAN barkodu ile ürün sayfasını bulup çeker. */
+  /** Amazon TR ve uluslararası Amazon siteleri üzerinden EAN barkodu ile ürün sayfasını bulup çeker. */
   async searchAmazonByBarcodeWeb(ean: string, hintName?: string): Promise<MarketplaceProductData | null> {
     const clean = stripInvisibleChars(ean);
     if (!/^\d{8,14}$/.test(clean)) return null;
@@ -1621,14 +1941,14 @@ export class HepsiburadaService {
       );
     }
 
-    for (const { asin } of candidates.slice(0, 3)) {
-      const pageData = await this.fetchAmazonByAsin(asin);
+    for (const { asin, domain } of candidates.slice(0, 3)) {
+      const pageData = await this.fetchAmazonByAsin(asin, domain);
       if (pageData && (pageData.name || pageData.imageUrl || pageData.description)) {
         if (cleanHint && !doesProductMatchQuery(pageData, cleanHint, clean)) {
           continue;
         }
         pageData.barcode = clean;
-        pageData.source = `Amazon.com.tr Barkod Arama (${clean})`;
+        pageData.source = `${this.formatAmazonRegionLabel(domain)} Barkod Arama (${clean})`;
         this.setCached(cacheKey, pageData);
         return pageData;
       }
@@ -1638,7 +1958,7 @@ export class HepsiburadaService {
     return null;
   }
 
-  /** Amazon TR web araması üzerinden ürün adı / ipucu ile ürün sayfasını bulup çeker. */
+  /** Amazon TR ve uluslararası Amazon siteleri üzerinden ürün adı / ipucu ile ürün sayfasını bulup çeker. */
   async searchAmazonByNameWeb(
     productName: string,
     brand?: string,
@@ -1671,20 +1991,22 @@ export class HepsiburadaService {
     const scored = candidates
       .map((c) => ({
         asin: c.asin,
+        domain: c.domain,
         score: scoreProductUrlAgainstQuery(c.slug, scoreTarget, brand, model),
       }))
       .filter((x) => x.score >= 2)
       .sort((a, b) => b.score - a.score);
 
-    const orderedAsins = scored.length > 0 ? scored.map((s) => s.asin) : candidates.map((c) => c.asin);
+    const orderedCandidates =
+      scored.length > 0 ? scored.map((s) => ({ asin: s.asin, domain: s.domain })) : candidates;
 
-    for (const asin of orderedAsins.slice(0, 3)) {
-      const pageData = await this.fetchAmazonByAsin(asin);
+    for (const { asin, domain } of orderedCandidates.slice(0, 3)) {
+      const pageData = await this.fetchAmazonByAsin(asin, domain);
       if (pageData && (pageData.name || pageData.imageUrl || pageData.description)) {
         if (!doesProductMatchQuery(pageData, scoreTarget)) {
           continue;
         }
-        pageData.source = `Amazon.com.tr Ürün Arama (${asin})`;
+        pageData.source = `${this.formatAmazonRegionLabel(domain)} Ürün Arama (${asin})`;
         this.setCached(cacheKey, pageData);
         return pageData;
       }
@@ -1754,7 +2076,7 @@ export class HepsiburadaService {
     }
     if (!isAllowedMarketplaceUrl(parsed)) {
       throw new BadRequestException(
-        'Güvenlik nedeniyle yalnızca onaylı pazaryeri bağlantıları desteklenir (Hepsiburada, Trendyol, Amazon, idefix, PTTAVM, N11).',
+        'Güvenlik nedeniyle yalnızca onaylı pazaryeri bağlantıları desteklenir (Hepsiburada, Trendyol, Amazon TR/Global/DE/UK/EU, idefix, PTTAVM, N11, eBay).',
       );
     }
 
@@ -1762,12 +2084,16 @@ export class HepsiburadaService {
     let finalUrl = parsed.toString();
     const isAmazonHost = parsed.hostname.toLowerCase().includes('amazon.');
     try {
-      const res = await this.fetchWebPolite(parsed.toString(), isAmazonHost ? 9000 : 6000);
+      const res = await this.fetchWebPolite(parsed.toString(), isAmazonHost ? 6500 : 4500);
       if (!res.ok) {
+        if (isAmazonHost && (res.status === 503 || res.status === 429 || res.status === 403)) {
+          this.recordAmazonGate();
+        }
         throw new BadRequestException(`Pazaryeri sayfası yanıt vermedi (HTTP ${res.status})`);
       }
       finalUrl = res.url || finalUrl;
       if (isAmazonHost && /\/black-curtain\/|\/errors\/validateCaptcha|\/ap\/signin/i.test(finalUrl)) {
+        this.recordAmazonGate();
         throw new BadRequestException('Amazon sayfası yetişkin içerik kapısına veya bot doğrulamasına yönlendirildi.');
       }
       const isHbProductUrl = /-(?:p|pm)-[A-Z0-9]+/i.test(finalUrl);
@@ -1779,6 +2105,17 @@ export class HepsiburadaService {
         throw new BadRequestException('Ürün bulunamadı (sayfa kategori/arama listesine yönlendirildi).');
       }
       html = await res.text();
+      if (
+        isAmazonHost &&
+        html.length < 15000 &&
+        /validateCaptcha|Robot Check|continue shopping|enter the characters you see below/i.test(html)
+      ) {
+        this.recordAmazonGate();
+        throw new BadRequestException('Amazon bu IP için geçici bot doğrulaması gösterdi.');
+      }
+      if (isAmazonHost) {
+        this.recordAmazonSuccess();
+      }
     } catch (err) {
       if (err instanceof BadRequestException) throw err;
       throw new BadRequestException('Pazaryeri sayfasına bağlanılamadı veya zaman aşımına uğradı');
@@ -1791,6 +2128,57 @@ export class HepsiburadaService {
       );
     }
     return data;
+  }
+
+  /**
+   * İnternet / web aramasından dönen genel ürün sayfalarını (üretici siteleri, e-ticaret mağazaları vb.)
+   * SSRF koruması altında güvenli şekilde okuyup JSON-LD / OpenGraph / HTML verilerini çıkarır.
+   */
+  async fetchPublicProductPage(rawUrl: string): Promise<MarketplaceProductData | null> {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl.trim());
+    } catch {
+      return null;
+    }
+    if (!isPublicSafeUrl(parsed)) {
+      return null;
+    }
+
+    if (isAllowedMarketplaceUrl(parsed)) {
+      return this.fetchFromUrl(parsed.toString()).catch(() => null);
+    }
+
+    try {
+      const res = await this.fetchWebPolite(parsed.toString(), 5500);
+      if (!res.ok) return null;
+
+      const finalUrl = res.url || parsed.toString();
+      try {
+        if (!isPublicSafeUrl(new URL(finalUrl))) return null;
+      } catch {
+        return null;
+      }
+
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType && !contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
+        return null;
+      }
+
+      const html = await res.text();
+      const data = parseHtmlMarketplaceProduct(html, finalUrl);
+      if (!data) return null;
+
+      try {
+        const host = new URL(finalUrl).hostname.replace(/^www\./i, '');
+        data.source = data.source || `Web (${host})`;
+      } catch {
+        // yoksay
+      }
+      return data;
+    } catch {
+      return null;
+    }
   }
 
   /**

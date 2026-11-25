@@ -4,6 +4,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, apiForm, ApiError, tokens } from '../api';
 import type { Me } from '../App';
 import { CategoryPath } from '../components/CategoryPath';
+import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 import { BARCODE_TYPE_TR, BATCH_ITEM_RESOLUTION_TR, BATCH_STAGE_TR, DOCUMENT_TYPE_TR, PersonRef, STATUS_TR, TRIP_STATUS_TR, UNIT_STATUS_TR } from '../types';
 
 interface StaffOption {
@@ -20,6 +22,9 @@ interface BatchDetail {
   sourceFile: string | null;
   status: string;
   stage: string;
+  canViewCost?: boolean;
+  isPurchased?: boolean;
+  purchasedAt?: string | null;
   createdAt: string;
   assignedAt: string | null;
   assignmentAcceptedAt: string | null;
@@ -44,6 +49,7 @@ interface BatchDetail {
     expectedUnitPrice: number | null;
     replacesItemId: string | null;
     needsProductCard: boolean;
+    isCancelled?: boolean;
     substitutions: {
       id: string;
       offeredBarcode: string;
@@ -89,11 +95,24 @@ interface BatchDetail {
     productId: string;
     productName: string;
     sku: string;
+    productStatus?: string;
+    needsEnrichment?: boolean;
+    cardAssignedToName?: string | null;
+  }[];
+  notFoundScans?: {
+    id: string;
+    at: string;
+    tripId: string | null;
+    barcode: string;
+    reason: string;
+    actor: PersonRef | null;
   }[];
   trips: {
     id: string;
     status: string;
     statusLabel: string;
+    deliveryMode?: string;
+    purchaserApprovedAt?: string | null;
     destinationName: string;
     destinationNote: string | null;
     vehiclePlate: string | null;
@@ -113,7 +132,7 @@ interface BatchDetail {
     assignedTo: PersonRef | null;
     assignedBy: PersonRef | null;
     handedOverTo: PersonRef | null;
-    counts: { preAccepted: number; goodsReceived: number; waitingGoodsReceipt: number };
+    counts: { preAccepted: number; goodsReceived: number; waitingGoodsReceipt: number; unserializedCount?: number };
   }[];
   documents: {
     id: string;
@@ -163,6 +182,11 @@ const EVENT_LABELS: Record<string, string> = {
   TRIP_ITEM_SHORTAGE: 'Dış kabulde ürün eksik / alınamadı bildirildi',
   TRIP_SUBSTITUTION_REJECTED: 'Tedarikçi muadil ürün teklifi reddedildi',
   TRIP_ITEM_SUBSTITUTED: 'Eksik ürün yerine muadil / ikame ürün alındı',
+  PRE_ACCEPT_SCAN_NOT_FOUND: 'Dış kabulde tanımsız / eşleşmeyen barkod okutuldu',
+  BATCH_WAYBILL_UPDATED: 'İrsaliye bilgisi güncellendi',
+  EXTRA_INCLUDED_IN_WAYBILL: '+1 fazlalık ürün irsaliyeye dahil edildi',
+  EXTRA_CARD_ASSIGNED: '+1 fazlalık ürün için yeni kart görevi atandı',
+  DIRECT_SERIALS_PREPARED: 'Doğrudan iç kabul için ERP seri numaraları hazırlandı',
 };
 
 function fmt(iso?: string | null) {
@@ -225,17 +249,62 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
     { variantId: string; productId: string; productName: string; sku: string; barcode: string }[]
   >([]);
 
+  // Doğrudan İç Kabul + ERP Seri Hazırlama Modalı
+  const [directModalOpen, setDirectModalOpen] = useState(false);
+  const [directReceiverIds, setDirectReceiverIds] = useState<string[]>([]);
+  const [prepareSerialsNow, setPrepareSerialsNow] = useState(true);
+  const [directNote, setDirectNote] = useState('');
+  const [directPrintLabels, setDirectPrintLabels] = useState<PrintableLabel[] | null>(null);
+
+  // İrsaliye düzenleme modalı
+  const [waybillModalOpen, setWaybillModalOpen] = useState(false);
+  const [waybillInput, setWaybillInput] = useState('');
+  const [waybillNote, setWaybillNote] = useState('');
+
+  // Satın alma dış kabul mutabakat modalları (alternatif barkod, ikame onay, +1 fazlalık çözüm)
+  const [altBarcodeModal, setAltBarcodeModal] = useState<{
+    itemId: string;
+    productName: string;
+    barcode: string;
+    note: string;
+  } | null>(null);
+  const [approveSubModal, setApproveSubModal] = useState<{
+    itemId: string;
+    productName: string;
+    offeredBarcode: string;
+    offeredName: string;
+    offeredPrice: string;
+    qty: number;
+    note: string;
+  } | null>(null);
+  const [extraResolveModal, setExtraResolveModal] = useState<{
+    unitId: string;
+    erpSerial: string;
+    barcodeCode: string | null;
+    productName: string;
+    action: 'INCLUDE_IN_WAYBILL' | 'LINK_AS_ALTERNATE' | 'LINK_AS_SUBSTITUTE' | 'ASSIGN_CARD_WORK';
+    targetItemId: string;
+    assigneeId: string;
+    waybillNo: string;
+    costPrice: string;
+    note: string;
+  } | null>(null);
+
   const canAssign = me.permissions.includes('batch.assign') || me.permissions.includes('user.manage');
   const canEditCatalog = me.permissions.includes('catalog.write');
   const canWriteDocs = me.permissions.includes('document.write');
 
   const nav = useNavigate();
+  const { confirm } = useUiFeedback();
 
   const handleDeleteBatch = async () => {
     if (!b) return;
-    const ok = window.confirm(
-      `"${b.referenceNo}" numaralı alım partisini tamamen silmek istediğinize emin misiniz?\n\nBu işlem partiye ait kalemleri ve kayıtları silecektir.`,
-    );
+    const ok = await confirm({
+      title: '⚠️ Alım Partisini Sil',
+      message: `"${b.referenceNo}" numaralı alım partisini tamamen silmek istediğinize emin misiniz?\n\nBu işlem partiye ait kalemleri ve kayıtları silecektir.`,
+      confirmLabel: 'Partiyi Sil',
+      danger: true,
+    });
     if (!ok) return;
     setBusy(true);
     setError('');
@@ -253,6 +322,14 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
     queryKey: ['workflow-batch', id],
     queryFn: () => api<BatchDetail>(`/workflow/batches/${id}`),
     enabled: Boolean(id),
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      if (!data) return false;
+      const hasLivePreAccept = data.trips.some((t) =>
+        ['ASSIGNED', 'ACCEPTED', 'DEPARTED', 'AT_SUPPLIER', 'PRE_ACCEPTING'].includes(t.status),
+      );
+      return hasLivePreAccept ? 4000 : false;
+    },
   });
 
   const allStaffQ = useQuery({
@@ -273,10 +350,187 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
     enabled: canAssign || Boolean(id),
   });
 
+  const receiversQ = useQuery({
+    queryKey: ['staff-goods-receipt'],
+    queryFn: () => api<StaffOption[]>('/workflow/staff?permission=goods_receipt.write'),
+    enabled: canAssign,
+  });
+
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ['workflow-batch', id] });
     qc.invalidateQueries({ queryKey: ['workflow-batches'] });
     qc.invalidateQueries({ queryKey: ['my-tasks'] });
+  };
+
+  const handleCreateDirectReceipt = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!id || directReceiverIds.length === 0) return;
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await api<{
+        trip: { id: string };
+        preparedSerialCount: number;
+        createdUnits: {
+          id: string;
+          erpSerial: string;
+          barcodeCode: string | null;
+          altCode?: string;
+          productName: string;
+          variantSku: string;
+        }[];
+      }>(`/workflow/batches/${id}/direct-receipt`, {
+        method: 'POST',
+        body: JSON.stringify({
+          receiverIds: directReceiverIds,
+          prepareSerialsNow,
+          note: directNote.trim() || undefined,
+        }),
+      });
+      setDirectModalOpen(false);
+      setDirectNote('');
+      if (res.createdUnits?.length > 0) {
+        setDirectPrintLabels(
+          res.createdUnits.map((u) => ({
+            unitId: u.id,
+            erpSerial: u.erpSerial,
+            barcodeCode: u.barcodeCode ?? u.variantSku ?? u.erpSerial,
+            productName: u.productName,
+            altCode: u.altCode || undefined,
+          })),
+        );
+        setSuccess(
+          `✓ Doğrudan İç Kabul başlatıldı ve ${res.preparedSerialCount} adet ERP seri numarası hazırlandı! Etiketleri yazdırabilirsiniz.`,
+        );
+      } else {
+        setSuccess('✓ Doğrudan İç Kabul görevi depo personeline atandı. İç kabulde barkod okutulunca ERP seri üretilecektir.');
+      }
+      refresh();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateWaybill = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!id) return;
+    await runAction(async () => {
+      await api(`/workflow/batches/${id}/waybill`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          waybillNo: waybillInput.trim() || undefined,
+          note: waybillNote.trim() || undefined,
+        }),
+      });
+      setWaybillModalOpen(false);
+      setWaybillNote('');
+    }, 'İrsaliye bilgisi güncellendi.');
+  };
+
+  const handleBindAltBarcode = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!id || !altBarcodeModal || !altBarcodeModal.barcode.trim()) return;
+    await runAction(async () => {
+      await api(`/workflow/batches/${id}/items/${altBarcodeModal.itemId}/bind-barcode`, {
+        method: 'POST',
+        body: JSON.stringify({
+          barcode: altBarcodeModal.barcode.trim(),
+          note: altBarcodeModal.note.trim() || undefined,
+        }),
+      });
+      setAltBarcodeModal(null);
+    }, 'Alternatif barkod kaleme bağlandı; dış kabulde okutulabilir.');
+  };
+
+  const handleApproveSubstitution = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!id || !approveSubModal || !approveSubModal.offeredBarcode.trim()) return;
+    await runAction(async () => {
+      await api(`/workflow/batches/${id}/items/${approveSubModal.itemId}/approve-substitution`, {
+        method: 'POST',
+        body: JSON.stringify({
+          offeredBarcode: approveSubModal.offeredBarcode.trim(),
+          offeredName: approveSubModal.offeredName.trim() || undefined,
+          offeredPrice:
+            approveSubModal.offeredPrice.trim() !== '' ? Number(approveSubModal.offeredPrice) : undefined,
+          qty: approveSubModal.qty,
+          note: approveSubModal.note.trim() || undefined,
+        }),
+      });
+      setApproveSubModal(null);
+    }, 'İkame ürün satın alma onayı ile tanımlandı; dış kabulcü okutabilir.');
+  };
+
+  const handleResolveExtraUnit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!id || !extraResolveModal) return;
+    await runAction(async () => {
+      await api(`/workflow/batches/${id}/extra-units/${extraResolveModal.unitId}/resolve`, {
+        method: 'POST',
+        body: JSON.stringify({
+          action: extraResolveModal.action,
+          targetItemId: extraResolveModal.targetItemId || undefined,
+          assigneeId: extraResolveModal.assigneeId || undefined,
+          waybillNo: extraResolveModal.waybillNo.trim() || undefined,
+          costPrice: extraResolveModal.costPrice.trim() !== '' ? Number(extraResolveModal.costPrice) : undefined,
+          note: extraResolveModal.note.trim() || undefined,
+        }),
+      });
+      setExtraResolveModal(null);
+    }, '+1 fazlalık ürün işlemi kaydedildi.');
+  };
+
+  const confirmPurchase = async () => {
+    if (!id) return;
+    const ok = await confirm({
+      title: '✓ Satın Alındı Olarak İşaretle',
+      message:
+        'Bu belgedeki aktif ürünlerin satın alındığını onaylıyor musunuz? Onay sonrası Dış Kabul Seferi oluşturulabilir hale gelecektir.',
+      confirmLabel: 'Evet, Satın Alındı',
+    });
+    if (!ok) return;
+
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      await api(`/workflow/batches/${id}/confirm-purchase`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setSuccess('✓ Alım partisi "Satın Alındı" olarak işaretlendi. Artık Dış Kabul Seferi açılabilir.');
+      refresh();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleItemCancel = async (itemId: string, isCancelled: boolean) => {
+    if (!id) return;
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      await api(`/workflow/batches/${id}/items/${itemId}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({ isCancelled }),
+      });
+      setSuccess(
+        isCancelled
+          ? 'Ürün kalemi alımdan çıkarıldı (iptal edildi).'
+          : 'Ürün kalemi tekrar alıma dahil edildi.',
+      );
+      refresh();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const runAction = async (fn: () => Promise<unknown>, okMsg: string) => {
@@ -430,6 +684,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
   if (!q.data) return <div className="error">Alım partisi bulunamadı.</div>;
 
   const b = q.data;
+  const canViewCost = Boolean(b.canViewCost) && (me.permissions.includes('finance.view_cost') || me.permissions.includes('user.manage'));
   const isAssignee = b.assignedTo?.id === me.id || me.permissions.includes('user.manage');
   const stageOrder = [
     'IMPORTED',
@@ -443,19 +698,36 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
   ];
   const sIdx = stageOrder.indexOf(b.stage);
 
-  const steps = [
-    { label: '1. Satın Alma', sub: b.purchasedBy?.name ?? '—', done: true, active: sIdx === 0 },
-    { label: '2. Yönlendirme', sub: b.assignedTo?.name ?? 'Bekliyor', done: sIdx >= 2, active: sIdx === 1 },
-    {
-      label: '3. Ürün Kartları',
-      sub: b.cardWorkCompletedAt ? 'Tamamlandı' : b.cardWorkStartedAt ? 'Hazırlanıyor' : 'Bekliyor',
-      done: sIdx >= 3,
-      active: sIdx === 2,
-    },
-    { label: '4. Dış Kabul', sub: `${b.trips.length} sefer`, done: sIdx >= 5, active: sIdx === 3 || sIdx === 4 },
-    { label: '5. Yolda', sub: sIdx >= 5 ? 'Araçta / Depoya ulaştı' : 'Bekliyor', done: sIdx >= 6, active: sIdx === 5 },
-    { label: '6. İç Kabul', sub: sIdx === 7 ? 'Depoda' : 'Bekliyor', done: sIdx === 7, active: sIdx === 6 },
-  ];
+  const isDirectWarehouse = b.trips.some((t) => t.deliveryMode === 'DIRECT_WAREHOUSE');
+  const steps = isDirectWarehouse
+    ? [
+        { label: '1. Satın Alma Siparişi', sub: b.purchasedBy?.name ?? '—', done: true, active: sIdx === 0 },
+        {
+          label: '2. Ürün Kartları',
+          sub: b.cardWorkCompletedAt ? 'Tamamlandı' : 'Hazır',
+          done: sIdx >= 3,
+          active: sIdx === 2,
+        },
+        {
+          label: '3. Doğrudan İç Kabul',
+          sub: sIdx === 7 ? 'Tamamlandı' : 'Depo Teslimi / Seri',
+          done: sIdx === 7,
+          active: sIdx >= 3 && sIdx < 7,
+        },
+        { label: '4. İç Kabul Tamamlandı', sub: sIdx === 7 ? 'Depoda' : 'Bekliyor', done: sIdx === 7, active: false },
+      ]
+    : [
+        { label: '1. Satın Alma Siparişi', sub: b.purchasedBy?.name ?? '—', done: true, active: sIdx === 0 },
+        {
+          label: '2. Ürün Kartları',
+          sub: b.cardWorkCompletedAt ? 'Tamamlandı' : 'Hazır',
+          done: sIdx >= 3,
+          active: sIdx === 2,
+        },
+        { label: '3. Dış Kabul (Kör Mod)', sub: `${b.trips.length} sefer`, done: sIdx >= 5, active: sIdx === 3 || sIdx === 4 },
+        { label: '4. Yolda', sub: sIdx >= 5 ? 'Araçta / Depoya ulaştı' : 'Bekliyor', done: sIdx >= 6, active: sIdx === 5 },
+        { label: '5. İç Kabul', sub: sIdx === 7 ? 'Depoda' : 'Bekliyor', done: sIdx === 7, active: sIdx === 6 },
+      ];
 
   const plannedItems = b.items.filter((i) => !i.replacesItemId);
   const totalExpected = b.summaryCounts?.plannedExpected ?? plannedItems.reduce((s, i) => s + i.expectedQty, 0);
@@ -464,6 +736,21 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
   const totalShortage = b.summaryCounts?.plannedShortage ?? plannedItems.reduce((s, i) => s + (i.shortageQty ?? 0), 0);
   const extraCount = b.summaryCounts?.extraCount ?? (b.extraUnits?.length ?? 0);
   const subCount = b.summaryCounts?.substituteCount ?? 0;
+  const totalBatchCost = canViewCost
+    ? plannedItems.reduce((sum, i) => sum + Number(i.expectedUnitPrice ?? 0) * i.expectedQty, 0)
+    : 0;
+  const hasLivePreAccept = b.trips.some((t) =>
+    ['ASSIGNED', 'ACCEPTED', 'DEPARTED', 'AT_SUPPLIER', 'PRE_ACCEPTING'].includes(t.status),
+  );
+  const unscannedItems = plannedItems
+    .map((item) => {
+      const acceptedSubQty = (item.substitutions ?? [])
+        .filter((s) => s.decision === 'ACCEPTED')
+        .reduce((sum, s) => sum + s.qty, 0);
+      const remaining = Math.max(0, item.expectedQty - item.receivedQty - acceptedSubQty - item.shortageQty);
+      return { ...item, remaining, acceptedSubQty };
+    })
+    .filter((i) => !i.isCancelled && i.remaining > 0);
 
   const searchCatalogVariants = async (queryText: string) => {
     setVariantSearch(queryText);
@@ -517,7 +804,13 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
 
   const handleDeleteBatchItem = async (itemId: string, name: string) => {
     if (!id) return;
-    if (!window.confirm(`"${name}" kalemini listeden silmek istediğinize emin misiniz?`)) return;
+    const ok = await confirm({
+      title: 'Parti Kalemini Sil',
+      message: `"${name}" kalemini listeden silmek istediğinize emin misiniz?`,
+      confirmLabel: 'Kalemi Sil',
+      danger: true,
+    });
+    if (!ok) return;
     await runAction(
       () => api(`/workflow/batches/${id}/items/${itemId}`, { method: 'DELETE' }),
       'Parti kalemi listeden silindi.',
@@ -546,19 +839,40 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
             {totalShortage > 0 ? ` · ${totalShortage} alınamadı (eksik)` : ''}
             {subCount > 0 ? ` · ${subCount} ikame` : ''}
             {extraCount > 0 ? ` · +${extraCount} fazlalık` : ''}
+            {canViewCost && totalBatchCost > 0
+              ? ` · Toplam Maliyet: ${totalBatchCost.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₺`
+              : ''}
           </p>
         </div>
-        {canAssign && (
-          <button
-            type="button"
-            onClick={handleDeleteBatch}
-            disabled={busy}
-            style={{ color: '#dc2626', borderColor: '#fca5a5' }}
-            title="Alım partisini tamamen siler"
-          >
-            🗑️ Alım Partisini Sil
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button type="button" onClick={refresh} disabled={busy} title="Dış kabul durumunu anlık yeniler">
+            🔄 Canlı Yenile{hasLivePreAccept ? ' (Aktif)' : ''}
           </button>
-        )}
+          {canAssign && (
+            <button
+              type="button"
+              onClick={() => {
+                setWaybillInput(b.waybillNo ?? '');
+                setWaybillNote('');
+                setWaybillModalOpen(true);
+              }}
+              disabled={busy}
+            >
+              🧾 İrsaliye Düzenle
+            </button>
+          )}
+          {canAssign && (
+            <button
+              type="button"
+              onClick={handleDeleteBatch}
+              disabled={busy}
+              style={{ color: '#dc2626', borderColor: '#fca5a5' }}
+              title="Alım partisini tamamen siler"
+            >
+              🗑️ Alım Partisini Sil
+            </button>
+          )}
+        </div>
       </div>
 
       {error && (
@@ -660,11 +974,16 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
               <div className="muted" style={{ fontSize: 12 }}>{fmt(b.createdAt)}</div>
             </div>
             <div className="meta-item">
-              <label>Belgenin Yönlendirildiği Kişi</label>
-              <div className="meta-value">{b.assignedTo?.name ?? 'Henüz yönlendirilmedi'}</div>
+              <label>{b.assignedTo ? 'Belgenin Yönlendirildiği Kişi' : 'Tedarikçi & İrsaliye'}</label>
+              <div className="meta-value">
+                {b.assignedTo ? b.assignedTo.name : b.supplierName ?? 'Tedarikçi belirtilmemiş'}
+              </div>
               <div className="muted" style={{ fontSize: 12 }}>
-                {b.assignedAt ? `Yönlendirme: ${fmt(b.assignedAt)}` : ''}
-                {b.assignmentAcceptedAt ? ` · Kabul: ${fmt(b.assignmentAcceptedAt)}` : ''}
+                {b.assignedTo
+                  ? `${b.assignedAt ? `Yönlendirme: ${fmt(b.assignedAt)}` : ''}${b.assignmentAcceptedAt ? ` · Kabul: ${fmt(b.assignmentAcceptedAt)}` : ''}`
+                  : b.waybillNo
+                    ? `İrsaliye: ${b.waybillNo}`
+                    : 'İrsaliye no girilmedi'}
               </div>
             </div>
             <div className="meta-item">
@@ -731,8 +1050,44 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
         </div>
       </div>
 
+      {/* Satın Alma Onay Banner'ı */}
+      {!b.isPurchased && b.status !== 'CANCELLED' && (
+        <div
+          style={{
+            background: '#eff6ff',
+            border: '2px solid #93c5fd',
+            padding: '14px 18px',
+            borderRadius: 8,
+            marginBottom: 16,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+            <div>
+              <strong style={{ color: '#1e3a8a', fontSize: 14.5 }}>
+                ⏳ Satın Alma Bekliyor (Taslak / Katalog Hazırlık Aşaması)
+              </strong>
+              <div style={{ color: '#1e40af', fontSize: 12.5, marginTop: 3 }}>
+                Bu belgedeki ürünler henüz satın alındı olarak işaretlenmedi. Katalog personeli kartları hazırlayabilir, ancak{' '}
+                <strong>Dış Kabul</strong> süreci başlatılamaz. Alım kesinleştiğinde aşağıdaki butona basın; alınmayacak kalemleri tablodan çıkarabilirsiniz.
+              </div>
+            </div>
+            {canAssign && (
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={confirmPurchase}
+                style={{ backgroundColor: '#16a34a', borderColor: '#16a34a', fontWeight: 600 }}
+              >
+                ✓ Satın Alındı Olarak İşaretle (Dış Kabule Aç)
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Dış Kabul & Teslimat Bilgilendirme Banner'ı */}
-      {b.stage === 'CARDS_DONE' && totalPre < totalExpected && (
+      {b.isPurchased && b.stage === 'CARDS_DONE' && totalPre < totalExpected && (
         <div style={{ background: '#fef3c7', border: '1px solid #fde68a', padding: '14px 18px', borderRadius: 8, marginBottom: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
             <div>
@@ -754,11 +1109,13 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                 </button>
                 <button
                   onClick={() => {
-                    setDestinationName('Tech City İç Kabul Deposu (Kapıda Teslim)');
-                    setTripOpen(true);
+                    setDirectReceiverIds([]);
+                    setPrepareSerialsNow(true);
+                    setDirectNote('');
+                    setDirectModalOpen(true);
                   }}
                 >
-                  📥 Doğrudan İç Kabul Yap
+                  📥 Doğrudan İç Kabul Başlat (ERP Seri Hazırla)
                 </button>
               </div>
             )}
@@ -770,7 +1127,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
       <div className="card flush">
         <div className="card-header">
           <h2>Dış Kabul Seferleri &amp; Teslimatlar ({b.trips.length})</h2>
-          {canAssign && b.cardWorkCompletedAt && totalPre < totalExpected && (
+          {canAssign && b.isPurchased && b.cardWorkCompletedAt && totalPre < totalExpected && (
             <div style={{ display: 'flex', gap: 8 }}>
               <button
                 className="primary"
@@ -783,8 +1140,10 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
               </button>
               <button
                 onClick={() => {
-                  setDestinationName('Tech City İç Kabul Deposu (Kapıda Teslim)');
-                  setTripOpen(true);
+                  setDirectReceiverIds([]);
+                  setPrepareSerialsNow(true);
+                  setDirectNote('');
+                  setDirectModalOpen(true);
                 }}
               >
                 📥 Doğrudan İç Kabul (Kapıda Teslim)
@@ -890,6 +1249,11 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                 <tr key={t.id}>
                   <td>
                     <div style={{ fontWeight: 600 }}>
+                      {t.deliveryMode === 'DIRECT_WAREHOUSE' && (
+                        <span className="badge ACTIVE" style={{ marginRight: 6, fontSize: 10.5 }}>
+                          📥 Doğrudan İç Kabul
+                        </span>
+                      )}
                       {(t as { assignees?: { id: string; name: string }[] }).assignees?.length
                         ? (t as { assignees?: { id: string; name: string }[] }).assignees!.map((a) => a.name).join(', ')
                         : t.assignedTo?.name ?? '—'}
@@ -910,6 +1274,11 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                   <td style={{ fontSize: 12.5 }}>
                     <div>{t.counts.preAccepted} dış kabul</div>
                     <div className="muted">{t.counts.goodsReceived} iç kabul</div>
+                    {(t.counts.unserializedCount ?? 0) > 0 && (
+                      <div style={{ fontSize: 11, color: '#1d4ed8', fontWeight: 600 }}>
+                        {t.counts.unserializedCount} seri bekliyor
+                      </div>
+                    )}
                   </td>
                   <td style={{ fontSize: 12.5 }}>
                     <div>{t.handedOverTo?.name ?? '—'}</div>
@@ -925,6 +1294,24 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                       <Link to={`/on-kabul/${t.id}`}>
                         <button className="sm">Dış Kabul</button>
                       </Link>
+                      {canAssign && t.status === 'PRE_ACCEPT_DONE' && !t.purchaserApprovedAt && (
+                        <button
+                          type="button"
+                          className="sm primary"
+                          disabled={busy}
+                          onClick={() =>
+                            runAction(
+                              () => api(`/workflow/trips/${t.id}/approve-pre-accept`, { method: 'POST' }),
+                              'Dış kabul sayımı onaylandı! Dış kabulcü ürünleri araca yükleyip yola çıkabilir.',
+                            )
+                          }
+                        >
+                          ✓ Dış Kabulu Onayla
+                        </button>
+                      )}
+                      {t.status === 'PRE_ACCEPT_DONE' && t.purchaserApprovedAt && (
+                        <span className="badge ACTIVE" style={{ fontSize: 11 }}>✓ Onaylandı</span>
+                      )}
                       {['IN_TRANSIT', 'HANDED_OVER', 'RECEIVING', 'COMPLETED'].includes(t.status) && (
                         <Link to={`/mal-kabul/${t.id}`}>
                           <button className="sm">İç Kabul</button>
@@ -939,6 +1326,141 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
         )}
       </div>
 
+      {/* Canlı Kör Dış Kabul Mutabakat & Satın Alma Takip Paneli */}
+      {(b.trips.length > 0 || (b.notFoundScans?.length ?? 0) > 0 || extraCount > 0) && (
+        <div
+          className="card flush"
+          style={{
+            borderLeft: `4px solid ${unscannedItems.length === 0 && extraCount === 0 ? '#16a34a' : '#d97706'}`,
+          }}
+        >
+          <div className="card-header">
+            <div>
+              <h2>
+                📡 Canlı Dış Kabul Mutabakatı ({totalPre}/{totalExpected}
+                {extraCount > 0 ? ` + ${extraCount} Fazlalık` : ''})
+              </h2>
+              <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
+                Dış kabul personeli ürün listesini ve maliyetleri göremez (Kör Mod). Kutu bittiğinde veya fark çıktığında buradan okutulmayan ürünleri, tanımsız barkodları ve +1 fazlalıkları yönetebilirsiniz.
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              {unscannedItems.length === 0 && extraCount === 0 && totalPre >= totalExpected ? (
+                <span className="badge ACTIVE">✓ {totalPre}/{totalExpected} Tamam — Kapatıp Yola Çıkabilir</span>
+              ) : (
+                <span className="badge DRAFT" style={{ background: '#fef3c7', color: '#92400e' }}>
+                  Okutulmayan: {unscannedItems.reduce((s, i) => s + i.remaining, 0)} adet · +Fazla: {extraCount}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div style={{ padding: '14px 20px', display: 'grid', gap: 14 }}>
+            {unscannedItems.length > 0 && (
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 13.5, color: '#92400e', marginBottom: 8 }}>
+                  ⏳ Henüz Okutulmayan Ürünler ({unscannedItems.reduce((s, i) => s + i.remaining, 0)} adet · {unscannedItems.length} kalem)
+                </div>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Ürün Adı</th>
+                      <th>SKU</th>
+                      <th>EAN / Barkod</th>
+                      <th>Beklenen / Okutulan</th>
+                      <th>Kalan</th>
+                      {canAssign && <th>Satın Alma Aksiyonu</th>}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {unscannedItems.map((item) => (
+                      <tr key={item.id}>
+                        <td>
+                          <strong>{item.variant.product.name}</strong>
+                        </td>
+                        <td><span className="code-pill">{item.variant.sku}</span></td>
+                        <td><span className="code-pill">{item.barcodeCode}</span></td>
+                        <td className="muted" style={{ fontSize: 12.5 }}>
+                          {item.receivedQty + item.acceptedSubQty} / {item.expectedQty}
+                        </td>
+                        <td>
+                          <strong style={{ color: '#b91c1c' }}>{item.remaining} adet</strong>
+                        </td>
+                        {canAssign && (
+                          <td>
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="sm"
+                                onClick={() =>
+                                  setAltBarcodeModal({
+                                    itemId: item.id,
+                                    productName: item.variant.product.name,
+                                    barcode: '',
+                                    note: '',
+                                  })
+                                }
+                              >
+                                + Alternatif Barkod Bağla
+                              </button>
+                              <button
+                                type="button"
+                                className="sm primary"
+                                onClick={() =>
+                                  setApproveSubModal({
+                                    itemId: item.id,
+                                    productName: item.variant.product.name,
+                                    offeredBarcode: '',
+                                    offeredName: '',
+                                    offeredPrice: '',
+                                    qty: item.remaining,
+                                    note: 'Satın alma onayı ile ikame ürün',
+                                  })
+                                }
+                              >
+                                ↔ İkame Onayla
+                              </button>
+                            </div>
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {b.notFoundScans && b.notFoundScans.length > 0 && (
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 13.5, color: '#991b1b', marginBottom: 8 }}>
+                  ⚠️ Dış Kabulde Tanımsız / Kenara Ayrılan Okutmalar ({b.notFoundScans.length})
+                </div>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Okutulan Barkod</th>
+                      <th>Neden</th>
+                      <th>Okutan</th>
+                      <th>Saat</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {b.notFoundScans.slice(0, 15).map((scan) => (
+                      <tr key={scan.id}>
+                        <td><span className="code-pill">{scan.barcode}</span></td>
+                        <td style={{ fontSize: 12.5, color: '#991b1b' }}>{scan.reason || 'Listede eşleşme bulunamadı / kota dolu'}</td>
+                        <td className="muted" style={{ fontSize: 12.5 }}>{scan.actor?.name ?? '—'}</td>
+                        <td className="muted" style={{ fontSize: 12.5 }}>{fmt(scan.at)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Parti Kalemleri */}
       <div className="card flush">
         <div className="card-header">
@@ -950,6 +1472,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
               <th>Ürün Kartı &amp; Kategori</th>
               <th>SKU</th>
               <th>Barkod</th>
+              {canViewCost && <th>Birim Maliyet</th>}
               <th>Beklenen</th>
               <th>Dış Kabul / Eksik</th>
               <th>İç Kabul</th>
@@ -961,7 +1484,18 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
             {b.items.map((item) => {
               const canEditLine = canEditCatalog && item.goodsReceivedQty === 0;
               return (
-                <tr key={item.id} style={item.replacesItemId ? { background: '#eff6ff' } : item.shortageQty > 0 ? { background: '#fff7ed' } : undefined}>
+                <tr
+                  key={item.id}
+                  style={
+                    item.isCancelled
+                      ? { background: '#fef2f2', opacity: 0.65, textDecoration: 'line-through' }
+                      : item.replacesItemId
+                        ? { background: '#eff6ff' }
+                        : item.shortageQty > 0
+                          ? { background: '#fff7ed' }
+                          : undefined
+                  }
+                >
                   <td>
                     <Link to={`/urunler/${item.variant.product.id}`}>{item.variant.product.name}</Link>
                     <CategoryPath categoryPath={item.variant.product.categoryPath} style={{ marginTop: 2 }} />
@@ -976,7 +1510,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                         {item.substitutions.map((s) => (
                           <div key={s.id} style={{ fontSize: 11.5, color: s.decision === 'ACCEPTED' ? '#15803d' : '#b45309' }}>
                             {s.decision === 'ACCEPTED' ? '✓ Kabul:' : '✗ Red:'} {s.offeredName} ({s.offeredBarcode})
-                            {s.priceDiff !== null && ` · Fark: ${s.priceDiff >= 0 ? '+' : ''}${s.priceDiff.toLocaleString('tr-TR')} ₺`}
+                            {canViewCost && s.priceDiff !== null && ` · Fark: ${s.priceDiff >= 0 ? '+' : ''}${s.priceDiff.toLocaleString('tr-TR')} ₺`}
                           </div>
                         ))}
                       </div>
@@ -987,14 +1521,43 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                     <span className="code-pill">{item.barcodeCode}</span>
                     <div className="muted" style={{ fontSize: 11 }}>{BARCODE_TYPE_TR[item.codeType] ?? item.codeType}</div>
                   </td>
+                  {canViewCost && (
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      {item.expectedUnitPrice !== null ? (
+                        <div>
+                          <strong>{Number(item.expectedUnitPrice).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₺</strong>
+                          <div className="muted" style={{ fontSize: 11 }}>
+                            Top: {(Number(item.expectedUnitPrice) * item.expectedQty).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₺
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="muted">—</span>
+                      )}
+                    </td>
+                  )}
                   <td>{item.expectedQty}</td>
                   <td>
-                    <strong>{item.receivedQty}</strong>
-                    {item.shortageQty > 0 && (
-                      <div style={{ fontSize: 11.5, color: '#b91c1c', fontWeight: 600 }}>
-                        Alınamadı: {item.shortageQty}
-                      </div>
-                    )}
+                    {(() => {
+                      const acceptedSubQty = (item.substitutions ?? [])
+                        .filter((s) => s.decision === 'ACCEPTED')
+                        .reduce((sum, s) => sum + s.qty, 0);
+                      const effectiveReceived = item.receivedQty + acceptedSubQty;
+                      return (
+                        <>
+                          <strong>{effectiveReceived}</strong>
+                          {acceptedSubQty > 0 && (
+                            <div style={{ fontSize: 11, color: '#1d4ed8', fontWeight: 600 }}>
+                              İkame: {acceptedSubQty}
+                            </div>
+                          )}
+                          {item.shortageQty > 0 && (
+                            <div style={{ fontSize: 11.5, color: '#b91c1c', fontWeight: 600 }}>
+                              Alınamadı: {item.shortageQty}
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
                   </td>
                   <td><strong>{item.goodsReceivedQty}</strong></td>
                   <td>
@@ -1061,18 +1624,24 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
 
       {/* Fazlalık Ürünler (40/40 sayacından ayrı) */}
       {b.extraUnits && b.extraUnits.length > 0 && (
-        <div className="card flush">
+        <div className="card flush" style={{ borderLeft: '4px solid #d97706' }}>
           <div className="card-header">
-            <h2>Dış Kabulde Gelen Fazlalık Ürünler (+{b.extraUnits.length} · Planlanan {totalExpected} sayacından ayrı)</h2>
+            <div>
+              <h2>Dış Kabulde Gelen Fazlalık Ürünler (+{b.extraUnits.length} · Planlanan {totalExpected} sayacından ayrı)</h2>
+              <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
+                Bu +1 ürün(ler) için irsaliyeye dahil etme, eksik kaleme bağlama veya yeni kart görevi atama işlemlerini yapabilirsiniz.
+              </div>
+            </div>
           </div>
           <table>
             <thead>
               <tr>
                 <th>ERP Seri No</th>
                 <th>Barkod</th>
-                <th>Ürün Kartı</th>
+                <th>Ürün Kartı &amp; Kart Durumu</th>
                 <th>Not</th>
                 <th>Durum</th>
+                {canAssign && <th>Satın Alma İşlemi</th>}
               </tr>
             </thead>
             <tbody>
@@ -1080,9 +1649,68 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                 <tr key={u.id}>
                   <td><span className="code-pill">{u.erpSerial}</span></td>
                   <td><span className="code-pill">{u.barcodeCode ?? u.sku}</span></td>
-                  <td><Link to={`/urunler/${u.productId}`}>{u.productName}</Link></td>
+                  <td>
+                    <Link to={`/urunler/${u.productId}`}>{u.productName}</Link>
+                    <div style={{ fontSize: 11.5, marginTop: 2 }}>
+                      {u.needsEnrichment ? (
+                        <span className="badge DRAFT" style={{ fontSize: 10.5 }}>
+                          Kart Tamamlanmalı{u.cardAssignedToName ? ` · Atanan: ${u.cardAssignedToName}` : ''}
+                        </span>
+                      ) : (
+                        <span className="badge ACTIVE" style={{ fontSize: 10.5 }}>Kart Hazır</span>
+                      )}
+                    </div>
+                  </td>
                   <td className="muted" style={{ fontSize: 12.5 }}>{u.extraNote ?? '—'}</td>
                   <td><span className="badge DRAFT">{UNIT_STATUS_TR[u.status] ?? u.status}</span></td>
+                  {canAssign && (
+                    <td>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="sm primary"
+                          onClick={() =>
+                            setExtraResolveModal({
+                              unitId: u.id,
+                              erpSerial: u.erpSerial,
+                              barcodeCode: u.barcodeCode,
+                              productName: u.productName,
+                              action: 'INCLUDE_IN_WAYBILL',
+                              targetItemId: unscannedItems[0]?.id ?? plannedItems[0]?.id ?? '',
+                              assigneeId: '',
+                              waybillNo: b.waybillNo ?? '',
+                              costPrice: '',
+                              note: '',
+                            })
+                          }
+                        >
+                          İrsaliye / Çözümle
+                        </button>
+                        {u.needsEnrichment && (
+                          <button
+                            type="button"
+                            className="sm"
+                            onClick={() =>
+                              setExtraResolveModal({
+                                unitId: u.id,
+                                erpSerial: u.erpSerial,
+                                barcodeCode: u.barcodeCode,
+                                productName: u.productName,
+                                action: 'ASSIGN_CARD_WORK',
+                                targetItemId: '',
+                                assigneeId: cardStaffQ.data?.[0]?.id ?? '',
+                                waybillNo: '',
+                                costPrice: '',
+                                note: 'Dış kabulde gelen +1 ürün için kart tamamlanması',
+                              })
+                            }
+                          >
+                            Kart Görevi Ata
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>
@@ -1498,17 +2126,19 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                     required
                   />
                 </div>
-                <div className="field" style={{ flex: 1 }}>
-                  <label>Beklenen Birim Fiyat (₺)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min={0}
-                    value={editItemModal.expectedUnitPrice}
-                    onChange={(e) => setEditItemModal({ ...editItemModal, expectedUnitPrice: e.target.value })}
-                    placeholder="Örn. 1499.90"
-                  />
-                </div>
+                {canViewCost && (
+                  <div className="field" style={{ flex: 1 }}>
+                    <label>Birim Maliyet (₺)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min={0}
+                      value={editItemModal.expectedUnitPrice}
+                      onChange={(e) => setEditItemModal({ ...editItemModal, expectedUnitPrice: e.target.value })}
+                      placeholder="Örn. 1499.90"
+                    />
+                  </div>
+                )}
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
                 <button type="button" onClick={() => setEditItemModal(null)}>Vazgeç</button>
@@ -1519,6 +2149,387 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
             </form>
           </div>
         </div>
+      )}
+
+      {/* Doğrudan İç Kabul Modalı */}
+      {directModalOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 9999,
+            padding: 16,
+          }}
+        >
+          <div className="card" style={{ maxWidth: 540, width: '100%' }}>
+            <h2 style={{ marginTop: 0 }}>📥 Doğrudan İç Kabul Başlat (Kapıda Teslim)</h2>
+            <p className="muted" style={{ fontSize: 13 }}>
+              Tedarikçi ürünleri doğrudan Tech City deposuna getirdiyse, dış kabul seferi açmadan iç kabul personeline atayabilir ve bu aşamada ERP seri numaralarını hemen hazırlayabilirsiniz.
+            </p>
+            <form onSubmit={handleCreateDirectReceipt}>
+              <div className="field">
+                <label>İç Kabul Yapacak Depo Personeli(leri) *</label>
+                <div
+                  style={{
+                    border: '1px solid var(--border)',
+                    borderRadius: 6,
+                    padding: '8px 10px',
+                    maxHeight: 160,
+                    overflowY: 'auto',
+                    background: 'var(--surface)',
+                  }}
+                >
+                  {(receiversQ.data ?? allStaffQ.data ?? []).map((u) => {
+                    const checked = directReceiverIds.includes(u.id);
+                    return (
+                      <label key={u.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 0', cursor: 'pointer', fontSize: 13 }}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setDirectReceiverIds((prev) =>
+                              checked ? prev.filter((x) => x !== u.id) : [...prev, u.id],
+                            )
+                          }
+                        />
+                        <span>{u.fullName}</span>
+                        <span className="muted" style={{ fontSize: 11.5 }}>({u.roles.join(', ')})</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="field">
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={prepareSerialsNow}
+                    onChange={(e) => setPrepareSerialsNow(e.target.checked)}
+                  />
+                  <span>
+                    <strong>ERP seri numaralarını şimdi hazırla</strong> (beklenen tüm ürünler için 10 haneli ERP seri üretir ve etiket yazdırma penceresini açar)
+                  </span>
+                </label>
+              </div>
+              <div className="field">
+                <label>Not (opsiyonel)</label>
+                <input
+                  value={directNote}
+                  onChange={(e) => setDirectNote(e.target.value)}
+                  placeholder="Örn. Tedarikçi kargosu kapıda teslim alındı…"
+                />
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 }}>
+                <button type="button" onClick={() => setDirectModalOpen(false)}>Vazgeç</button>
+                <button type="submit" className="primary" disabled={busy || directReceiverIds.length === 0}>
+                  {busy ? 'Başlatılıyor…' : 'Doğrudan İç Kabulu Başlat'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* İrsaliye Düzenleme Modalı */}
+      {waybillModalOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 9999,
+            padding: 16,
+          }}
+        >
+          <div className="card" style={{ maxWidth: 460, width: '100%' }}>
+            <h2 style={{ marginTop: 0 }}>🧾 İrsaliye Bilgisi Düzenle</h2>
+            <form onSubmit={handleUpdateWaybill}>
+              <div className="field">
+                <label>İrsaliye Numarası</label>
+                <input
+                  value={waybillInput}
+                  onChange={(e) => setWaybillInput(e.target.value)}
+                  placeholder="Örn. IRS-2026-0042"
+                />
+              </div>
+              <div className="field">
+                <label>Düzenleme Notu</label>
+                <input
+                  value={waybillNote}
+                  onChange={(e) => setWaybillNote(e.target.value)}
+                  placeholder="Örn. +1 fazlalık ürün irsaliyeye eklendi"
+                />
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
+                <button type="button" onClick={() => setWaybillModalOpen(false)}>Vazgeç</button>
+                <button type="submit" className="primary" disabled={busy}>Kaydet</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Alternatif Barkod Bağlama Modalı */}
+      {altBarcodeModal && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 9999,
+            padding: 16,
+          }}
+        >
+          <div className="card" style={{ maxWidth: 480, width: '100%' }}>
+            <h2 style={{ marginTop: 0 }}>+ Alternatif Barkod Bağla</h2>
+            <p className="muted" style={{ fontSize: 13 }}>
+              <strong>{altBarcodeModal.productName}</strong> kaleminin varyantına yeni bir EAN / barkod tanımlayarak dış kabulcünün okuttuğu ürünün eşleşmesini sağlayın.
+            </p>
+            <form onSubmit={handleBindAltBarcode}>
+              <div className="field">
+                <label>Yeni / Alternatif Barkod *</label>
+                <input
+                  value={altBarcodeModal.barcode}
+                  onChange={(e) => setAltBarcodeModal({ ...altBarcodeModal, barcode: e.target.value })}
+                  placeholder="Dış kabulcünün okuttuğu barkod…"
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>Not (opsiyonel)</label>
+                <input
+                  value={altBarcodeModal.note}
+                  onChange={(e) => setAltBarcodeModal({ ...altBarcodeModal, note: e.target.value })}
+                  placeholder="Örn. Yeni parti ambalaj barkodu"
+                />
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
+                <button type="button" onClick={() => setAltBarcodeModal(null)}>Vazgeç</button>
+                <button type="submit" className="primary" disabled={busy || !altBarcodeModal.barcode.trim()}>
+                  Barkodu Bağla
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Satın Alma İkame Onay Modalı */}
+      {approveSubModal && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 9999,
+            padding: 16,
+          }}
+        >
+          <div className="card" style={{ maxWidth: 500, width: '100%' }}>
+            <h2 style={{ marginTop: 0 }}>↔ Eksik Kalem İçin İkame Onayla</h2>
+            <p className="muted" style={{ fontSize: 13 }}>
+              <strong>{approveSubModal.productName}</strong> yerine dış kabulcünün ikame ürün alabilmesi için barkod ve detayları onaylayın.
+            </p>
+            <form onSubmit={handleApproveSubstitution}>
+              <div className="field">
+                <label>İkame Ürün Barkodu *</label>
+                <input
+                  value={approveSubModal.offeredBarcode}
+                  onChange={(e) => setApproveSubModal({ ...approveSubModal, offeredBarcode: e.target.value })}
+                  placeholder="İkame ürünün EAN / barkodu"
+                  required
+                />
+              </div>
+              <div className="field">
+                <label>İkame Ürün Adı</label>
+                <input
+                  value={approveSubModal.offeredName}
+                  onChange={(e) => setApproveSubModal({ ...approveSubModal, offeredName: e.target.value })}
+                  placeholder="Katalogda yoksa geçici ürün adı"
+                />
+              </div>
+              <div style={{ display: 'flex', gap: 10 }}>
+                <div className="field" style={{ flex: 1 }}>
+                  <label>Adet *</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={approveSubModal.qty}
+                    onChange={(e) => setApproveSubModal({ ...approveSubModal, qty: Math.max(1, Number(e.target.value) || 1) })}
+                    required
+                  />
+                </div>
+                {canViewCost && (
+                  <div className="field" style={{ flex: 1 }}>
+                    <label>İkame Birim Maliyet (₺)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min={0}
+                      value={approveSubModal.offeredPrice}
+                      onChange={(e) => setApproveSubModal({ ...approveSubModal, offeredPrice: e.target.value })}
+                      placeholder="Opsiyonel"
+                    />
+                  </div>
+                )}
+              </div>
+              <div className="field">
+                <label>Satın Alma Notu</label>
+                <input
+                  value={approveSubModal.note}
+                  onChange={(e) => setApproveSubModal({ ...approveSubModal, note: e.target.value })}
+                />
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
+                <button type="button" onClick={() => setApproveSubModal(null)}>Vazgeç</button>
+                <button type="submit" className="primary" disabled={busy || !approveSubModal.offeredBarcode.trim()}>
+                  İkameyi Onayla
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* +1 Fazlalık Ürün Çözümleme Modalı */}
+      {extraResolveModal && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 9999,
+            padding: 16,
+          }}
+        >
+          <div className="card" style={{ maxWidth: 520, width: '100%' }}>
+            <h2 style={{ marginTop: 0 }}>+1 Fazlalık Ürünü Çözümle</h2>
+            <p className="muted" style={{ fontSize: 13 }}>
+              <span className="code-pill">{extraResolveModal.erpSerial}</span> ·{' '}
+              <strong>{extraResolveModal.productName}</strong>
+              {extraResolveModal.barcodeCode ? ` (${extraResolveModal.barcodeCode})` : ''}
+            </p>
+            <form onSubmit={handleResolveExtraUnit}>
+              <div className="field">
+                <label>Yapılacak İşlem *</label>
+                <select
+                  value={extraResolveModal.action}
+                  onChange={(e) =>
+                    setExtraResolveModal({
+                      ...extraResolveModal,
+                      action: e.target.value as 'INCLUDE_IN_WAYBILL' | 'LINK_AS_ALTERNATE' | 'LINK_AS_SUBSTITUTE' | 'ASSIGN_CARD_WORK',
+                    })
+                  }
+                >
+                  <option value="INCLUDE_IN_WAYBILL">İrsaliyeye +1 Olarak Dahil Et (Alım Kalemi Ekle / Güncelle)</option>
+                  <option value="LINK_AS_ALTERNATE">Eksik Kaleme Alternatif Barkod Olarak Bağla</option>
+                  <option value="LINK_AS_SUBSTITUTE">Eksik Kalem Yerine İkame Olarak Onayla</option>
+                  <option value="ASSIGN_CARD_WORK">Yeni Ürün Kartı Tamamlama Görevi Ata</option>
+                </select>
+              </div>
+
+              {(extraResolveModal.action === 'LINK_AS_ALTERNATE' || extraResolveModal.action === 'LINK_AS_SUBSTITUTE') && (
+                <div className="field">
+                  <label>Bağlanacak Kalem *</label>
+                  <select
+                    value={extraResolveModal.targetItemId}
+                    onChange={(e) => setExtraResolveModal({ ...extraResolveModal, targetItemId: e.target.value })}
+                    required
+                  >
+                    <option value="">Kalem seçin…</option>
+                    {plannedItems.map((i) => (
+                      <option key={i.id} value={i.id}>
+                        {i.variant.product.name} ({i.variant.sku}) · Okutulan: {i.receivedQty}/{i.expectedQty}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {extraResolveModal.action === 'INCLUDE_IN_WAYBILL' && (
+                <>
+                  <div className="field">
+                    <label>İrsaliye No</label>
+                    <input
+                      value={extraResolveModal.waybillNo}
+                      onChange={(e) => setExtraResolveModal({ ...extraResolveModal, waybillNo: e.target.value })}
+                      placeholder="Örn. IRS-2026-0042"
+                    />
+                  </div>
+                  {canViewCost && (
+                    <div className="field">
+                      <label>Birim Maliyet (₺)</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min={0}
+                        value={extraResolveModal.costPrice}
+                        onChange={(e) => setExtraResolveModal({ ...extraResolveModal, costPrice: e.target.value })}
+                        placeholder="Varsayılan veya yeni birim maliyet"
+                      />
+                    </div>
+                  )}
+                </>
+              )}
+
+              {extraResolveModal.action === 'ASSIGN_CARD_WORK' && (
+                <div className="field">
+                  <label>Kartı Tamamlayacak Personel</label>
+                  <select
+                    value={extraResolveModal.assigneeId}
+                    onChange={(e) => setExtraResolveModal({ ...extraResolveModal, assigneeId: e.target.value })}
+                  >
+                    <option value="">Katalog havuzu / seçiniz…</option>
+                    {(cardStaffQ.data ?? []).map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.fullName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="field">
+                <label>Açıklama / Not</label>
+                <input
+                  value={extraResolveModal.note}
+                  onChange={(e) => setExtraResolveModal({ ...extraResolveModal, note: e.target.value })}
+                  placeholder="İşlem açıklaması…"
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
+                <button type="button" onClick={() => setExtraResolveModal(null)}>Vazgeç</button>
+                <button type="submit" className="primary" disabled={busy}>
+                  {busy ? 'Kaydediliyor…' : 'İşlemi Uygula'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {directPrintLabels && (
+        <LabelPrintModal
+          labels={directPrintLabels}
+          onClose={() => setDirectPrintLabels(null)}
+        />
       )}
     </>
   );

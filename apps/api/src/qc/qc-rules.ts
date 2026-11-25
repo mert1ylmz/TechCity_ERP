@@ -46,6 +46,72 @@ export function suggestWarehouseCategoryForGrade(grade: QcGrade | null | undefin
   return 'SERVICE';
 }
 
+/**
+ * Rafın açıkça tanımlı targetGrade değerini veya raf kodundan (örn. A01 -> A, B01 -> B, SGL-RAF-A01 -> A)
+ * beklenen kalite derecesini çıkarır.
+ */
+export function inferExpectedGradeForLocation(
+  locationCode: string,
+  targetGrade?: string | null,
+): string | null {
+  if (targetGrade && targetGrade.trim()) {
+    return targetGrade.trim().toUpperCase();
+  }
+  const cleanCode = (locationCode || '').trim().toUpperCase();
+  const match = cleanCode.match(/(?:^|[-_])([ABC]|D[123]|E[123])[-_]?\d+$/);
+  if (match) {
+    return match[1];
+  }
+  return null;
+}
+
+export interface GradeCompatibilityResult {
+  compatible: boolean;
+  expectedGrade: string | null;
+  actualGrade: string | null;
+  reason?: string;
+}
+
+export function checkShelfGradeCompatibility(
+  unitGrade: QcGrade | string | null | undefined,
+  locationCode: string,
+  targetGrade?: string | null,
+  warehouseCategory?: string | null,
+): GradeCompatibilityResult {
+  const actual = unitGrade ? String(unitGrade).trim().toUpperCase() : null;
+  const expected = inferExpectedGradeForLocation(locationCode, targetGrade);
+
+  if (expected && actual && actual !== expected) {
+    return {
+      compatible: false,
+      expectedGrade: expected,
+      actualGrade: actual,
+      reason: `Hedef raf (${locationCode}) "${expected}" kalite derecesi için ayrılmış, ancak okutulan cihaz "${actual}" kalite derecesinde.`,
+    };
+  }
+
+  if (actual && warehouseCategory) {
+    const suggestedCat = suggestWarehouseCategoryForGrade(actual as QcGrade);
+    if (
+      (warehouseCategory === 'SELLABLE' && suggestedCat === 'OUTLET') ||
+      (warehouseCategory === 'OUTLET' && actual === 'A')
+    ) {
+      return {
+        compatible: false,
+        expectedGrade: expected,
+        actualGrade: actual,
+        reason: `Okutulan cihaz "${actual}" kalite derecesinde (${suggestedCat === 'OUTLET' ? 'Outlet' : 'Sağlam'} önerilir), ancak seçili raf "${warehouseCategory}" kategorisindeki depoda.`,
+      };
+    }
+  }
+
+  return {
+    compatible: true,
+    expectedGrade: expected,
+    actualGrade: actual,
+  };
+}
+
 export interface TransferItemSummaryInput {
   unitStatus: UnitStatus;
   hasAcceptedRelease: boolean;

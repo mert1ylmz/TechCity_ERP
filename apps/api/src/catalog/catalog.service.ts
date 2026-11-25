@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
-import { BarcodeType, Prisma } from '@prisma/client';
+import { BarcodeType, Prisma, ProductStatus } from '@prisma/client';
 import { BARCODE_TYPE_TR, detectBarcodeType, isValidGs1, normalizeBarcode } from '@techcity/shared';
+import * as ExcelJS from 'exceljs';
 import { randomUUID } from 'crypto';
 import { createReadStream, existsSync } from 'fs';
 import { mkdir, writeFile } from 'fs/promises';
@@ -8,6 +9,7 @@ import { basename, extname, join, resolve } from 'path';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuditContext, AuditService } from '../audit/audit.service';
 import { loadCategoryPathMap, invalidateCategoryCache } from './category-path';
+import { canonicalizeBrandName, normalizeBrandKey } from './brand-name';
 import { EquivalenceService } from './equivalence.service';
 import { HepsiburadaService } from './hepsiburada.service';
 import { mergeBrandDefaultsIntoProduct } from './brand-defaults';
@@ -46,10 +48,11 @@ const productInclude = {
           expectedQty: true,
           receivedQty: true,
           shortageQty: true,
+          isCancelled: true,
           resolutionStatus: true,
           replacesItemId: true,
           needsProductCard: true,
-          batch: { select: { status: true } },
+          batch: { select: { status: true, isPurchased: true } },
         },
       },
     },
@@ -75,7 +78,13 @@ export interface StockSummary {
 
 function computeStockFromCounts(
   statusCounts: Record<string, number> = {},
-  batchItems: { expectedQty: number; receivedQty: number; batch: { status: string } }[] = [],
+  batchItems: {
+    expectedQty: number;
+    receivedQty: number;
+    shortageQty?: number;
+    isCancelled?: boolean;
+    batch: { status: string; isPurchased?: boolean };
+  }[] = [],
 ): StockSummary {
   // Dış kabul edilip yolda olan (PRE_ACCEPTED) cihazlar henüz Tech City deposunda değildir: "beklenen"e yazılır.
   const inTransit = statusCounts['PRE_ACCEPTED'] || 0;
@@ -88,14 +97,20 @@ function computeStockFromCounts(
   }
   const expected =
     batchItems
-      .filter((b) => b.batch.status !== 'CANCELLED')
-      .reduce((sum, b) => sum + Math.max(0, b.expectedQty - b.receivedQty), 0) + inTransit;
+      .filter((b) => b.batch.status !== 'CANCELLED' && b.batch.isPurchased !== false && !b.isCancelled)
+      .reduce((sum, b) => sum + Math.max(0, b.expectedQty - b.receivedQty - (b.shortageQty ?? 0)), 0) + inTransit;
   return { physical, sellable, expected, total: physical + expected };
 }
 
 function computeStock(
   units: { status: string }[] = [],
-  batchItems: { expectedQty: number; receivedQty: number; batch: { status: string } }[] = [],
+  batchItems: {
+    expectedQty: number;
+    receivedQty: number;
+    shortageQty?: number;
+    isCancelled?: boolean;
+    batch: { status: string; isPurchased?: boolean };
+  }[] = [],
 ): StockSummary {
   const counts: Record<string, number> = {};
   for (const u of units) {
@@ -106,7 +121,10 @@ function computeStock(
 
 @Injectable()
 export class CatalogService {
-  private readonly listBadgeCountsCache = new Map<string, { value: [number, number]; expiresAt: number }>();
+  private readonly listBadgeCountsCache = new Map<
+    string,
+    { value: [number, number, number, number, number, number]; expiresAt: number }
+  >();
 
   constructor(
     private prisma: PrismaService,
@@ -128,8 +146,10 @@ export class CatalogService {
 
   async createBrand(ctx: AuditContext, dto: BrandDto | string) {
     const payload: BrandDto = typeof dto === 'string' ? { name: dto } : dto;
-    const clean = payload.name.trim();
-    const dup = await this.prisma.brand.findFirst({ where: { name: { equals: clean, mode: 'insensitive' } } });
+    const clean = canonicalizeBrandName(payload.name);
+    const key = normalizeBrandKey(clean);
+    const allBrands = await this.prisma.brand.findMany({ select: { id: true, name: true } });
+    const dup = allBrands.find((b) => normalizeBrandKey(b.name) === key);
     if (dup) throw new ConflictException('Bu marka zaten var');
     return this.prisma.$transaction(async (tx) => {
       const b = await tx.brand.create({
@@ -156,17 +176,17 @@ export class CatalogService {
       const old = await tx.brand.findUnique({ where: { id } });
       if (!old) throw new NotFoundException('Marka bulunamadı');
 
-      if (dto.name && dto.name.trim().toLowerCase() !== old.name.toLowerCase()) {
-        const dup = await tx.brand.findFirst({
-          where: { id: { not: id }, name: { equals: dto.name.trim(), mode: 'insensitive' } },
-        });
+      const nextName = dto.name !== undefined ? canonicalizeBrandName(dto.name) : undefined;
+      if (nextName && normalizeBrandKey(nextName) !== normalizeBrandKey(old.name)) {
+        const allBrands = await tx.brand.findMany({ where: { id: { not: id } }, select: { id: true, name: true } });
+        const dup = allBrands.find((b) => normalizeBrandKey(b.name) === normalizeBrandKey(nextName));
         if (dup) throw new ConflictException('Bu isimde başka bir marka zaten var');
       }
 
       const updated = await tx.brand.update({
         where: { id },
         data: {
-          ...(dto.name !== undefined && { name: dto.name.trim() }),
+          ...(nextName !== undefined && { name: nextName }),
           ...(dto.logoUrl !== undefined && { logoUrl: dto.logoUrl.trim() || null }),
           ...(dto.originCountry !== undefined && { originCountry: dto.originCountry.trim() || null }),
           ...(dto.warrantyMonths !== undefined && { warrantyMonths: dto.warrantyMonths }),
@@ -242,8 +262,10 @@ export class CatalogService {
   }
 
   async ensureBrand(name: string) {
-    const clean = name.trim();
-    const existing = await this.prisma.brand.findFirst({ where: { name: { equals: clean, mode: 'insensitive' } } });
+    const clean = canonicalizeBrandName(name);
+    const key = normalizeBrandKey(clean);
+    const allBrands = await this.prisma.brand.findMany({ select: { id: true, name: true } });
+    const existing = allBrands.find((b) => normalizeBrandKey(b.name) === key);
     if (existing) return existing;
     return this.prisma.brand.create({ data: { name: clean } });
   }
@@ -616,6 +638,10 @@ export class CatalogService {
         ? Promise.all([
             this.prisma.product.count({ where: { needsEnrichment: true, status: { not: 'ARCHIVED' } } }),
             this.prisma.product.count({ where: { intelReviewPending: true, status: { not: 'ARCHIVED' } } }),
+            this.prisma.product.count({ where: { status: 'ACTIVE' } }),
+            this.prisma.product.count({ where: { status: 'DRAFT' } }),
+            this.prisma.product.count({ where: { status: 'ARCHIVED' } }),
+            this.prisma.variant.count(),
           ])
         : Promise.resolve(cachedBadges.value),
     ]);
@@ -623,7 +649,8 @@ export class CatalogService {
     if (shouldRefreshBadges) {
       this.listBadgeCountsCache.set('global', { value: badgeCounts, expiresAt: nowMs + 30_000 });
     }
-    const [needsEnrichmentCount, intelReviewPendingCount] = badgeCounts;
+    const [needsEnrichmentCount, intelReviewPendingCount, activeCount, draftCount, archivedCount, totalVariants] =
+      badgeCounts;
 
     const allVariantIds = rawItems.flatMap((p) => p.variants.map((v) => v.id));
     const [categoryPaths, unitCounts, receiptKindCounts] = await Promise.all([
@@ -772,7 +799,21 @@ export class CatalogService {
       };
     });
 
-    return { items, total, page, pageSize: 50, needsEnrichmentCount, intelReviewPendingCount };
+    return {
+      items,
+      total,
+      page,
+      pageSize: 50,
+      needsEnrichmentCount,
+      intelReviewPendingCount,
+      summary: {
+        totalProducts: activeCount + draftCount + archivedCount,
+        activeCount,
+        draftCount,
+        archivedCount,
+        totalVariants,
+      },
+    };
   }
 
   async getProduct(id: string) {
@@ -995,6 +1036,7 @@ export class CatalogService {
       initialBarcode,
       initialCodeType,
       initialStatus,
+      initialVatRate,
       initialAttributes,
       createPurchaseBatch,
       initialQty,
@@ -1044,6 +1086,7 @@ export class CatalogService {
             sku,
             name: 'Standart',
             status: targetStatus,
+            vatRate: initialVatRate ?? 20,
             attributes: brandMerged.attributes as Prisma.InputJsonValue,
           },
         });
@@ -1607,5 +1650,175 @@ export class CatalogService {
             ? 'image/gif'
             : 'image/jpeg';
     return { mime, stream: createReadStream(fullPath) };
+  }
+
+  /**
+   * Tüm ürün kataloğunu (ACTIVE + DRAFT + PASSIVE; ARCHIVED hariç) her varyant bir satır olacak şekilde
+   * tüm teknik, görsel, barkod ve eşdeğerlik çatı bilgileriyle .xlsx olarak dışa aktarır.
+   * Bu dosya daha sonra Excel İçe Aktarım ekranından internetsiz tam katalog kurulumu/güncellemesi için kullanılabilir.
+   */
+  async exportCatalogExcel(statusFilter?: string) {
+    const allowedStatuses: ProductStatus[] = ['ACTIVE', 'DRAFT', 'PASSIVE'];
+    const requestedStatus = statusFilter && allowedStatuses.includes(statusFilter as ProductStatus)
+      ? (statusFilter as ProductStatus)
+      : null;
+
+    const [variants, catPathMap] = await Promise.all([
+      this.prisma.variant.findMany({
+        where: {
+          status: { not: 'ARCHIVED' },
+          product: {
+            status: requestedStatus ?? { not: 'ARCHIVED' },
+          },
+        },
+        include: {
+          product: {
+            include: {
+              brand: true,
+              category: true,
+            },
+          },
+          barcodes: {
+            orderBy: [{ isPrimary: 'desc' }, { codeType: 'asc' }, { code: 'asc' }],
+          },
+          equivalenceGroup: {
+            select: {
+              altCode: true,
+              canonicalName: true,
+              status: true,
+            },
+          },
+        },
+        orderBy: [{ product: { createdAt: 'asc' } }, { sku: 'asc' }],
+      }),
+      loadCategoryPathMap(this.prisma, true),
+    ]);
+
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'TechCity ERP';
+    wb.created = new Date();
+
+    const ws = wb.addWorksheet('Ürün Kataloğu');
+    const headers = [
+      'Ürün Adı',
+      'Varyant Adı',
+      'Birincil Barkod',
+      'Barkod Tipi',
+      'Tüm Barkodlar',
+      'SKU',
+      'SKU 2',
+      'Tedarikçi Kodu',
+      'Tedarikçi Kanalı',
+      'Marka',
+      'Model',
+      'Kategori Yolu',
+      'Açıklama',
+      'Ana Görsel URL',
+      'Ek Görseller',
+      'Kaynak URL',
+      'Teknik Özellikler',
+      'Etiketler',
+      'Liste Fiyatı',
+      'Satış Fiyatı',
+      'KDV (%)',
+      'Durum',
+      'Seri Takip Politikası',
+      'Alternatif Çatı Kodu',
+      'Alternatif Çatı Adı',
+    ];
+    ws.addRow(headers);
+    ws.views = [{ state: 'frozen', ySplit: 1 }];
+    const headerRow = ws.getRow(1);
+    headerRow.font = { bold: true };
+    headerRow.eachCell((cell) => {
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEAF0FA' } };
+    });
+
+    const clip = (val?: string | null) => {
+      if (!val) return '';
+      return val.length > 32700 ? val.slice(0, 32700) : val;
+    };
+
+    const productIds = new Set<string>();
+    let totalBarcodes = 0;
+
+    for (const v of variants) {
+      productIds.add(v.productId);
+      totalBarcodes += v.barcodes.length;
+
+      const primaryBc = v.barcodes.find((b) => b.isPrimary) ?? v.barcodes[0];
+      const allBarcodesStr = v.barcodes.map((b) => `${b.codeType}:${b.code}`).join(' | ');
+      const catSegments = catPathMap.get(v.product.categoryId) ?? [v.product.category.name];
+      const attrsObj =
+        v.attributes && typeof v.attributes === 'object' && !Array.isArray(v.attributes)
+          ? (v.attributes as Record<string, unknown>)
+          : {};
+      const attrsStr = Object.keys(attrsObj).length > 0 ? JSON.stringify(attrsObj) : '';
+      const extraImagesStr = (v.product.images ?? []).filter(Boolean).join(' | ');
+      const tagsStr = (v.product.tags ?? []).filter(Boolean).join(', ');
+      const eqGroup = v.equivalenceGroup?.status === 'ACTIVE' ? v.equivalenceGroup : null;
+
+      const row = ws.addRow([
+        clip(v.product.name),
+        clip(v.name),
+        primaryBc?.code ?? '',
+        primaryBc?.codeType ?? 'EAN',
+        clip(allBarcodesStr),
+        v.sku,
+        v.sku2 ?? '',
+        v.supplierCode ?? '',
+        v.sourceChannel ?? '',
+        clip(v.product.brand.name),
+        clip(v.product.model),
+        clip(catSegments.join(' > ')),
+        clip(v.product.description),
+        clip(v.product.imageUrl),
+        clip(extraImagesStr),
+        clip(v.product.sourceUrl),
+        clip(attrsStr),
+        clip(tagsStr),
+        v.listPrice != null ? Number(v.listPrice) : '',
+        v.salePrice != null ? Number(v.salePrice) : '',
+        v.vatRate,
+        v.product.status,
+        v.product.serialPolicy,
+        eqGroup?.altCode ?? '',
+        clip(eqGroup?.canonicalName),
+      ]);
+
+      // Barkod ve SKU hücrelerini metin olarak biçimlendir (baştaki sıfırlar ve bilimsel gösterim korunur)
+      for (const colIdx of [3, 5, 6, 7, 8]) {
+        const c = row.getCell(colIdx);
+        c.numFmt = '@';
+      }
+    }
+
+    const widths = [38, 16, 18, 15, 34, 22, 18, 18, 16, 18, 18, 32, 45, 38, 38, 34, 40, 22, 14, 14, 10, 12, 18, 18, 30];
+    ws.columns.forEach((col, i) => {
+      col.width = widths[i] ?? 20;
+    });
+
+    const infoWs = wb.addWorksheet('Bilgi');
+    infoWs.addRow(['TechCity ERP — Tam Ürün Kataloğu Yedeği']);
+    infoWs.getRow(1).font = { bold: true };
+    infoWs.addRow(['Dışa Aktarım Tarihi', new Date().toISOString()]);
+    infoWs.addRow(['Durum Filtresi', requestedStatus ?? 'TÜMÜ (Arşiv Hariç)']);
+    infoWs.addRow(['Toplam Ürün Kartı', productIds.size]);
+    infoWs.addRow(['Toplam Varyant Satırı', variants.length]);
+    infoWs.addRow(['Toplam Barkod Kaydı', totalBarcodes]);
+    infoWs.addRow([
+      'Kullanım Notu',
+      'Bu dosyayı Excel İçe Aktarım > Sadece Ürün Kataloğu modunda yükleyerek internetsiz doğrudan içeri aktarabilirsiniz.',
+    ]);
+    infoWs.columns.forEach((c, idx) => {
+      c.width = idx === 0 ? 28 : 75;
+    });
+
+    const out = await wb.xlsx.writeBuffer();
+    return {
+      buffer: Buffer.from(out),
+      productCount: productIds.size,
+      variantCount: variants.length,
+    };
   }
 }

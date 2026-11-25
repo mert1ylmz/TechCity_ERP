@@ -18,8 +18,11 @@ import {
   PutawayDto,
   RespondQcRequestDto,
   ReturnServiceUnitDto,
+  ScanPutawayUnitDto,
   ScanQcUnitDto,
+  UndoPutawayDto,
   UpdateAuthorizedVendorDto,
+  UpdateLocationDto,
   UpdateServiceTicketDto,
 } from './dto';
 import { QcService } from './qc.service';
@@ -44,6 +47,16 @@ export class QcController {
   @Post('warehouses/:id/locations')
   createLocation(@AuditCtx() ctx: AuditContext, @Param('id') id: string, @Body() dto: CreateLocationDto) {
     return this.svc.createLocation(ctx, id, dto);
+  }
+
+  @RequirePermissions('warehouse.manage')
+  @Patch('locations/:id')
+  updateLocation(
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateLocationDto,
+  ) {
+    return this.svc.updateLocation(ctx, id, dto);
   }
 
   // ── 1. Depo Yöneticisi → KK Yöneticisi Teslim Fişleri ──
@@ -189,6 +202,32 @@ export class QcController {
     @Body() dto: PutawayDto,
   ) {
     return this.svc.putawayUnits(user, ctx, dto);
+  }
+
+  @RequirePermissions('receiving.read')
+  @Post('putaway/scan')
+  scanPutaway(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Body() dto: ScanPutawayUnitDto,
+  ) {
+    return this.svc.scanPutawayUnit(user, ctx, dto);
+  }
+
+  @RequirePermissions('receiving.read')
+  @Post('putaway/undo')
+  undoPutaway(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Body() dto: UndoPutawayDto,
+  ) {
+    return this.svc.undoPutawayUnits(user, ctx, dto);
+  }
+
+  @RequirePermissions('receiving.read')
+  @Get('putaway/lookup')
+  lookupUnitForShelfAudit(@Query('code') code: string) {
+    return this.svc.lookupUnitForShelfAudit(code);
   }
 
   // ── Teknik Servis ──

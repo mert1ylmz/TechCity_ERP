@@ -2,10 +2,12 @@ import {
   BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Param,
   ParseUUIDPipe,
   Post,
+  Query,
   Res,
   StreamableFile,
   UploadedFile,
@@ -17,26 +19,42 @@ import { Type } from 'class-transformer';
 import { IsArray, IsBoolean, IsEnum, IsInt, IsNumber, IsObject, IsOptional, IsString, Min, MinLength, ValidateNested } from 'class-validator';
 import { BarcodeType, SerialPolicy, SupplierChannel } from '@prisma/client';
 import { SUPPLIER_CHANNELS } from '@techcity/shared';
-import { AuditCtx, RequirePermissions } from '../auth/decorators';
+import { AuditCtx, AuthUser, CurrentUser, RequirePermissions } from '../auth/decorators';
 import { AuditContext } from '../audit/audit.service';
-import { CatalogImportService, ColumnMapping } from './catalog-import.service';
+import { CatalogImportService, ColumnMapping, ImportMode } from './catalog-import.service';
 import { EnrichmentService } from './enrichment.service';
+
+function canViewPurchaseCost(user?: AuthUser): boolean {
+  if (!user) return false;
+  return user.permissions.includes('finance.view_cost') || user.permissions.includes('user.manage');
+}
+
+class ExtraBarcodeDto {
+  @IsString() code: string;
+  @IsEnum(BarcodeType) codeType: BarcodeType;
+}
 
 class CommitRowDto {
   @IsString() @MinLength(2) name: string;
+  @IsOptional() @IsString() variantName?: string;
   @IsOptional() @IsString() code: string;
   @IsEnum(BarcodeType) codeType: BarcodeType;
-  @Type(() => Number) @IsInt() @Min(1) qty: number;
+  @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => ExtraBarcodeDto) extraBarcodes?: ExtraBarcodeDto[];
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) qty?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) costPrice?: number;
   @IsEnum(['USE_EXISTING', 'CREATE_DRAFT']) action: 'USE_EXISTING' | 'CREATE_DRAFT';
   @IsOptional() @IsString() targetVariantId?: string;
   @IsOptional() @IsString() sku?: string;
   @IsOptional() @IsString() sku2?: string;
   @IsOptional() @IsString() supplierCode?: string;
+  @IsOptional() @IsEnum(SupplierChannel) sourceChannel?: SupplierChannel;
   @IsOptional() @IsNumber() @Min(0) listPrice?: number;
   @IsOptional() @IsNumber() @Min(0) salePrice?: number;
   @IsOptional() @IsInt() @Min(0) vatRate?: number;
   @IsOptional() @IsArray() @IsString({ each: true }) tags?: string[];
   @IsOptional() @IsString() brandName?: string;
+  @IsOptional() @IsBoolean() isNewBrand?: boolean;
+  @IsOptional() @IsString() suggestedBrand?: string;
   @IsOptional() @IsString() categoryName?: string;
   @IsOptional() @IsArray() @IsString({ each: true }) categoryPath?: string[];
   @IsOptional() @IsString() description?: string;
@@ -45,16 +63,22 @@ class CommitRowDto {
   @IsOptional() @IsString() sourceUrl?: string;
   @IsOptional() @IsString() model?: string;
   @IsOptional() @IsObject() attributes?: Record<string, string>;
-  @IsOptional() @IsEnum(['DRAFT', 'ACTIVE']) initialStatus?: 'DRAFT' | 'ACTIVE';
+  @IsOptional() @IsEnum(['DRAFT', 'ACTIVE', 'PASSIVE']) initialStatus?: 'DRAFT' | 'ACTIVE' | 'PASSIVE';
+  @IsOptional() @IsEnum(SerialPolicy) serialPolicy?: SerialPolicy;
+  @IsOptional() @IsString() altCode?: string;
+  @IsOptional() @IsString() altCanonicalName?: string;
   @IsOptional() @IsString() enrichmentSource?: string;
   @IsOptional() @IsBoolean() intelReviewPending?: boolean;
   @IsOptional() @IsString() linkToEquivalenceGroupId?: string;
   @IsOptional() @IsString() linkToEquivalenceVariantId?: string;
+  @IsOptional() @Type(() => Number) @IsInt() rowNumber?: number;
+  @IsOptional() @Type(() => Number) @IsInt() linkToEquivalenceRowNumber?: number;
 }
 
 class CommitImportBodyDto {
   @IsArray() @ValidateNested({ each: true }) @Type(() => CommitRowDto) rows: CommitRowDto[];
   @IsBoolean() createBatch: boolean;
+  @IsOptional() @IsEnum(['CATALOG_ONLY', 'PURCHASE_ORDER']) importMode?: ImportMode;
   @IsOptional() @IsString() referenceNo?: string;
   @IsOptional() @IsString() supplierName?: string;
   @IsOptional() @IsEnum(SupplierChannel) supplierChannel?: SupplierChannel;
@@ -78,6 +102,9 @@ class EnrichPreviewItemDto {
 class EnrichPreviewBodyDto {
   @IsArray() @ValidateNested({ each: true }) @Type(() => EnrichPreviewItemDto) items: EnrichPreviewItemDto[];
   @IsOptional() @IsBoolean() onlyTrendyol?: boolean;
+  @IsOptional() @IsBoolean() onlyAmazon?: boolean;
+  @IsOptional() @IsBoolean() onlyHepsiburada?: boolean;
+  @IsOptional() @IsBoolean() onlyWeb?: boolean;
   @IsOptional() @IsString() supplierChannel?: string;
 }
 
@@ -89,6 +116,8 @@ class ExportComparisonRowDto {
   @Type(() => Number) @IsInt() qty: number;
   @IsOptional() @IsString() sku?: string;
   @IsOptional() @IsString() brandName?: string;
+  @IsOptional() @IsBoolean() isNewBrand?: boolean;
+  @IsOptional() @IsString() suggestedBrand?: string;
   @IsOptional() @IsString() categoryName?: string;
   @IsOptional() @Type(() => Number) @IsNumber() listPrice?: number | null;
   @IsOptional() @Type(() => Number) @IsNumber() salePrice?: number | null;
@@ -109,21 +138,51 @@ class ExportComparisonBodyDto {
 export class CatalogImportController {
   constructor(private svc: CatalogImportService, private enrichment: EnrichmentService) {}
 
+  @RequirePermissions('catalog.read')
+  @Get('template')
+  async downloadTemplate(
+    @Query('type') type: 'catalog' | 'purchase' = 'catalog',
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const templateType = type === 'purchase' ? 'purchase' : 'catalog';
+    const buffer = await this.svc.buildStandardTemplateWorkbook(templateType);
+    const outName =
+      templateType === 'purchase'
+        ? 'TechCity_Satin_Alma_Siparisi_Sablonu.xlsx'
+        : 'TechCity_Katalog_Urun_Karti_Sablonu.xlsx';
+    res.set({
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(outName)}`,
+    });
+    return new StreamableFile(buffer);
+  }
+
   @RequirePermissions('catalog.write')
   @Post('inspect')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 25 * 1024 * 1024 } }))
-  inspect(@UploadedFile() file: Express.Multer.File) {
-    return this.svc.inspect(file);
+  inspect(
+    @CurrentUser() user: AuthUser,
+    @UploadedFile() file: Express.Multer.File,
+    @Body('mode') modeRaw?: string,
+  ) {
+    const mode: ImportMode | undefined =
+      modeRaw === 'CATALOG_ONLY' || modeRaw === 'PURCHASE_ORDER' ? modeRaw : undefined;
+    if (mode === 'PURCHASE_ORDER' && !canViewPurchaseCost(user)) {
+      throw new ForbiddenException('Satın alma sipariş belgesi yükleme ve maliyet görme yetkiniz yok');
+    }
+    return this.svc.inspect(file, mode);
   }
 
   @RequirePermissions('catalog.write')
   @Post('preview')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 25 * 1024 * 1024 } }))
   preview(
+    @CurrentUser() user: AuthUser,
     @UploadedFile() file: Express.Multer.File,
     @Body('mapping') rawMapping: string,
     @Body('supplierName') supplierName?: string,
     @Body('supplierChannel') supplierChannelRaw?: string,
+    @Body('mode') modeRaw?: string,
   ) {
     let mapping: ColumnMapping;
     try {
@@ -131,16 +190,24 @@ export class CatalogImportController {
     } catch {
       throw new BadRequestException('Sütun eşleştirme verisi geçersiz');
     }
+    const mode: ImportMode | undefined =
+      modeRaw === 'CATALOG_ONLY' || modeRaw === 'PURCHASE_ORDER' ? modeRaw : undefined;
+    if (mode === 'PURCHASE_ORDER' && !canViewPurchaseCost(user)) {
+      throw new ForbiddenException('Satın alma sipariş belgesi yükleme ve maliyet görme yetkiniz yok');
+    }
     const supplierChannel =
       supplierChannelRaw && (SUPPLIER_CHANNELS as readonly string[]).includes(supplierChannelRaw)
         ? (supplierChannelRaw as SupplierChannel)
         : undefined;
-    return this.svc.preview(file, mapping, { supplierName, supplierChannel });
+    return this.svc.preview(file, mapping, { supplierName, supplierChannel, mode });
   }
 
   @RequirePermissions('catalog.write')
   @Post('commit')
-  commit(@AuditCtx() ctx: AuditContext, @Body() body: CommitImportBodyDto) {
+  commit(@AuditCtx() ctx: AuditContext, @CurrentUser() user: AuthUser, @Body() body: CommitImportBodyDto) {
+    if (body.importMode === 'PURCHASE_ORDER' && !canViewPurchaseCost(user)) {
+      throw new ForbiddenException('Satın alma sipariş belgesi oluşturma ve maliyet kaydetme yetkiniz yok');
+    }
     return this.svc.commit(ctx, body);
   }
 
@@ -187,7 +254,7 @@ export class CatalogImportController {
     > = {};
 
     const items = (body.items ?? []).slice(0, 100);
-    const chunkSize = 4;
+    const chunkSize = 5;
     for (let i = 0; i < items.length; i += chunkSize) {
       const chunk = items.slice(i, i + chunkSize);
       await Promise.all(
@@ -200,13 +267,17 @@ export class CatalogImportController {
             brand: item.brand,
             category: item.category,
             onlyTrendyol: body.onlyTrendyol,
+            onlyAmazon: body.onlyAmazon,
+            onlyHepsiburada: body.onlyHepsiburada,
+            onlyWeb: body.onlyWeb,
             supplierChannel: body.supplierChannel,
           });
-          const existingMatch = body.onlyTrendyol
-            ? null
-            : await this.enrichment.findExistingCatalogMatch(
-                [...codes, res.barcode, res.hbSku].filter((x): x is string => Boolean(x)),
-              );
+          const existingMatch =
+            body.onlyTrendyol || body.onlyAmazon || body.onlyHepsiburada || body.onlyWeb
+              ? null
+              : await this.enrichment.findExistingCatalogMatch(
+                  [...codes, res.barcode, res.hbSku].filter((x): x is string => Boolean(x)),
+                );
           results[item.key] = {
             found: res.matchedBy !== 'NONE' || Boolean(existingMatch),
             source: existingMatch ? `Katalogda Mevcut (${existingMatch.matchedCode})` : res.source,
@@ -254,13 +325,13 @@ export class CatalogImportController {
 
   @RequirePermissions('catalog.read')
   @Get('batches')
-  listBatches() {
-    return this.svc.listBatches();
+  listBatches(@CurrentUser() user: AuthUser) {
+    return this.svc.listBatches(canViewPurchaseCost(user));
   }
 
   @RequirePermissions('catalog.read')
   @Get('batches/:id')
-  getBatch(@Param('id', ParseUUIDPipe) id: string) {
-    return this.svc.getBatch(id);
+  getBatch(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.svc.getBatch(id, canViewPurchaseCost(user));
   }
 }

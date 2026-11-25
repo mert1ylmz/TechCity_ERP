@@ -2,10 +2,13 @@ import { Type } from 'class-transformer';
 import {
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsEnum,
+  IsInt,
   IsOptional,
   IsString,
   IsUUID,
+  Min,
   MinLength,
   ValidateNested,
 } from 'class-validator';
@@ -123,6 +126,10 @@ export class PutawayDto {
   targetLocationId: string;
 
   @IsOptional()
+  @IsBoolean()
+  forceGradeMismatch?: boolean;
+
+  @IsOptional()
   @IsString()
   note?: string;
 }
@@ -165,6 +172,65 @@ export class CreateLocationDto {
 
   @IsEnum(LocationType)
   type: LocationType;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  capacity?: number;
+
+  @IsOptional()
+  @IsString()
+  targetGrade?: string;
+}
+
+export class UpdateLocationDto {
+  @IsOptional()
+  @IsString()
+  @MinLength(2)
+  code?: string;
+
+  @IsOptional()
+  @IsEnum(LocationType)
+  type?: LocationType;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  capacity?: number | null;
+
+  @IsOptional()
+  @IsString()
+  targetGrade?: string | null;
+}
+
+export class ScanPutawayUnitDto {
+  @IsUUID()
+  targetLocationId: string;
+
+  @IsString()
+  @MinLength(1)
+  barcode: string;
+
+  @IsOptional()
+  @IsBoolean()
+  forceGradeMismatch?: boolean;
+
+  @IsOptional()
+  @IsString()
+  note?: string;
+}
+
+export class UndoPutawayDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @IsUUID('4', { each: true })
+  unitIds: string[];
+
+  @IsOptional()
+  @IsString()
+  note?: string;
 }
 
 export class CreateAuthorizedVendorDto {

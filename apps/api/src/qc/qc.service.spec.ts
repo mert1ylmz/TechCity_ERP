@@ -268,9 +268,16 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
       { id: 'unit-1', erpSerial: '1000000001', status: 'SELLABLE_PENDING_PUTAWAY', locationId: 'loc-mk', qcGrade: 'B' },
     ]);
 
+    const warnRes = await svc.putawayUnits(whManager, ctx, {
+      unitIds: ['unit-1'],
+      targetLocationId: 'loc-sgl',
+    });
+    expect((warnRes as any).requiresConfirmation).toBe(true);
+
     const putRes = await svc.putawayUnits(whManager, ctx, {
       unitIds: ['unit-1'],
       targetLocationId: 'loc-sgl',
+      forceGradeMismatch: true,
     });
     expect(putRes.nextStatus).toBe('SELLABLE');
     expect(tx.unit.update).toHaveBeenCalledWith({

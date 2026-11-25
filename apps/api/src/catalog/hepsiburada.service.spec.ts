@@ -248,6 +248,20 @@ describe('hepsiburada parser', () => {
 
     expect(
       doesProductMatchQuery(
+        { name: 'Samsung Galaxy Z Flip6 512 GB 12 GB Ram (Samsung Türkiye Garantili) Gümüş', brandName: 'Samsung', source: 'Hepsiburada' },
+        'Amazfit Bip U Akıllı Saat (Amazfit Türkiye Garantili)',
+        '6972596102175',
+      ),
+    ).toBe(false);
+    expect(
+      doesProductMatchQuery(
+        { name: 'Amazfit Bip U Akıllı Saat Siyah', brandName: 'Amazfit', source: 'Hepsiburada' },
+        'Amazfit Bip U Akıllı Saat (Amazfit Türkiye Garantili)',
+        '6972596102175',
+      ),
+    ).toBe(true);
+    expect(
+      doesProductMatchQuery(
         { name: 'ROG-STRIX-1200P-GAMING Güç Kaynağı', brandName: 'ASUS', source: 'Amazon' },
         'QCY HT08 MeloBuds Pro Bluetooth 5.3 Kulaklık',
         '6957141409152',
@@ -269,6 +283,10 @@ describe('hepsiburada parser', () => {
       expect(isAllowedMarketplaceUrl(new URL('https://hepsiburada.com/urun'))).toBe(true);
       expect(isAllowedMarketplaceUrl(new URL('https://www.trendyol.com/marka/urun-p-456'))).toBe(true);
       expect(isAllowedMarketplaceUrl(new URL('https://www.amazon.com.tr/dp/B001'))).toBe(true);
+      expect(isAllowedMarketplaceUrl(new URL('https://www.amazon.com/dp/B001'))).toBe(true);
+      expect(isAllowedMarketplaceUrl(new URL('https://www.amazon.de/dp/B001'))).toBe(true);
+      expect(isAllowedMarketplaceUrl(new URL('https://www.amazon.co.uk/dp/B001'))).toBe(true);
+      expect(isAllowedMarketplaceUrl(new URL('https://www.amazon.fr/dp/B001'))).toBe(true);
       expect(isAllowedMarketplaceUrl(new URL('https://www.idefix.com/kitap'))).toBe(true);
     });
 

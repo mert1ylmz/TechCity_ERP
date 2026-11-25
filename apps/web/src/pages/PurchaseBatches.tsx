@@ -3,12 +3,15 @@ import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import type { Me } from '../App';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 import { BATCH_STAGE_TR, PurchaseBatch } from '../types';
 
 export function PurchaseBatches({ me: propMe }: { me?: Me }) {
   const qc = useQueryClient();
+  const { confirm } = useUiFeedback();
   const [busyId, setBusyId] = useState('');
   const [error, setError] = useState('');
+  const [purchaseFilter, setPurchaseFilter] = useState<'ALL' | 'PENDING' | 'PURCHASED'>('ALL');
 
   const meQ = useQuery<Me>({
     queryKey: ['me'],
@@ -26,9 +29,12 @@ export function PurchaseBatches({ me: propMe }: { me?: Me }) {
   });
 
   const handleDelete = async (b: PurchaseBatch) => {
-    const ok = window.confirm(
-      `"${b.referenceNo}" numaralı alım partisini tamamen silmek istediğinize emin misiniz?\n\nBu işlem partiye ait kalemleri ve kayıtları silecektir.`,
-    );
+    const ok = await confirm({
+      title: '⚠️ Alım Partisini Sil',
+      message: `"${b.referenceNo}" numaralı alım partisini tamamen silmek istediğinize emin misiniz?\n\nBu işlem partiye ait kalemleri ve kayıtları silecektir.`,
+      confirmLabel: 'Partiyi Sil',
+      danger: true,
+    });
     if (!ok) return;
 
     setBusyId(b.id);
@@ -60,6 +66,30 @@ export function PurchaseBatches({ me: propMe }: { me?: Me }) {
 
       {error && <div className="error">{error}</div>}
 
+      <div className="tabs" style={{ marginBottom: 14 }}>
+        <button
+          type="button"
+          className={`tab-btn ${purchaseFilter === 'ALL' ? 'active' : ''}`}
+          onClick={() => setPurchaseFilter('ALL')}
+        >
+          Tümü ({q.data?.length ?? 0})
+        </button>
+        <button
+          type="button"
+          className={`tab-btn ${purchaseFilter === 'PENDING' ? 'active' : ''}`}
+          onClick={() => setPurchaseFilter('PENDING')}
+        >
+          ⏳ Satın Alma Bekleyen (Taslak) ({q.data?.filter((b) => !(b as any).isPurchased).length ?? 0})
+        </button>
+        <button
+          type="button"
+          className={`tab-btn ${purchaseFilter === 'PURCHASED' ? 'active' : ''}`}
+          onClick={() => setPurchaseFilter('PURCHASED')}
+        >
+          ✓ Satın Alındı (Dış Kabule Hazır) ({q.data?.filter((b) => Boolean((b as any).isPurchased)).length ?? 0})
+        </button>
+      </div>
+
       <div className="card flush">
         <table>
           <thead>
@@ -74,23 +104,40 @@ export function PurchaseBatches({ me: propMe }: { me?: Me }) {
             </tr>
           </thead>
           <tbody>
-            {q.data?.map((b) => {
-              const totalExpected = b.items.reduce((s, i) => s + i.expectedQty, 0);
-              const totalPre = b.items.reduce((s, i) => s + i.receivedQty, 0);
-              const totalGoods = b.items.reduce((s, i) => s + (i.goodsReceivedQty ?? 0), 0);
-              const draftCount = b.items.filter((i) => i.variant.product.needsEnrichment || i.variant.product.status === 'DRAFT').length;
-              const stage = b.stage ?? 'IMPORTED';
+            {q.data
+              ?.filter((b) => {
+                const isPur = Boolean((b as any).isPurchased);
+                if (purchaseFilter === 'PENDING') return !isPur;
+                if (purchaseFilter === 'PURCHASED') return isPur;
+                return true;
+              })
+              .map((b) => {
+                const isPur = Boolean((b as any).isPurchased);
+                const totalExpected = b.items.filter((i: any) => !i.isCancelled).reduce((s, i) => s + i.expectedQty, 0);
+                const totalPre = b.items.filter((i: any) => !i.isCancelled).reduce((s, i) => s + i.receivedQty, 0);
+                const totalGoods = b.items.filter((i: any) => !i.isCancelled).reduce((s, i) => s + (i.goodsReceivedQty ?? 0), 0);
+                const draftCount = b.items.filter((i) => i.variant.product.needsEnrichment || i.variant.product.status === 'DRAFT').length;
+                const stage = b.stage ?? 'IMPORTED';
 
-              return (
-                <tr key={b.id}>
-                  <td>
-                    <Link to={`/alim-partileri/${b.id}`} className="code-pill">
-                      {b.referenceNo}
-                    </Link>
-                    <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
-                      {new Date(b.createdAt).toLocaleString('tr-TR')}
-                    </div>
-                  </td>
+                return (
+                  <tr key={b.id}>
+                    <td>
+                      <Link to={`/alim-partileri/${b.id}`} className="code-pill">
+                        {b.referenceNo}
+                      </Link>
+                      <div style={{ marginTop: 4 }}>
+                        {isPur ? (
+                          <span className="badge ACTIVE" style={{ fontSize: 10.5 }}>✓ Satın Alındı</span>
+                        ) : (
+                          <span className="badge DRAFT" style={{ fontSize: 10.5, background: '#fef3c7', color: '#92400e' }}>
+                            ⏳ Satın Alma Bekliyor
+                          </span>
+                        )}
+                      </div>
+                      <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>
+                        {new Date(b.createdAt).toLocaleString('tr-TR')}
+                      </div>
+                    </td>
                   <td>
                     <div style={{ fontWeight: 500 }}>{b.supplierName ?? '—'}</div>
                     {b.waybillNo && <div className="muted" style={{ fontSize: 12 }}>İrsaliye: {b.waybillNo}</div>}

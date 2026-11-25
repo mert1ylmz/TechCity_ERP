@@ -41,34 +41,6 @@ function buildPrintHtml(labels: PrintableLabel[]): string {
       const rects2 = b2.bars.map((b) => `<rect x="${b.x}" y="0" width="${b.w}" height="40" fill="#000"/>`).join('');
       const gradeHtml = l.grade ? `<span class="grade-box">${escapeHtml(l.grade.toUpperCase())}</span>` : '';
 
-      if (l.altCode) {
-        const bAlt = encodeCode128B(l.altCode);
-        const rectsAlt = bAlt.bars.map((b) => `<rect x="${b.x}" y="0" width="${b.w}" height="40" fill="#000"/>`).join('');
-        return `
-          <div class="label label-3">
-            <div class="top-row">
-              <div class="name name-compact">${escapeHtml(l.productName)}</div>
-              ${gradeHtml}
-            </div>
-            <div class="bc-row">
-              <div class="svg-wrap svg-compact"><svg viewBox="0 0 ${bAlt.totalWidth} 40" preserveAspectRatio="none">${rectsAlt}</svg></div>
-              <span class="tag tag-compact">A</span>
-            </div>
-            <div class="num num-compact">${escapeHtml(l.altCode)}</div>
-            <div class="bc-row">
-              <div class="svg-wrap svg-compact"><svg viewBox="0 0 ${b1.totalWidth} 40" preserveAspectRatio="none">${rects1}</svg></div>
-              <span class="tag tag-compact">B</span>
-            </div>
-            <div class="num num-compact">${escapeHtml(l.barcodeCode)}</div>
-            <div class="bc-row">
-              <div class="svg-wrap svg-compact"><svg viewBox="0 0 ${b2.totalWidth} 40" preserveAspectRatio="none">${rects2}</svg></div>
-              <span class="tag tag-compact">S</span>
-            </div>
-            <div class="serial serial-compact">${escapeHtml(l.erpSerial)}</div>
-          </div>
-        `;
-      }
-
       return `
         <div class="label">
           <div class="top-row">
@@ -292,11 +264,10 @@ export function LabelPrintModal({ labels, onClose }: { labels: PrintableLabel[];
                 <div
                   style={{
                     flex: 1,
-                    fontSize: l.altCode ? 7 : 8,
+                    fontSize: 8,
                     fontWeight: 700,
                     lineHeight: 1.08,
                     wordBreak: 'break-word',
-                    ...(l.altCode ? { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } : {}),
                   }}
                 >
                   {l.productName}
@@ -306,10 +277,10 @@ export function LabelPrintModal({ labels, onClose }: { labels: PrintableLabel[];
                     style={{
                       background: '#000',
                       color: '#fff',
-                      fontSize: l.altCode ? 8.5 : 10,
+                      fontSize: 10,
                       fontWeight: 800,
                       lineHeight: 1,
-                      padding: l.altCode ? '1.5px 4px' : '2px 5px',
+                      padding: '2px 5px',
                       borderRadius: 2,
                       flexShrink: 0,
                     }}
@@ -318,35 +289,22 @@ export function LabelPrintModal({ labels, onClose }: { labels: PrintableLabel[];
                   </span>
                 )}
               </div>
-              {l.altCode && (
-                <>
-                  <div style={{ width: '100%', display: 'flex', alignItems: 'center', gap: 4 }}>
-                    <div style={{ flex: 1 }}>
-                      <BarcodeSvg value={l.altCode} height="3.2mm" />
-                    </div>
-                    <span style={{ fontSize: 8.5, fontWeight: 800, width: 12 }}>A</span>
-                  </div>
-                  <div style={{ fontSize: 7.5, fontWeight: 700, fontFamily: 'monospace', lineHeight: 1 }}>
-                    {l.altCode}
-                  </div>
-                </>
-              )}
               <div style={{ width: '100%', display: 'flex', alignItems: 'center', gap: 4 }}>
                 <div style={{ flex: 1 }}>
-                  <BarcodeSvg value={l.barcodeCode || '-'} height={l.altCode ? '3.2mm' : '5mm'} />
+                  <BarcodeSvg value={l.barcodeCode || '-'} height="5mm" />
                 </div>
-                <span style={{ fontSize: l.altCode ? 8.5 : 10, fontWeight: 800, width: 12 }}>B</span>
+                <span style={{ fontSize: 10, fontWeight: 800, width: 12 }}>B</span>
               </div>
-              <div style={{ fontSize: l.altCode ? 7.2 : 8.5, fontWeight: 600, fontFamily: 'monospace', lineHeight: 1 }}>
+              <div style={{ fontSize: 8.5, fontWeight: 600, fontFamily: 'monospace', lineHeight: 1 }}>
                 {l.barcodeCode}
               </div>
               <div style={{ width: '100%', display: 'flex', alignItems: 'center', gap: 4 }}>
                 <div style={{ flex: 1 }}>
-                  <BarcodeSvg value={l.erpSerial} height={l.altCode ? '3.5mm' : '5.5mm'} />
+                  <BarcodeSvg value={l.erpSerial} height="5.5mm" />
                 </div>
-                <span style={{ fontSize: l.altCode ? 8.5 : 10, fontWeight: 800, width: 12 }}>S</span>
+                <span style={{ fontSize: 10, fontWeight: 800, width: 12 }}>S</span>
               </div>
-              <div style={{ fontSize: l.altCode ? 8.2 : 10, fontWeight: 700, fontFamily: 'monospace', letterSpacing: 0.5, lineHeight: 1 }}>
+              <div style={{ fontSize: 10, fontWeight: 700, fontFamily: 'monospace', letterSpacing: 0.5, lineHeight: 1 }}>
                 {l.erpSerial}
               </div>
             </div>
