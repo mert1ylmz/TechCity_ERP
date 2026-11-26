@@ -35,6 +35,7 @@ export const ERP_ROUTES: RouteDefinition[] = [
   { pattern: '/kalite-kontrol', title: 'Kalite Kontrol', icon: '🔬', closable: true },
   { pattern: '/teknik-servis', title: 'Teknik Servis', icon: '🛠️', closable: true },
   { pattern: '/depolar', title: 'Depolar & Raflar', icon: '🏢', closable: true },
+  { pattern: '/pazaryeri', title: 'Pazaryeri Entegrasyonu', icon: '🛒', closable: true },
   { pattern: '/yonetim', title: 'Yönetim Paneli', icon: '⚙️', closable: true },
   { pattern: '/gorevlerim', title: 'Görevlerim', icon: '✓', closable: false },
 ];

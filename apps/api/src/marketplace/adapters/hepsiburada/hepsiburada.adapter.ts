@@ -1,0 +1,538 @@
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { MarketplaceChannel } from '@prisma/client';
+import * as crypto from 'crypto';
+import { PrismaService } from '../../../prisma/prisma.service';
+import { CredentialCryptoService } from '../../core/credential-crypto.service';
+import {
+  BatchSubmissionResult,
+  ExternalAttributeDef,
+  ExternalCategoryNode,
+  ICatalogAdapter,
+  IInventoryPriceAdapter,
+  IInvoiceAdapter,
+  IMarketplaceCoreAdapter,
+  IOrderAdapter,
+  MarketplaceCapabilities,
+  NormalizedOrder,
+  RemoteStoreProduct,
+} from '../../interfaces/marketplace.interfaces';
+import { MarketplaceLogService } from '../../logging/marketplace-log.service';
+import { MarketplaceOutboxService } from '../../queues/marketplace-outbox.service';
+
+export interface HepsiburadaCredentials {
+  merchantId: string;
+  serviceKey: string;
+  userAgent?: string;
+  baseUrl?: string;
+}
+
+@Injectable()
+export class HepsiburadaAdapter
+  implements
+    IMarketplaceCoreAdapter,
+    IInventoryPriceAdapter,
+    IOrderAdapter,
+    IInvoiceAdapter,
+    ICatalogAdapter
+{
+  readonly channel = MarketplaceChannel.HEPSIBURADA;
+  private readonly defaultMpopBase = 'https://mpop.hepsiburada.com';
+  private readonly omsBase = 'https://oms-external.hepsiburada.com';
+  private readonly listingBase = 'https://listing-external.hepsiburada.com';
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cryptoSvc: CredentialCryptoService,
+    private readonly logSvc: MarketplaceLogService,
+    private readonly outbox: MarketplaceOutboxService,
+  ) {}
+
+  getCapabilities(): MarketplaceCapabilities {
+    return {
+      supportsWebhooks: false,
+      supportsBatchStockPrice: true,
+      supportsInvoiceLink: true,
+      supportsShippingLabel: false,
+      supportsReturnsApi: false,
+      supportsCatalogOfferMatch: false,
+      supportsProductCreation: false,
+    };
+  }
+
+  async validateConnection(accountId: string): Promise<{ ok: boolean; message?: string }> {
+    const creds = await this.loadCredentials(accountId);
+    const mid = encodeURIComponent(creds.merchantId);
+    const mpopBase = (creds.baseUrl || this.defaultMpopBase).replace(/\/$/, '');
+
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      `${mpopBase}/product/api/products/all-products-of-merchant/${mid}?page=0&size=1`,
+    );
+
+    if (res.ok) {
+      const total =
+        typeof res.data?.totalElements === 'number'
+          ? res.data.totalElements
+          : Array.isArray(res.data?.data)
+            ? res.data.data.length
+            : 0;
+      return {
+        ok: true,
+        message: `Hepsiburada MPOP bağlantısı doğrulandı (ürün sayısı: ${total}).`,
+      };
+    }
+
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        message: `Hepsiburada kimlik doğrulaması reddedildi (HTTP ${res.status}). merchantId/serviceKey/User-Agent kontrol edin.`,
+      };
+    }
+
+    return {
+      ok: false,
+      message: res.errorMessage || `Hepsiburada bağlantı hatası (HTTP ${res.status ?? 'NETWORK'})`,
+    };
+  }
+
+  async fetchStoreProducts(
+    accountId: string,
+    params: { page?: number; size?: number },
+  ): Promise<{ products: RemoteStoreProduct[]; totalCount?: number }> {
+    const creds = await this.loadCredentials(accountId);
+    const mid = encodeURIComponent(creds.merchantId);
+    const mpopBase = (creds.baseUrl || this.defaultMpopBase).replace(/\/$/, '');
+    const page = Math.max(0, params.page ?? 0);
+    const size = Math.min(Math.max(params.size ?? 20, 1), 100);
+
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      `${mpopBase}/product/api/products/all-products-of-merchant/${mid}?page=${page}&size=${size}`,
+    );
+
+    if (!res.ok) {
+      throw new BadRequestException(
+        res.errorMessage || `Hepsiburada ürün listesi alınamadı (HTTP ${res.status ?? 'NETWORK'}).`,
+      );
+    }
+
+    const rawList = Array.isArray(res.data?.data)
+      ? res.data.data
+      : Array.isArray(res.data?.content)
+        ? res.data.content
+        : Array.isArray(res.data)
+          ? (res.data as unknown[])
+          : [];
+
+    const products: RemoteStoreProduct[] = rawList.map((entry) => {
+      const item = (entry ?? {}) as Record<string, unknown>;
+      const baseAttrs = Array.isArray(item.baseAttributes) ? item.baseAttributes : [];
+      const stockAttr = baseAttrs.find(
+        (a) => a && typeof a === 'object' && String((a as Record<string, unknown>).name).toLowerCase() === 'stock',
+      ) as Record<string, unknown> | undefined;
+      const parseNum = (v: unknown): number | undefined => {
+        if (typeof v === 'number') return Number.isFinite(v) ? v : undefined;
+        if (typeof v === 'string' && v.trim()) {
+          const norm = v.includes(',') ? v.replace(/\./g, '').replace(',', '.') : v;
+          const n = Number(norm);
+          return Number.isFinite(n) ? n : undefined;
+        }
+        return undefined;
+      };
+      return {
+        externalProductId: typeof item.hbSku === 'string' ? item.hbSku : undefined,
+        stockCode: typeof item.merchantSku === 'string' ? item.merchantSku : undefined,
+        barcode: typeof item.barcode === 'string' ? item.barcode : undefined,
+        title:
+          typeof item.productName === 'string'
+            ? item.productName
+            : typeof item.title === 'string'
+              ? item.title
+              : '(İsimsiz Ürün)',
+        salePrice: parseNum(item.price),
+        quantity: parseNum(item.availableStock ?? item.quantity ?? stockAttr?.value) ?? 0,
+        status:
+          typeof item.productStatus === 'string'
+            ? item.productStatus
+            : typeof item.status === 'string'
+              ? item.status
+              : undefined,
+        raw: item,
+      };
+    });
+
+    const totalCount =
+      typeof res.data?.totalElements === 'number' ? res.data.totalElements : products.length;
+
+    return { products, totalCount };
+  }
+
+  async fetchOrders(
+    accountId: string,
+    params: { updatedAfter?: Date; page?: number; size?: number; status?: string },
+  ): Promise<{ orders: NormalizedOrder[]; totalCount?: number }> {
+    const creds = await this.loadCredentials(accountId);
+    const mid = encodeURIComponent(creds.merchantId);
+    const size = Math.min(Math.max(params.size ?? 20, 1), 100);
+    const offset = Math.max(0, params.page ?? 0) * size;
+
+    let res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      `${this.omsBase}/packages/merchantid/${mid}?offset=${offset}&limit=${size}`,
+    );
+    if (!res.ok && res.status === 404) {
+      res = await this.requestJson<Record<string, unknown>>(
+        accountId,
+        'GET',
+        `${this.omsBase}/orders/merchantid/${mid}?offset=${offset}&limit=${size}`,
+      );
+    }
+
+    if (!res.ok) {
+      throw new BadRequestException(
+        res.errorMessage || `Hepsiburada sipariş listesi alınamadı (HTTP ${res.status ?? 'NETWORK'}).`,
+      );
+    }
+
+    const rawList = Array.isArray(res.data)
+      ? (res.data as unknown[])
+      : Array.isArray(res.data?.items)
+        ? res.data.items
+        : Array.isArray(res.data?.content)
+          ? res.data.content
+          : [];
+
+    const orders: NormalizedOrder[] = rawList.map((entry) => {
+      const pkg = (entry ?? {}) as Record<string, unknown>;
+      const rawItems = Array.isArray(pkg.items) ? pkg.items : [];
+      const firstItem = (rawItems[0] ?? {}) as Record<string, unknown>;
+      return {
+        externalOrderId: String(pkg.orderNumber ?? firstItem.orderNumber ?? pkg.packageNumber ?? pkg.id ?? ''),
+        externalOrderNumber: pkg.orderNumber != null ? String(pkg.orderNumber) : undefined,
+        externalPackageId: pkg.packageNumber != null ? String(pkg.packageNumber) : pkg.id != null ? String(pkg.id) : undefined,
+        status: String(pkg.status ?? 'UNKNOWN'),
+        totalAmount: Number(pkg.totalPrice ?? firstItem.totalPrice) || undefined,
+        orderedAt: typeof pkg.orderDate === 'string' ? new Date(pkg.orderDate) : undefined,
+        items: rawItems.map((line) => {
+          const l = (line ?? {}) as Record<string, unknown>;
+          return {
+            externalLineId: l.id != null ? String(l.id) : undefined,
+            stockCode: typeof l.merchantSku === 'string' ? l.merchantSku : undefined,
+            barcode: typeof l.hbSku === 'string' ? l.hbSku : undefined,
+            productName: typeof l.productName === 'string' ? l.productName : undefined,
+            quantity: Number(l.quantity) || 1,
+            unitPrice: Number(l.unitPrice ?? l.price) || undefined,
+          };
+        }),
+        raw: pkg,
+      };
+    });
+
+    return { orders, totalCount: orders.length };
+  }
+
+  async pushStockBatch(
+    accountId: string,
+    items: Array<{ externalSku: string; barcode: string; quantity: number }>,
+    idempotencyKey: string,
+  ): Promise<BatchSubmissionResult> {
+    if (items.length === 0) {
+      throw new BadRequestException('Stok güncelleme listesi boş olamaz.');
+    }
+    const creds = await this.loadCredentials(accountId);
+    const mid = encodeURIComponent(creds.merchantId);
+    const { job } = await this.outbox.enqueue({
+      accountId,
+      jobType: 'HB_STOCK_UPDATE',
+      priority: 1,
+      idempotencyKey,
+      payloadSummary: { count: items.length, skus: items.slice(0, 10).map((i) => i.externalSku) },
+    });
+
+    const listings = items.map((item) => ({
+      merchantSku: item.externalSku,
+      availableStock: Math.max(0, Math.floor(item.quantity)),
+    }));
+
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'POST',
+      `${this.listingBase}/listings/merchantid/${mid}/inventory-uploads`,
+      listings,
+      job.id,
+    );
+
+    if (!res.ok) {
+      const nonRetryable = res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429;
+      await this.outbox.recordFailure(job.id, res.errorMessage || `HTTP ${res.status}`, { nonRetryable });
+      return { syncJobId: job.id, externalBatchId: '', submittedCount: items.length, status: 'FAILED' };
+    }
+
+    const uploadId = String(res.data?.id ?? '');
+    await this.outbox.markSubmitted(job.id, uploadId);
+    return { syncJobId: job.id, externalBatchId: uploadId, submittedCount: items.length, status: 'SUBMITTED' };
+  }
+
+  async pushPriceBatch(
+    accountId: string,
+    items: Array<{
+      externalSku: string;
+      barcode: string;
+      salePrice: number;
+      listPrice?: number;
+      currency: 'TRY';
+    }>,
+    idempotencyKey: string,
+  ): Promise<BatchSubmissionResult> {
+    if (items.length === 0) {
+      throw new BadRequestException('Fiyat güncelleme listesi boş olamaz.');
+    }
+    const creds = await this.loadCredentials(accountId);
+    const mid = encodeURIComponent(creds.merchantId);
+    const { job } = await this.outbox.enqueue({
+      accountId,
+      jobType: 'HB_PRICE_UPDATE',
+      priority: 5,
+      idempotencyKey,
+      payloadSummary: { count: items.length, skus: items.slice(0, 10).map((i) => i.externalSku) },
+    });
+
+    const listings = items.map((item) => ({
+      merchantSku: item.externalSku,
+      price: Number(item.salePrice.toFixed(2)),
+    }));
+
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'POST',
+      `${this.listingBase}/listings/merchantid/${mid}/inventory-uploads`,
+      listings,
+      job.id,
+    );
+
+    if (!res.ok) {
+      const nonRetryable = res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429;
+      await this.outbox.recordFailure(job.id, res.errorMessage || `HTTP ${res.status}`, { nonRetryable });
+      return { syncJobId: job.id, externalBatchId: '', submittedCount: items.length, status: 'FAILED' };
+    }
+
+    const uploadId = String(res.data?.id ?? '');
+    await this.outbox.markSubmitted(job.id, uploadId);
+    return { syncJobId: job.id, externalBatchId: uploadId, submittedCount: items.length, status: 'SUBMITTED' };
+  }
+
+  async getBatchStatus(accountId: string, externalBatchId: string) {
+    const creds = await this.loadCredentials(accountId);
+    const mid = encodeURIComponent(creds.merchantId);
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      `${this.listingBase}/listings/merchantid/${mid}/inventory-uploads/id/${encodeURIComponent(externalBatchId)}`,
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Hepsiburada batch durumu sorgulanamadı.');
+    }
+    const rawStatus = String(res.data?.status ?? 'IN_PROGRESS').toUpperCase();
+    const status: 'IN_PROGRESS' | 'COMPLETED' | 'FAILED' =
+      rawStatus.includes('FAIL') || rawStatus.includes('ERROR')
+        ? 'FAILED'
+        : rawStatus.includes('DONE') || rawStatus.includes('PROCESSED') || rawStatus.includes('COMPLET')
+          ? 'COMPLETED'
+          : 'IN_PROGRESS';
+    return { status, itemResults: [] };
+  }
+
+  async sendInvoiceLink(
+    accountId: string,
+    payload: {
+      externalOrderId: string;
+      externalPackageId?: string;
+      invoiceNumber: string;
+      invoiceUrl: string;
+      invoiceDate: Date;
+    },
+  ): Promise<void> {
+    const creds = await this.loadCredentials(accountId);
+    const mid = encodeURIComponent(creds.merchantId);
+    const pkgNo = encodeURIComponent(payload.externalPackageId || payload.externalOrderId);
+    const res = await this.requestJson(
+      accountId,
+      'PUT',
+      `${this.omsBase}/packages/merchantid/${mid}/packagenumber/${pkgNo}/invoice`,
+      {
+        invoiceLink: payload.invoiceUrl,
+        invoiceNumber: payload.invoiceNumber,
+      },
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Hepsiburada fatura linki gönderilemedi.');
+    }
+  }
+
+  async getCategories(accountId: string): Promise<ExternalCategoryNode[]> {
+    const creds = await this.loadCredentials(accountId);
+    const mpopBase = (creds.baseUrl || this.defaultMpopBase).replace(/\/$/, '');
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      `${mpopBase}/product/api/categories/get-all-categories?leaf=true&status=ACTIVE&available=true&page=0&size=200`,
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Hepsiburada kategori listesi alınamadı.');
+    }
+    const rawCats = Array.isArray(res.data?.data) ? res.data.data : [];
+    return rawCats.map((entry) => {
+      const c = (entry ?? {}) as Record<string, unknown>;
+      const paths = Array.isArray(c.paths) ? c.paths.join(' > ') : undefined;
+      return {
+        externalCategoryId: String(c.categoryId ?? ''),
+        name: paths || String(c.displayName ?? c.name ?? ''),
+        parentId: c.parentCategoryId != null ? String(c.parentCategoryId) : undefined,
+      };
+    });
+  }
+
+  async getCategoryAttributes(
+    accountId: string,
+    externalCategoryId: string,
+  ): Promise<ExternalAttributeDef[]> {
+    const creds = await this.loadCredentials(accountId);
+    const mpopBase = (creds.baseUrl || this.defaultMpopBase).replace(/\/$/, '');
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      `${mpopBase}/product/api/categories/${encodeURIComponent(externalCategoryId)}/attributes`,
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Hepsiburada kategori özellikleri alınamadı.');
+    }
+    const dataObj = (res.data?.data ?? res.data ?? {}) as Record<string, unknown>;
+    const baseAttrs = Array.isArray(dataObj.baseAttributes) ? dataObj.baseAttributes : [];
+    const attrs = Array.isArray(dataObj.attributes) ? dataObj.attributes : [];
+    return [...baseAttrs, ...attrs].map((entry) => {
+      const a = (entry ?? {}) as Record<string, unknown>;
+      return {
+        externalAttributeId: String(a.id ?? a.name ?? ''),
+        name: String(a.name ?? ''),
+        isRequired: Boolean(a.mandatory ?? false),
+        allowCustomValue: true,
+      };
+    });
+  }
+
+  private async loadCredentials(accountId: string): Promise<HepsiburadaCredentials> {
+    const account = await this.prisma.marketplaceAccount.findUnique({ where: { id: accountId } });
+    if (!account) {
+      throw new NotFoundException(`Pazaryeri hesabı bulunamadı: ${accountId}`);
+    }
+    const creds = this.cryptoSvc.decrypt<HepsiburadaCredentials>(account.credentialsEncrypted);
+    if (!creds.merchantId || !creds.serviceKey) {
+      throw new BadRequestException('Hepsiburada hesabı için merchantId/serviceKey eksik.');
+    }
+    return creds;
+  }
+
+  private async requestJson<T>(
+    accountId: string,
+    method: 'GET' | 'POST' | 'PUT',
+    url: string,
+    body?: unknown,
+    syncJobId?: string,
+  ): Promise<{ ok: boolean; status?: number; data?: T; errorMessage?: string }> {
+    const creds = await this.loadCredentials(accountId);
+    const correlationId = crypto.randomUUID();
+    const token = Buffer.from(`${creds.merchantId}:${creds.serviceKey}`).toString('base64');
+    const headers: Record<string, string> = {
+      Authorization: `Basic ${token}`,
+      'User-Agent': (creds.userAgent || `${creds.merchantId} - TechCity_ERP`).trim(),
+      Accept: 'application/json',
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    };
+
+    const startedAt = Date.now();
+    let httpStatus: number | undefined;
+    let parsedBody: unknown;
+    let errorCategory: string | undefined;
+
+    try {
+      const response = await fetch(url, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(15_000),
+      });
+      httpStatus = response.status;
+      const text = await response.text();
+      try {
+        parsedBody = text ? JSON.parse(text) : null;
+      } catch {
+        parsedBody = { rawText: text.slice(0, 1000) };
+      }
+
+      if (!response.ok) {
+        errorCategory =
+          httpStatus === 401 || httpStatus === 403
+            ? 'AUTH'
+            : httpStatus === 429
+              ? 'RATE_LIMIT'
+              : httpStatus >= 500
+                ? 'UPSTREAM_5XX'
+                : 'VALIDATION_4XX';
+      }
+
+      await this.safeLog({
+        accountId,
+        syncJobId,
+        correlationId,
+        channel: MarketplaceChannel.HEPSIBURADA,
+        method,
+        endpoint: url.replace(/^https?:\/\/[^/]+/, ''),
+        httpStatus,
+        requestHeaders: headers,
+        requestBody: body,
+        responseBody: parsedBody,
+        latencyMs: Date.now() - startedAt,
+        errorCategory,
+      });
+
+      if (!response.ok) {
+        const obj = (parsedBody && typeof parsedBody === 'object' ? parsedBody : {}) as Record<string, unknown>;
+        const msg =
+          (typeof obj.message === 'string' && obj.message) ||
+          (typeof obj.error === 'string' && obj.error) ||
+          `HTTP ${httpStatus}`;
+        return { ok: false, status: httpStatus, data: parsedBody as T, errorMessage: msg };
+      }
+
+      return { ok: true, status: httpStatus, data: parsedBody as T };
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : 'Hepsiburada ağ hatası';
+      await this.safeLog({
+        accountId,
+        syncJobId,
+        correlationId,
+        channel: MarketplaceChannel.HEPSIBURADA,
+        method,
+        endpoint: url.replace(/^https?:\/\/[^/]+/, ''),
+        httpStatus,
+        requestHeaders: headers,
+        requestBody: body,
+        responseBody: { error: errorMessage },
+        latencyMs: Date.now() - startedAt,
+        errorCategory: 'NETWORK',
+      });
+      return { ok: false, status: httpStatus, errorMessage };
+    }
+  }
+
+  private async safeLog(input: Parameters<MarketplaceLogService['record']>[0]): Promise<void> {
+    try {
+      await this.logSvc.record(input);
+    } catch {
+      // ignore logging error
+    }
+  }
+}

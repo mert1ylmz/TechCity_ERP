@@ -13,6 +13,7 @@ import { QcModule } from './qc/qc.module';
 import { WorkflowModule } from './workflow/workflow.module';
 import { AdminModule } from './admin/admin.module';
 import { DocumentsModule } from './documents/documents.module';
+import { MarketplaceModule } from './marketplace/marketplace.module';
 import { HealthController } from './health.controller';
 
 @Module({
@@ -28,6 +29,7 @@ import { HealthController } from './health.controller';
     WorkflowModule,
     AdminModule,
     DocumentsModule,
+    MarketplaceModule,
   ],
   controllers: [HealthController],
   providers: [

@@ -280,34 +280,43 @@ Bir `MarketplaceListing` ya tekil bir `Variant`'a ya da bir `ProductEquivalenceG
    ```
    *(Opsiyonel: kanal bazlı maksimum tavan `maxPublishQty` veya yüzde paylaştırma kuralı uygulanabilir.)*
 
-### 4.3 Overselling Koruması ve Atomik Rezervasyon
+### 4.3 Overselling Koruması, Atomik Rezervasyon ve Dayanıklılık Kuralları
 
-Aynı stok havuzu birden fazla pazaryerine açıkken eşzamanlı siparişlerde fazla satışı (overselling) önlemek için:
+Aynı stok havuzu birden fazla pazaryerine açıkken eşzamanlı siparişlerde fazla satışı (overselling) ve depo kilitlenmelerini önlemek için:
 
 1. **Veritabanı Kilidi:** Sipariş ERP'ye düştüğünde PostgreSQL transaction içinde `SELECT ... FROM "Unit" ... FOR UPDATE SKIP LOCKED` ile uygun fiziksel `Unit` kayıtları kilitlenir.
 2. **Tahsis Sırası (`allocationStrategy`):** `ProductEquivalenceGroup` kullanılıyorsa mevcut `allocationStrategy` kuralına uyulur:
    - `FIFO`: En eski girişli (`createdAt ASC`) `Unit` seçilir.
    - `PRIORITY_THEN_FIFO`: Önce `Variant.equivalencePriority ASC`, eşitlikte `createdAt ASC` seçilir.
-3. **Durum Geçişi & Olay Tetikleme:**
+3. **Durum Geçişi & Latest-State Pull (Sırasız Retry Koruması):**
    - Seçilen `Unit` kayıtları `SELLABLE` → `RESERVED` durumuna geçer ve `OrderUnitAllocation` kaydı oluşturulur.
    - `Order` transaction'ı commit olduktan sonra `stock.changed` domain event'i yayınlanır.
-   - İlgili varyant veya eşdeğerlik grubunun yayında olduğu **diğer tüm aktif kanallara** kısa debounce (ör. 1–2 sn içinde biriken değişimleri tek batch'te toplama) ile stok güncelleme işi kuyruğa atılır.
-4. **Yetersiz Stok Durumu:** Aynı anda iki kanaldan gelen son adet siparişlerden biri fiziksel `Unit` bulamazsa `MarketplaceOrder` kaydı `STOCK_SHORTAGE` uyarı durumuna alınır, kritik bildirim üretilir ve operasyon ekibine düşer.
+   - **Kritik Kural (Latest-State Pull & Job Deduplication):** Kuyruk işine sabit `qty` anlık görüntüsü yazılmaz. Worker işi yürüttüğü **o anda** PostgreSQL'den güncel `publishableQty` değerini yeniden hesaplar, `listingId` bazında tek aktif stok işi (job deduplication) uygular ve monotonik `stockVersion` ile sırasız/eski retry'ların güncel stoğu ezmesini engeller.
+4. **Çift Listeleme Engeli (`Variant` vs. `ProductEquivalenceGroup`):**
+   - Aynı `MarketplaceAccount` üzerinde bir `Variant` ile onun bağlı olduğu `ProductEquivalenceGroup` aynı anda `isEnabled = true` olamaz (servis doğrulaması + DB kısıtı).
+   - Grup birleştirme (`MERGED`) veya varyant ayırma işlemlerinde otomatik `stock.changed` tetiklenir ve etkilenen listelemeler için operasyon uyarısı üretilir.
+5. **Depoda Seri Takası (Picker Swap):**
+   - Sipariş anında atanan `Unit` rafta hasarlı çıkarsa veya bulunamazsa, depocu `PICKED` aşamasında aynı `Variant` / `ProductEquivalenceGroup` ve `allowedGrades` şartını sağlayan başka bir `SELLABLE` `erpSerial` okuttuğunda sistem atomik olarak `OrderUnitAllocation` kaydını yeni seriyle takas eder; eski `Unit`'i "sayım farkı / inceleme" durumuna alır.
+6. **İptal / Kısmi İptal Çözülmesi (Zombi Rezervasyon Koruması):**
+   - Kargo çıkışı öncesinde tam veya kısmi iptal geldiğinde, iptal edilen satıra ait `OrderUnitAllocation` kaydı otomatik çözülür (`Unit`: `RESERVED` → `SELLABLE`) ve diğer tüm kanallara `stock.changed` tetiklenir.
+7. **Yetersiz Stok Durumu:** Aynı anda iki kanaldan gelen son adet siparişlerden biri fiziksel `Unit` bulamazsa `MarketplaceOrder` kaydı `STOCK_SHORTAGE` uyarı durumuna alınır, kritik bildirim üretilir ve operasyon ekibine düşer.
 
 ### 4.4 Depo & Sevkiyat Yaşam Döngüsü
 
 ```text
 Sipariş Alındı (RESERVED)
-   │  El terminali / ERP Seri Okutma
+   │  El terminali / ERP Seri Okutma (Gerekirse Picker Swap)
    ▼
 Toplama Tamamlandı (PICKED)
-   │  Kargo Etiketi Basımı (ZPL/PDF) + E-Fatura Kesimi
+   │  Kargo Etiketi Basımı (ZPL/PDF) — E-Fatura'dan bağımsız
    ▼
-Paketleme Tamamlandı (PACKED)
-   │  Kargo Teslimi + Pazaryerine Takip No & Fatura Linki Bildirimi
+Paketleme Tamamlandı (PACKED) ──▶ [Asenkron Kuyruk] E-Fatura / E-Arşiv Kesimi & Link Bildirimi
+   │  Kargo Teslimi + Pazaryerine Takip No Bildirimi
    ▼
 Satış Tamamlandı (SOLD) + StockMovement Kaydı
 ```
+
+> **Sevkiyat – E-Fatura Ayrışması:** GİB veya e-Fatura entegratöründe yaşanabilecek geçici yavaşlamaların depo çıkışını durdurmaması için fiziksel paketleme ve kargo etiketi basımı **asla e-Fatura API'sine senkron bloklanmaz**. E-Fatura kesimi ve pazaryerine fatura linki gönderimi ayrı asenkron kuyrukta (`mp:{channel}:post-order`) retry ile yürütülür; gecikenler **"Fatura Bekleyen Sevkiyatlar"** ekranında izlenir.
 
 ### 4.5 Ürün Yayınlama Modları ve Tek Ekranlık "Pazaryerine Gönder" Akışı
 
@@ -358,14 +367,15 @@ Mevcut [schema.prisma](file:///Users/mert/Projects/TechCity_ERP/apps/api/prisma/
 | Model | Amacı ve Temel Alanları |
 |---|---|
 | `MarketplaceAccount` | Kanal (`SupplierChannel` / `MarketplaceChannel`), mağaza adı, `isActive`, AES-256-GCM şifreli `credentialsEncrypted`, webhook secret, varsayılan `safetyStock` ve fiyat kuralları. Çoklu mağaza desteği baştan sağlanır. |
-| `MarketplaceListing` | `accountId`, `variantId?`, `equivalenceGroupId?`, `publishMode` (`CATALOG_MATCH \| NEW_CATALOG`), `externalProductId`, `externalSku`, `externalBarcode`, `listingStatus` (`DRAFT \| PENDING_APPROVAL \| ACTIVE \| PAUSED \| REJECTED`), `isEnabled` (opt-in bayrağı), `allowedGrades` (`QcGrade[]`), `safetyStock`, `priceRuleJson`, `minAllowedPrice`, `lastSyncedStock`, `lastSyncedPrice`, `lastSyncedAt`. |
+| `MarketplaceListing` | `accountId`, `variantId?`, `equivalenceGroupId?`, `publishMode` (`CATALOG_MATCH \| NEW_CATALOG`), `externalProductId`, `externalSku`, `externalBarcode`, `listingStatus` (`DRAFT \| PENDING_APPROVAL \| ACTIVE \| PAUSED \| REJECTED`), `isEnabled` (opt-in bayrağı), `allowedGrades` (`QcGrade[]`), `safetyStock`, `stockVersion` (monotonik sayaç), `priceRuleJson`, `minAllowedPrice`, `lastSyncedStock`, `lastSyncedPrice`, `lastSyncedAt`. |
 | `MarketplaceCategoryMapping` | ERP `Category.id` ↔ `channel` + `externalCategoryId` + `externalCategoryPath`. |
 | `MarketplaceBrandMapping` | ERP `Brand.id` ↔ `channel` + `externalBrandId`. |
 | `MarketplaceAttributeMapping` | `categoryMappingId`, ERP `Variant.attributes` anahtarı ↔ `externalAttributeId`, zorunluluk (`isRequired`), değer eşleştirme tablosu (`valueMapJson`). |
-| `MarketplaceOrder` | `accountId`, `externalOrderId`, `externalOrderNumber`, `externalPackageId`, `status` (`NEW \| RESERVED \| PICKING \| PACKED \| SHIPPED \| DELIVERED \| CANCELLED \| STOCK_SHORTAGE`), müşteri teslimat özeti (maskelenebilir), toplam tutar, `orderedAt`, `cargoDeadlineAt`. |
-| `MarketplaceOrderItem` | `orderId`, `listingId?`, `variantId?`, `externalLineId`, `externalSku`, `quantity`, `unitPrice`, `vatRate`, `discountAmount`. |
-| `OrderUnitAllocation` | `orderItemId`, `unitId` (benzersiz aktif tahsis), `allocatedAt`, `pickedAt`, `packedAt`, `shippedAt`. Sipariş satırını fiziksel `Unit.erpSerial` ile bağlar. |
-| `MarketplaceShipment` | `orderId`, `carrierCode`, `carrierName`, `trackingNumber`, `labelStorageKey` (MinIO), `labelFormat` (`PDF \| ZPL`), `notifiedAt`, `status`. |
+| `MarketplaceOrder` | `accountId`, `externalOrderId`, `externalOrderNumber`, `status` (`NEW \| RESERVED \| PICKING \| PACKED \| SHIPPED \| DELIVERED \| CANCELLED \| PARTIAL_CANCELLED \| STOCK_SHORTAGE`), müşteri teslimat özeti (maskelenebilir), toplam tutar, `orderedAt`, `cargoDeadlineAt`. |
+| `MarketplacePackage` | `orderId` (1-N ilişki; bölünmüş paket ve kısmi iptal desteği), `externalPackageId`, `packageStatus`, `cargoDeadlineAt`. |
+| `MarketplaceOrderItem` | `orderId`, `packageId?`, `listingId?`, `variantId?`, `externalLineId`, `externalSku`, `quantity`, `cancelledQty`, `unitPrice`, `vatRate`, `discountAmount`. |
+| `OrderUnitAllocation` | `orderItemId`, `unitId` (benzersiz aktif tahsis), `allocatedAt`, `pickedAt`, `packedAt`, `shippedAt`, `releasedAt?`. Sipariş satırını fiziksel `Unit.erpSerial` ile bağlar (Picker Swap ile güncellenebilir). |
+| `MarketplaceShipment` | `packageId`, `orderId`, `carrierCode`, `carrierName`, `trackingNumber`, `labelStorageKey` (MinIO), `labelFormat` (`PDF \| ZPL`), `notifiedAt`, `status`. |
 | `MarketplaceInvoice` | `orderId`, `invoiceType` (`E_ARSIV \| E_FATURA`), `invoiceNumber`, `ettn`, `pdfStorageKey` (MinIO), `publicUrl`, `sentToMarketplaceAt`, `status`. |
 | `MarketplaceReturn` & `MarketplaceReturnItem` | `accountId`, `orderId?`, `externalClaimId`, `claimStatus`, `reasonCode`, `reasonText`, `decision` (`PENDING \| APPROVED \| REJECTED`), fiziksel kabul sonrası ilişkili `unitId` (`Unit.status = RETURN_QUARANTINE`) ve `QcInspection` bağlantısı. |
 | `MarketplaceSyncJob` | `accountId`, `jobType`, `direction` (`OUTBOUND \| INBOUND`), `idempotencyKey` (unique), `externalBatchId`, `status` (`QUEUED \| SUBMITTED \| COMPLETED \| PARTIAL \| FAILED \| DLQ`), `payloadSummary`, `errorSummary`, `retryCount`. |
@@ -375,26 +385,28 @@ Mevcut [schema.prisma](file:///Users/mert/Projects/TechCity_ERP/apps/api/prisma/
 
 ## 7. Altyapı, Kuyruk, Medya ve Gözlemlenebilirlik
 
-### 7.1 Kuyruk ve Worker Mimarisi (BullMQ + Redis 7)
+### 7.1 Kuyruk, Worker ve Dayanıklılık Mimarisi (BullMQ + Redis 7 + Transactional Outbox)
 
 Mevcut [docker-compose.yml](file:///Users/mert/Projects/TechCity_ERP/docker-compose.yml) içindeki **Redis 7** servisi üzerinde **BullMQ** çalıştırılır:
 
-- **Kanal Bazlı İzole Kuyruklar:** Bir kanaldaki yavaşlık veya API kesintisi diğer kanalları kilitlemez:
-  - `mp:{channel}:stock` (yüksek öncelikli, debounce + batching)
-  - `mp:{channel}:price`
+- **Transactional Outbox & Redis Persistence:** İşlerin dayanıklı (durable) kaynağı Redis değil PostgreSQL `MarketplaceSyncJob` tablosudur (Transactional Outbox). Redis'te `appendonly yes` (AOF) açılır; buna rağmen Redis sıfırlansa bile DB'de `QUEUED` durumunda kalan işler outbox tarayıcısı tarafından otomatik olarak tekrar kuyruğa beslenir.
+- **Kanal Bazlı İzole Kuyruklar ve İş Önceliği:** Bir kanaldaki yavaşlık veya API kesintisi diğer kanalları kilitlemez; yüksek öncelikli stok düşümleri her zaman toplu işlemlerin önüne geçer:
+  - `mp:{channel}:stock` (Öncelik 1 — sipariş kaynaklı stok düşümü, debounce + latest-state pull)
   - `mp:{channel}:orders` (webhook + fallback polling)
-  - `mp:{channel}:catalog` (daha düşük öncelikli, ağır batch işleri)
-  - `mp:{channel}:post-order` (etiket, kargo bildirimi, fatura linki, iade)
+  - `mp:{channel}:post-order` (etiket, kargo bildirimi, asenkron e-Fatura linki, iade)
+  - `mp:{channel}:price` (Öncelik 5)
+  - `mp:{channel}:catalog` (Öncelik 10 — ağır toplu ürün açma/güncelleme işleri)
   - `mp:dlq` (Dead-Letter Queue — tüm denemeler tükendiğinde)
+- **Overlapping Polling & Günlük Mutabakat (Reconciliation):** Kaçan webhook'lara karşı her 5–10 dakikada bir `now - 30 dk` geriye örtüşen güvenlik polling'i çalıştırılır. Ayrıca günde 1 kez **Otomatik Mutabakat (Reconciliation) Job'ı** aktif listelemelerin stok/fiyat ve açık sipariş durumlarını ERP ile karşılaştırıp sapma (drift) varsa düzeltir veya alarm üretir.
 - **Rate Limiting:** Her kanal için BullMQ limiter ve adapter token-bucket yapılandırması (429 yanıtında `Retry-After` başlığına saygı).
 - **Retry Politikası:** Ağ/5xx/429 hatalarında exponential backoff + jitter; 4xx doğrulama/şema hatalarında anında başarısızlığa düşüp kullanıcı aksiyonu bekleme (gereksiz retry yapılmaz).
 - **Idempotency:** Giden işlerde deterministik `idempotencyKey`, gelen webhook/siparişlerde `(accountId, externalOrderId, eventType)` benzersizlik kontrolü.
 
 ### 7.2 Görsel ve Fatura PDF Yayınlama (MinIO + Public HTTPS)
 
-- Pazaryerleri ürün görselleri ve fatura linkleri için dışarıdan doğrudan indirilebilir **public HTTPS URL** ister.
+- Pazaryerleri ürün görselleri ve fatura linkleri için dışarıdan doğrudan indirilebilir **kalıcı public HTTPS URL** ister; süresi dolan (expiring signed) URL'ler zamanla kırıldığı için kullanılmaz.
 - Mevcut **MinIO** (S3 uyumlu) altyapısı ürün görselleri, kargo etiketleri ve fatura PDF'leri için saklama katmanı olarak kullanılır.
-- Dış dünyaya yalnızca herkese açık olması gereken asset'ler (ürün görselleri ve imzalı/token'lı fatura PDF uç noktaları) bir reverse proxy / CDN katmanı üzerinden HTTPS ile sunulur; dahili depo belgeleri kapalı kalır.
+- Ürün görselleri için kalıcı public HTTPS uç noktası (reverse proxy / CDN / public bucket), fatura PDF'leri için ise süresi dolmayan ancak tahmin edilemez (unguessable) token'lı HTTPS endpoint veya pazaryerinin doğrudan fatura yükleme API'si kullanılır; dahili depo belgeleri dış erişime kapalı kalır.
 
 ### 7.3 Güvenlik, Maskeleme ve RBAC
 
@@ -491,3 +503,19 @@ Mevcut [docker-compose.yml](file:///Users/mert/Projects/TechCity_ERP/docker-comp
 - Tüm giden/gelen pazaryeri API çağrıları `MarketplaceApiLog` altında maskeli ve `correlationId` ile izlenir.
 - Hiçbir senkron hatası sessizce kaybolmaz; başarısız işler retry sonrası DLQ'da görünür ve tek tıkla yeniden çalıştırılabilir.
 - Yeni bir pazaryeri (örn. ÇiçekSepeti, Pazarama, Shopify) mevcut çekirdek OMS/stok motoruna dokunulmadan yeni bir adapter paketi olarak eklenebilir.
+
+---
+
+## 10. Onay Bekleyen Kararlar
+
+Aşağıdaki operasyonel ve güvenlik kuralları, yanlış ürün/fiyat/stok/kalite satışını önlemek amacıyla tasarlanmış olup geliştirme veya canlıya geçiş öncesinde yönetim ve operasyon ekibinin netleştirmesi için **"Onay Bekliyor"** statüsünde tutulmaktadır.
+
+| Kod | Karar Başlığı | Karar Sorusu / Kapsam | Önerilen Yaklaşım | Durum |
+|---|---|---|---|---|
+| **K-01** | **Yayınlama Ön Koşulu & İnsan Onayı** | `ProductBarcode.verified = true`, `Product.status = ACTIVE`, `intelReviewPending = false`, `pixaReviewPending = false` şartları sağlanmadan yayına alma bloklansın mı? Mod A'da pazaryeri kartı (görsel + başlık + varyant) ERP kartıyla yan yana onaylatılsın mı? | Zorunlu blokaj uygulansın; onaylayan kullanıcı `AuditLog`'a kaydedilsin. | ⏳ Onay Bekliyor |
+| **K-02** | **İlk Yayın Stratejisi (Soft Launch)** | Yeni açılan/bağlanan bir `MarketplaceListing` ilk etapta `stok = 0` ile yayınlanıp canlı sayfa kontrolünden sonra mı stoğa açılsın, yoksa doğrudan gerçek stokla mı yayınlansın? | İlk fazda `stok = 0` (Soft Launch) opsiyonu varsayılan veya seçilebilir olsun; canlı kontrol sonrası tek tıkla stok açılsın. | ⏳ Onay Bekliyor |
+| **K-03** | **Varsayılan `QcGrade` İzinleri & Toplama Kapısı** | Sağlam listelemelerde varsayılan `allowedGrades` yalnızca `['A']` mi yoksa `['A', 'B']` mi olacak? Depoda `PICKED` aşamasında yanlış varyant veya izin dışı `QcGrade` okutulursa işlem sert şekilde bloklansın mı? | Varsayılan `['A', 'B']` (listeleme bazında değiştirilebilir) ve toplama ekranında sert `erpSerial` blokajı uygulansın. | ⏳ Onay Bekliyor |
+| **K-04** | **Fiyat Koruma (Guardrail) Eşikleri** | Minimum kâr marjı / alt fiyat kilidi kuralı ne olacak? Ani fiyat düşüş freni yüzdesi (`%15` / `%20` / `%25`) kaç belirlenecek ve `PRICE_GUARDRAIL_HOLD` onayını hangi rol verecek? | `%20` üzeri düşüşte otomatik gönderim durdurulsun; yalnızca yönetici rolü onaylayabilsin. | ⏳ Onay Bekliyor |
+| **K-05** | **Güvenlik Stoğu (`safetyStock`) & "Son 1 Adet" Kuralı** | Kanallara gönderilecek stokta varsayılan tampon (`safetyStock`) adedi kaç olacak? Toplam satılabilir stok `1` adede düştüğünde tüm kanallar yerine yalnızca öncelikli tek kanalda açık kalma kuralı uygulansın mı? | İlk aşamada varsayılan `safetyStock = 0` veya `1`; kritik ürünlerde "Son 1 Adet Tek Kanalda" kuralı opsiyonel açılsın. | ⏳ Onay Bekliyor |
+| **K-06** | **Kargo Etiketi Kapısı & Acil Durdurma (Kill Switch)** | Kargo etiketi (`MarketplaceShipment`) yalnızca siparişteki tüm adetlerin `erpSerial` (`PICKED`) doğrulaması tamamlandıktan sonra mı basılabilsin? Mağaza/tüm kanallar için tek tıkla "stokları 0'a çek" (Kill Switch) yetkisi kimde olacak? | Etiket basımı için `%100 PICKED` zorunlu olsun; Kill Switch yalnızca yönetici yetkisinde bulunsun. | ⏳ Onay Bekliyor |
+| **K-07** | **Pilot Kanal & E-Fatura Entegratör Seçimi** | Faz 1 pilot kanalı olarak Trendyol kararı kesinleştirilecek mi (yoksa Hepsiburada/idefix mi öne alınacak) ve e-Fatura/e-Arşiv kesimi için hangi entegratör API'si kullanılacak? | Faz 0 bitimine kadar pilot kanal ve e-Fatura entegratör API bilgileri netleştirilsin. | ⏳ Onay Bekliyor |

@@ -23,14 +23,19 @@ import {
   ScanQcUnitDto,
   UndoPutawayDto,
   UpdateAuthorizedVendorDto,
+  UpdateCategoryQcTargetDto,
   UpdateLocationDto,
   UpdateServiceTicketDto,
 } from './dto';
+import { QcAnalyticsService } from './qc-analytics.service';
 import { QcService } from './qc.service';
 
 @Controller('qc')
 export class QcController {
-  constructor(private svc: QcService) {}
+  constructor(
+    private svc: QcService,
+    private analytics: QcAnalyticsService,
+  ) {}
 
   @RequirePermissions('qc.read')
   @Get('warehouses')
@@ -405,5 +410,35 @@ export class QcController {
     @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.svc.cancelRequest(user, ctx, id);
+  }
+
+  // ── Kalite Kontrol Süre & Performans Analitiği ──
+  @RequirePermissions('qc.manage')
+  @Get('analytics/performance')
+  getPerformanceDashboard(
+    @Query('days') days?: string,
+    @Query('categoryId') categoryId?: string,
+    @Query('inspectorId') inspectorId?: string,
+    @Query('defaultThresholdMinutes') defaultThresholdMinutes?: string,
+  ) {
+    return this.analytics.getPerformanceDashboard({
+      days: days !== undefined && days !== '' ? Number(days) : undefined,
+      categoryId: categoryId || undefined,
+      inspectorId: inspectorId || undefined,
+      defaultThresholdMinutes:
+        defaultThresholdMinutes !== undefined && defaultThresholdMinutes !== ''
+          ? Number(defaultThresholdMinutes)
+          : undefined,
+    });
+  }
+
+  @RequirePermissions('qc.manage')
+  @Patch('analytics/category-targets/:categoryId')
+  updateCategoryTarget(
+    @AuditCtx() ctx: AuditContext,
+    @Param('categoryId', ParseUUIDPipe) categoryId: string,
+    @Body() dto: UpdateCategoryQcTargetDto,
+  ) {
+    return this.analytics.updateCategoryTarget(ctx, categoryId, dto.qcTargetMinutes ?? null);
   }
 }

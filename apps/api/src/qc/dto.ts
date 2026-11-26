@@ -8,6 +8,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Max,
   MaxLength,
   Min,
   MinLength,
@@ -424,5 +425,14 @@ export class ReassignQcUnitVariantDto {
   @MinLength(5, { message: 'Ürün/barkod değişikliği için en az 5 karakterlik zorunlu yorum girilmelidir' })
   @MaxLength(500)
   reason!: string;
+}
+
+export class UpdateCategoryQcTargetDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(10080)
+  qcTargetMinutes?: number | null;
 }
 

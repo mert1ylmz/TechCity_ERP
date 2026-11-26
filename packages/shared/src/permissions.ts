@@ -24,6 +24,10 @@ export const PERMISSIONS = {
   WAREHOUSE_MANAGE: 'warehouse.manage',
   FINANCE_VIEW_COST: 'finance.view_cost',
   AUDIT_READ: 'audit.read',
+  MARKETPLACE_READ: 'marketplace.read',
+  MARKETPLACE_MANAGE: 'marketplace.manage',
+  MARKETPLACE_FULFILL: 'marketplace.fulfill',
+  MARKETPLACE_RETURNS_DECIDE: 'marketplace.returns_decide',
 } as const;
 
 export type Permission = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];
@@ -52,6 +56,10 @@ export const PERMISSION_META: Record<Permission, { group: string; label: string 
   'service.write': { group: 'Kalite & Servis', label: 'Teknik servis işlemleri' },
   'warehouse.manage': { group: 'Depo', label: 'Depo ve raf yönetimi' },
   'finance.view_cost': { group: 'Finans', label: 'Alış fiyatı / maliyet görüntüleme' },
+  'marketplace.read': { group: 'Pazaryeri', label: 'Pazaryeri hesaplarını, işleri ve API loglarını görüntüleme' },
+  'marketplace.manage': { group: 'Pazaryeri', label: 'Pazaryeri hesap, bağlantı testi, kill-switch ve DLQ replay yönetimi' },
+  'marketplace.fulfill': { group: 'Pazaryeri', label: 'Pazaryeri sipariş toplama, kargo etiketi ve fatura gönderimi' },
+  'marketplace.returns_decide': { group: 'Pazaryeri', label: 'Pazaryeri iade ve hak talebi onay/red kararı' },
 };
 
 export const DEFAULT_ROLES: Record<string, Permission[]> = {
@@ -66,7 +74,7 @@ export const DEFAULT_ROLES: Record<string, Permission[]> = {
     'document.read',
     'document.write',
   ],
-  'Katalog Sorumlusu': ['catalog.read', 'catalog.write', 'catalog.activate', 'receiving.read', 'document.read'],
+  'Katalog Sorumlusu': ['catalog.read', 'catalog.write', 'catalog.activate', 'receiving.read', 'document.read', 'marketplace.read'],
   'Ön Kabul Görevlisi': ['receiving.read', 'preaccept.write', 'document.read', 'document.write'],
   'Dış Kabul Görevlisi': ['receiving.read', 'preaccept.write', 'document.read', 'document.write'],
   'Depo Yöneticisi': [
@@ -83,6 +91,8 @@ export const DEFAULT_ROLES: Record<string, Permission[]> = {
     'warehouse.manage',
     'document.read',
     'document.write',
+    'marketplace.read',
+    'marketplace.fulfill',
   ],
   'Depo Elemanı': ['catalog.read', 'receiving.read', 'goods_receipt.write', 'qc.read', 'document.read'],
   Depo: [

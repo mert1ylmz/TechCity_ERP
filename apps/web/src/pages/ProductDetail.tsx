@@ -8,6 +8,7 @@ import { ImageLightbox } from '../components/ImageLightbox';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { DescriptionEditor, RichDescription } from '../components/RichDescription';
 import { SearchableCategorySelect } from '../components/SearchableCategorySelect';
+import { SendToMarketplaceModal } from '../components/SendToMarketplaceModal';
 import { UniversalScanModal } from '../components/UniversalScanModal';
 import { useUiFeedback } from '../context/UiFeedbackContext';
 import { BARCODE_TYPE_TR, Product, SERIAL_TR, STATUS_TR, SUPPLIER_CHANNEL_TR, Variant } from '../types';
@@ -59,6 +60,7 @@ export function ProductDetail({ me }: { me: Me }) {
   const [eqSearch, setEqSearch] = useState('');
   const [eqCanonicalName, setEqCanonicalName] = useState('');
   const [eqSelectedPartnerIds, setEqSelectedPartnerIds] = useState<string[]>([]);
+  const [showMarketplaceModal, setShowMarketplaceModal] = useState(false);
   const [modal, setModal] = useState<
     | {
         kind: 'variant';
@@ -472,6 +474,15 @@ export function ProductDetail({ me }: { me: Me }) {
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {can('marketplace.manage') && p.variants.length > 0 && p.status !== 'ARCHIVED' && (
+            <button
+              type="button"
+              className="primary"
+              onClick={() => setShowMarketplaceModal(true)}
+            >
+              🛒 Pazaryerine Gönder
+            </button>
+          )}
           {can('catalog.write') && editable && (
             <>
               <button onClick={enrichNow}>Barkod / Satıcı Kodu ile Eksikleri Getir</button>
@@ -1789,6 +1800,13 @@ export function ProductDetail({ me }: { me: Me }) {
       )}
 
       {scanCodeModal !== null && <UniversalScanModal initialCode={scanCodeModal} onClose={() => setScanCodeModal(null)} />}
+      {showMarketplaceModal && (
+        <SendToMarketplaceModal
+          productName={p.name}
+          variantOptions={p.variants}
+          onClose={() => setShowMarketplaceModal(false)}
+        />
+      )}
       {printLabels && <LabelPrintModal labels={printLabels} onClose={() => setPrintLabels(null)} />}
       {previewImage && (
         <ImageLightbox

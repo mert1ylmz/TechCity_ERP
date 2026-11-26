@@ -168,6 +168,15 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
           </>
         )}
 
+        {(has('marketplace.read') || has('marketplace.manage') || has('user.manage')) && (
+          <>
+            <div className="nav-section">Pazaryeri</div>
+            <nav className="nav">
+              <NavLink to="/pazaryeri">Pazaryeri Entegrasyonu</NavLink>
+            </nav>
+          </>
+        )}
+
         {(has('user.manage') || has('document.read')) && (
           <>
             <div className="nav-section">Yönetim</div>

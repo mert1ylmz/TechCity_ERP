@@ -19,6 +19,7 @@ const QualityControl = React.lazy(() => import('../pages/QualityControl').then((
 const ServiceTickets = React.lazy(() => import('../pages/ServiceTickets').then((m) => ({ default: m.ServiceTickets })));
 const Units = React.lazy(() => import('../pages/Units').then((m) => ({ default: m.Units })));
 const Warehouses = React.lazy(() => import('../pages/Warehouses').then((m) => ({ default: m.Warehouses })));
+const MarketplacePanel = React.lazy(() => import('../pages/MarketplacePanel').then((m) => ({ default: m.MarketplacePanel })));
 
 interface KeepAliveWorkspaceProps {
   me: Me;
@@ -56,6 +57,8 @@ function renderComponentByPattern(pattern: string, isActive: boolean, me: Me) {
       return <ServiceTickets />;
     case '/depolar':
       return <Warehouses me={me} />;
+    case '/pazaryeri':
+      return <MarketplacePanel me={me} />;
     case '/yonetim':
       return <AdminPanel me={me} />;
     default:

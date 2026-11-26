@@ -1,0 +1,422 @@
+import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Put, Query } from '@nestjs/common';
+import { MarketplaceChannel, MarketplaceInvoiceStatus } from '@prisma/client';
+import { AuditCtx, RequirePermissions } from '../auth/decorators';
+import { AuditContext } from '../audit/audit.service';
+import {
+  CancelMarketplaceOrderDto,
+  CreateManualReturnDto,
+  CreateMarketplaceAccountDto,
+  CreateMarketplaceInvoiceDto,
+  CreateMarketplaceListingDto,
+  DecideReturnDto,
+  ListMarketplaceJobsQueryDto,
+  ListMarketplaceLogsQueryDto,
+  ListMarketplaceOrdersQueryDto,
+  ListMarketplaceReturnsQueryDto,
+  PickOrderUnitDto,
+  PublishListingDto,
+  ReceiveReturnedUnitDto,
+  ReconcileDriftDto,
+  RemotePreviewQueryDto,
+  ShipPackageDto,
+  SyncPriceDto,
+  ToggleKillSwitchDto,
+  UpdateMarketplaceAccountDto,
+  UpdateMarketplaceListingDto,
+  UpsertAttributeMappingsDto,
+  UpsertBrandMappingDto,
+  UpsertCategoryMappingDto,
+} from './dto';
+import { MarketplaceInvoiceService } from './invoicing/marketplace-invoice.service';
+import { MarketplaceListingService } from './listings/marketplace-listing.service';
+import { MarketplacePublishService } from './listings/marketplace-publish.service';
+import { MarketplaceMappingService } from './mapping/marketplace-mapping.service';
+import { MarketplaceService } from './marketplace.service';
+import { MarketplaceOrderService } from './orders/marketplace-order.service';
+import { MarketplaceSchedulerService } from './queues/marketplace-scheduler.service';
+import { MarketplaceReturnService } from './returns/marketplace-return.service';
+import { MarketplacePricingService } from './sync/marketplace-pricing.service';
+import { MarketplaceStockService } from './sync/marketplace-stock.service';
+
+@Controller('marketplace')
+export class MarketplaceController {
+  constructor(
+    private readonly svc: MarketplaceService,
+    private readonly listings: MarketplaceListingService,
+    private readonly publishSvc: MarketplacePublishService,
+    private readonly mappingSvc: MarketplaceMappingService,
+    private readonly stockSvc: MarketplaceStockService,
+    private readonly pricingSvc: MarketplacePricingService,
+    private readonly orders: MarketplaceOrderService,
+    private readonly returnsSvc: MarketplaceReturnService,
+    private readonly invoicesSvc: MarketplaceInvoiceService,
+    private readonly schedulerSvc: MarketplaceSchedulerService,
+  ) {}
+
+  @RequirePermissions('marketplace.read')
+  @Get('adapters')
+  listAdapters() {
+    return this.svc.listSupportedAdapters();
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('dashboard')
+  getDashboard() {
+    return this.svc.getDashboardSummary();
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('accounts')
+  listAccounts() {
+    return this.svc.listAccounts();
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('accounts')
+  createAccount(@Body() dto: CreateMarketplaceAccountDto, @AuditCtx() ctx: AuditContext) {
+    return this.svc.createAccount(dto, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Patch('accounts/:id')
+  updateAccount(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateMarketplaceAccountDto,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.svc.updateAccount(id, dto, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('accounts/:id/validate')
+  validateConnection(@Param('id', ParseUUIDPipe) id: string, @AuditCtx() ctx: AuditContext) {
+    return this.svc.validateAccountConnection(id, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('accounts/:id/kill-switch')
+  toggleKillSwitch(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ToggleKillSwitchDto,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.svc.toggleKillSwitch(id, dto, ctx);
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('accounts/:id/remote-products')
+  previewRemoteProducts(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: RemotePreviewQueryDto,
+  ) {
+    return this.svc.previewRemoteProducts(
+      id,
+      query.page ? Number(query.page) : 0,
+      query.size ? Number(query.size) : 20,
+    );
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('accounts/:id/remote-orders')
+  previewRemoteOrders(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: RemotePreviewQueryDto,
+  ) {
+    return this.svc.previewRemoteOrders(
+      id,
+      query.page ? Number(query.page) : 0,
+      query.size ? Number(query.size) : 20,
+      query.status,
+    );
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('accounts/:id/reconcile')
+  reconcileStoreProducts(@Param('id', ParseUUIDPipe) id: string, @AuditCtx() ctx: AuditContext) {
+    return this.listings.reconcileStoreProducts(id, ctx);
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('accounts/:id/catalog-search')
+  lookupCatalogMatches(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query('barcode') barcode = '',
+  ) {
+    return this.publishSvc.lookupCatalogMatches(id, barcode);
+  }
+
+  // ── Listelemeler, Stok & Fiyat Senkronizasyonu ──
+  @RequirePermissions('marketplace.read')
+  @Get('listings')
+  listListings(@Query('accountId') accountId?: string) {
+    return this.listings.listListings(accountId);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('listings')
+  createListing(@Body() dto: CreateMarketplaceListingDto, @AuditCtx() ctx: AuditContext) {
+    return this.listings.createListing(dto, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Patch('listings/:id')
+  updateListing(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateMarketplaceListingDto,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.listings.updateListing(id, dto, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('listings/:id/sync-stock')
+  syncListingStock(@Param('id', ParseUUIDPipe) id: string, @AuditCtx() ctx: AuditContext) {
+    return this.stockSvc.syncListingStock(id, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('listings/:id/sync-price')
+  syncListingPrice(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: SyncPriceDto,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.pricingSvc.syncListingPrice(id, ctx, { forceApprove: dto.forceApprove });
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('listings/:id/validate-publish')
+  validatePublish(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query('softLaunchZeroStock') softLaunchZeroStock?: string,
+  ) {
+    return this.publishSvc.validateListingForPublish(id, softLaunchZeroStock === 'true');
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('listings/:id/publish')
+  publishListing(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: PublishListingDto,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.publishSvc.publishListing(id, ctx, { softLaunchZeroStock: dto.softLaunchZeroStock });
+  }
+
+  // ── Kategori, Marka ve Özellik Eşleştirme (Faz 2) ──
+  @RequirePermissions('marketplace.read')
+  @Get('accounts/:id/external-categories')
+  fetchExternalCategories(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query('search') search?: string,
+  ) {
+    return this.mappingSvc.fetchExternalCategories(id, search);
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('accounts/:id/external-categories/:externalCategoryId/attributes')
+  fetchExternalCategoryAttributes(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('externalCategoryId') externalCategoryId: string,
+  ) {
+    return this.mappingSvc.fetchExternalCategoryAttributes(id, externalCategoryId);
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('mappings/categories')
+  listCategoryMappings(@Query('channel') channel?: MarketplaceChannel) {
+    return this.mappingSvc.listCategoryMappings(channel);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('mappings/categories')
+  upsertCategoryMapping(@Body() dto: UpsertCategoryMappingDto, @AuditCtx() ctx: AuditContext) {
+    return this.mappingSvc.upsertCategoryMapping(dto, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Put('mappings/categories/:id/attributes')
+  upsertAttributeMappings(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpsertAttributeMappingsDto,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.mappingSvc.upsertAttributeMappings(id, dto.items, ctx);
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('mappings/brands')
+  listBrandMappings(@Query('channel') channel?: MarketplaceChannel) {
+    return this.mappingSvc.listBrandMappings(channel);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('mappings/brands')
+  upsertBrandMapping(@Body() dto: UpsertBrandMappingDto, @AuditCtx() ctx: AuditContext) {
+    return this.mappingSvc.upsertBrandMapping(dto, ctx);
+  }
+
+  // ── Sipariş Yönetimi (OMS) & Depo Toplama / Paketleme ──
+  @RequirePermissions('marketplace.read')
+  @Get('orders')
+  listOrders(@Query() query: ListMarketplaceOrdersQueryDto) {
+    return this.orders.listOrders({
+      accountId: query.accountId,
+      status: query.status,
+      limit: query.limit ? Number(query.limit) : 50,
+    });
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('accounts/:id/sync-orders')
+  syncOrders(@Param('id', ParseUUIDPipe) id: string, @AuditCtx() ctx: AuditContext) {
+    return this.orders.syncOrdersFromAccount(id, ctx);
+  }
+
+  @RequirePermissions('marketplace.fulfill')
+  @Post('orders/:id/pick')
+  pickOrderUnit(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: PickOrderUnitDto,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.orders.pickUnit(id, dto.erpSerial, ctx);
+  }
+
+  @RequirePermissions('marketplace.fulfill')
+  @Post('packages/:id/pack')
+  packPackage(@Param('id', ParseUUIDPipe) id: string, @AuditCtx() ctx: AuditContext) {
+    return this.orders.packPackage(id, ctx);
+  }
+
+  @RequirePermissions('marketplace.fulfill')
+  @Post('packages/:id/ship')
+  shipPackage(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ShipPackageDto,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.orders.shipPackage(id, dto, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('orders/:id/cancel')
+  cancelOrder(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: CancelMarketplaceOrderDto,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.orders.cancelOrder(id, ctx, dto.itemId);
+  }
+
+  // ── İade ve Hak Talepleri (Faz 3) ──
+  @RequirePermissions('marketplace.read')
+  @Get('returns')
+  listReturns(@Query() query: ListMarketplaceReturnsQueryDto) {
+    return this.returnsSvc.listReturns({
+      accountId: query.accountId,
+      status: query.status,
+      limit: query.limit ? Number(query.limit) : 50,
+    });
+  }
+
+  @RequirePermissions('marketplace.fulfill')
+  @Post('returns')
+  createManualReturn(@Body() dto: CreateManualReturnDto, @AuditCtx() ctx: AuditContext) {
+    return this.returnsSvc.createManualReturn(dto, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('accounts/:id/sync-returns')
+  syncReturns(@Param('id', ParseUUIDPipe) id: string, @AuditCtx() ctx: AuditContext) {
+    return this.returnsSvc.syncReturnsFromAccount(id, ctx);
+  }
+
+  @RequirePermissions('marketplace.fulfill')
+  @Post('return-items/:id/receive-unit')
+  receiveReturnedUnit(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ReceiveReturnedUnitDto,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.returnsSvc.receiveReturnedUnit(id, dto.erpSerial, ctx);
+  }
+
+  @RequirePermissions('marketplace.returns_decide')
+  @Post('returns/:id/decide')
+  decideReturn(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: DecideReturnDto,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.returnsSvc.decideReturn(id, dto, ctx);
+  }
+
+  // ── Kuyruk İşleri (Outbox/DLQ) & Loglar ──
+  @RequirePermissions('marketplace.read')
+  @Get('jobs')
+  listJobs(@Query() query: ListMarketplaceJobsQueryDto) {
+    return this.svc.listJobs(query);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('jobs/:id/replay')
+  replayJob(@Param('id', ParseUUIDPipe) id: string, @AuditCtx() ctx: AuditContext) {
+    return this.svc.replayJob(id, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('jobs/poll-submitted')
+  pollSubmittedJobs(@Query('accountId') accountId: string | undefined, @AuditCtx() ctx: AuditContext) {
+    return this.publishSvc.pollSubmittedJobs(accountId, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('scheduler/run-cycle')
+  runSchedulerCycle(@AuditCtx() ctx: AuditContext) {
+    return this.schedulerSvc.runCycle(ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('scheduler/reconcile-drift')
+  reconcileDrift(@Body() dto: ReconcileDriftDto, @AuditCtx() ctx: AuditContext) {
+    return this.schedulerSvc.reconcileDrift(ctx, { autoFixStock: dto.autoFixStock });
+  }
+
+  // ── E-Fatura / E-Arşiv & Kârlılık Raporlaması (Faz 6) ──
+  @RequirePermissions('marketplace.read')
+  @Get('invoices')
+  listInvoices(@Query('status') status?: MarketplaceInvoiceStatus) {
+    return this.invoicesSvc.listInvoices(status);
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('invoices/pending-shipments')
+  listShipmentsPendingInvoice() {
+    return this.invoicesSvc.listShipmentsPendingInvoice();
+  }
+
+  @RequirePermissions('marketplace.fulfill')
+  @Post('invoices')
+  createInvoice(@Body() dto: CreateMarketplaceInvoiceDto, @AuditCtx() ctx: AuditContext) {
+    return this.invoicesSvc.createInvoice(dto, ctx);
+  }
+
+  @RequirePermissions('marketplace.fulfill')
+  @Post('invoices/:id/send')
+  sendInvoice(@Param('id', ParseUUIDPipe) id: string, @AuditCtx() ctx: AuditContext) {
+    return this.invoicesSvc.sendInvoiceToMarketplace(id, ctx);
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('reports/profitability')
+  getProfitabilityReport() {
+    return this.svc.getProfitabilityReport();
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('logs')
+  listLogs(@Query() query: ListMarketplaceLogsQueryDto) {
+    return this.svc.listLogs(query);
+  }
+}

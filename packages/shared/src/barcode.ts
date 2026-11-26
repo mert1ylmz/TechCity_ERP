@@ -5,6 +5,7 @@ export const BARCODE_TYPES = [
   'HB_SKU',
   'TRENDYOL_CODE',
   'IDEFIX_CODE',
+  'N11_CODE',
   'PTTAVM_CODE',
   'INTERNAL',
 ] as const;
@@ -18,6 +19,7 @@ export const BARCODE_TYPE_TR: Record<BarcodeType, string> = {
   HB_SKU: 'Hepsiburada Kodu',
   TRENDYOL_CODE: 'Trendyol Kodu',
   IDEFIX_CODE: 'idefix Kodu',
+  N11_CODE: 'n11 Kodu',
   PTTAVM_CODE: 'PTTAVM Kodu',
   INTERNAL: 'İç / Mağaza Kodu',
 };
@@ -75,6 +77,7 @@ export const SUPPLIER_CHANNELS = [
   'AMAZON',
   'TRENDYOL',
   'IDEFIX',
+  'N11',
   'PTTAVM',
   'DIRECT_BRAND',
   'OTHER',
@@ -87,6 +90,7 @@ export const SUPPLIER_CHANNEL_TR: Record<SupplierChannel, string> = {
   AMAZON: 'Amazon',
   TRENDYOL: 'Trendyol',
   IDEFIX: 'idefix',
+  N11: 'n11',
   PTTAVM: 'PTTAVM',
   DIRECT_BRAND: 'Marka / Distribütör',
   OTHER: 'Diğer Tedarikçi',
@@ -100,6 +104,7 @@ export function detectSupplierChannel(raw?: string | null): SupplierChannel {
   if (/amazon|amzn|\bb0[a-z0-9]{8}\b|\bx00[a-z0-9]{7}\b/i.test(s)) return 'AMAZON';
   if (/trendyol|\bty\b/i.test(s)) return 'TRENDYOL';
   if (/idefix/i.test(s)) return 'IDEFIX';
+  if (/\bn11\b/i.test(s)) return 'N11';
   if (/ptt/i.test(s)) return 'PTTAVM';
   if (/distrib|yetkili|resmi|marka/i.test(s)) return 'DIRECT_BRAND';
   return 'OTHER';

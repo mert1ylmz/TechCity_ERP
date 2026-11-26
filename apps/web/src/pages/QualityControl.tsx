@@ -8,6 +8,7 @@ import { useUiFeedback } from '../context/UiFeedbackContext';
 import { CategoryPath } from '../components/CategoryPath';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { QcCardModal } from '../components/QcCardModal';
+import { QcPerformanceDashboard } from '../components/QcPerformanceDashboard';
 import { playScanBeep as playBeep } from '../utils/scanSound';
 import {
   PersonRef,
@@ -261,7 +262,7 @@ interface QcRequestItem {
   qcTransfer?: { id: string; transferNo: string; status: string } | null;
 }
 
-type TabKey = 'handover' | 'requests' | 'inspect' | 'release' | 'history';
+type TabKey = 'handover' | 'requests' | 'inspect' | 'release' | 'history' | 'analytics';
 
 function countQcWords(text: string): number {
   return text.trim().split(/\s+/).filter(Boolean).length;
@@ -297,10 +298,10 @@ export function QualityControl({ me }: { me: Me }) {
   const urlTab = searchParams.get('tab') as TabKey | null;
 
   const defaultTab: TabKey = canWriteQc && !canManageQc && !canHandover ? 'inspect' : canHandover && !canManageQc ? 'handover' : 'inspect';
-  const [tab, setTab] = useState<TabKey>(urlTab && ['handover', 'requests', 'inspect', 'release', 'history'].includes(urlTab) ? urlTab : defaultTab);
+  const [tab, setTab] = useState<TabKey>(urlTab && ['handover', 'requests', 'inspect', 'release', 'history', 'analytics'].includes(urlTab) ? urlTab : defaultTab);
 
   useEffect(() => {
-    if (urlTab && ['handover', 'requests', 'inspect', 'release', 'history'].includes(urlTab)) {
+    if (urlTab && ['handover', 'requests', 'inspect', 'release', 'history', 'analytics'].includes(urlTab)) {
       setTab(urlTab);
     }
   }, [urlTab]);
@@ -1065,6 +1066,11 @@ export function QualityControl({ me }: { me: Me }) {
               </span>
             )}
           </button>
+          {canManageQc && (
+            <button className={tab === 'analytics' ? 'primary' : ''} onClick={() => setTab('analytics')}>
+              6. 📊 Performans &amp; Süre Takibi
+            </button>
+          )}
         </div>
       </div>
 
@@ -2682,6 +2688,10 @@ export function QualityControl({ me }: { me: Me }) {
             </tbody>
           </table>
         </div>
+      )}
+
+      {tab === 'analytics' && canManageQc && (
+        <QcPerformanceDashboard onOpenUnitCard={(serial) => setSelectedCardSerial(serial)} />
       )}
 
       {/* KK Yöneticisi Kayıt Güncelleme Modalı */}

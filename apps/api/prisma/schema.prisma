@@ -91,6 +91,7 @@ enum BarcodeType {
   HB_SKU
   TRENDYOL_CODE
   IDEFIX_CODE
+  N11_CODE
   PTTAVM_CODE
   INTERNAL
 }
@@ -100,6 +101,7 @@ enum SupplierChannel {
   AMAZON
   TRENDYOL
   IDEFIX
+  N11
   PTTAVM
   DIRECT_BRAND
   OTHER
@@ -130,18 +132,21 @@ model Brand {
   description       String?   // Marka genel açıklaması / katalog notu
   defaultAttributes Json?     // Markaya özel varsayılan teknik özellikler
   isActive          Boolean   @default(true)
-  createdAt         DateTime  @default(now())
-  updatedAt         DateTime  @updatedAt
-  products          Product[]
+  createdAt                 DateTime                  @default(now())
+  updatedAt                 DateTime                  @updatedAt
+  products                  Product[]
+  marketplaceBrandMappings  MarketplaceBrandMapping[]
 }
 
 model Category {
-  id       String     @id @default(uuid())
-  name     String
-  parentId String?
-  parent   Category?  @relation("CategoryTree", fields: [parentId], references: [id])
-  children Category[] @relation("CategoryTree")
-  products Product[]
+  id                          String                       @id @default(uuid())
+  name                        String
+  parentId                    String?
+  qcTargetMinutes             Int? // Kategori bazlı hedef KK muayene süresi (dakika SLA)
+  parent                      Category?                    @relation("CategoryTree", fields: [parentId], references: [id])
+  children                    Category[]                   @relation("CategoryTree")
+  products                    Product[]
+  marketplaceCategoryMappings MarketplaceCategoryMapping[]
 
   @@unique([parentId, name])
 }
@@ -200,6 +205,7 @@ model ProductEquivalenceGroup {
   variants           Variant[]
   channelMappings    EquivalenceChannelMapping[] // Her satış kanalı için listeleme EAN / SKU haritası
   aliases            EquivalenceCodeAlias[]      // Birleştirilmiş eski TCH-ALT kod yönlendirmeleri
+  marketplaceListings MarketplaceListing[]
 
   @@index([status])
   @@index([altCode])
@@ -251,7 +257,9 @@ model Variant {
   units               Unit[]
   batchItems          PurchaseBatchItem[]
   substitutions       BatchSubstitution[]
-  qcRequests          QcRequest[]
+  qcRequests            QcRequest[]
+  marketplaceListings   MarketplaceListing[]
+  marketplaceOrderItems MarketplaceOrderItem[]
 
   @@index([sku2])
   @@index([supplierCode])
@@ -517,8 +525,10 @@ model Unit {
   serviceTickets      ServiceTicket[]
   qcTransferItems     QcTransferItem[]
   qcReleaseItems      QcReleaseItem[]
-  serviceDispatchItems ServiceDispatchItem[]
-  processEvents       ProcessEvent[]
+  serviceDispatchItems   ServiceDispatchItem[]
+  processEvents          ProcessEvent[]
+  orderAllocations       OrderUnitAllocation[]
+  marketplaceReturnItems MarketplaceReturnItem[]
 
   @@index([variantId, manufacturerSerial])
   @@index([status])
@@ -538,6 +548,7 @@ model QcInspection {
   notes                String?
   startedAt            DateTime     @default(now())
   completedAt          DateTime?
+  durationSeconds      Int? // completedAt - startedAt (saniye cinsinden net KK süresi)
   isCorrection         Boolean      @default(false)
   previousInspectionId String?
   correctionReason     String?
@@ -545,6 +556,8 @@ model QcInspection {
   unit                 Unit         @relation(fields: [unitId], references: [id], onDelete: Cascade)
 
   @@index([unitId, createdAt])
+  @@index([inspectorId, completedAt])
+  @@index([completedAt])
 }
 
 enum QcTransferStatus {
@@ -962,4 +975,424 @@ model PixaCatalogItem {
   @@index([sku])
   @@index([sku2])
   @@index([name])
+}
+
+
+// ───────── Pazaryeri Entegrasyonu (Faz 0 Çekirdek Altyapı) ─────────
+enum MarketplaceChannel {
+  TRENDYOL
+  HEPSIBURADA
+  N11
+  IDEFIX
+  AMAZON
+}
+
+enum MarketplacePublishMode {
+  CATALOG_MATCH
+  NEW_CATALOG
+}
+
+enum MarketplaceListingStatus {
+  DRAFT
+  PENDING_APPROVAL
+  ACTIVE
+  PAUSED
+  REJECTED
+}
+
+enum MarketplaceSyncJobStatus {
+  QUEUED
+  SUBMITTED
+  COMPLETED
+  PARTIAL
+  FAILED
+  DLQ
+}
+
+enum MarketplaceSyncDirection {
+  OUTBOUND
+  INBOUND
+}
+
+model MarketplaceAccount {
+  id                     String               @id @default(uuid())
+  channel                MarketplaceChannel
+  storeName              String
+  isActive               Boolean              @default(true)
+  isKillSwitchOn         Boolean              @default(false)
+  credentialsEncrypted   String
+  credentialsHint        String
+  webhookSecretEncrypted String?
+  defaultSafetyStock     Int                  @default(0)
+  defaultAllowedGrades   QcGrade[]            @default([A, B])
+  priceRulesJson         Json?
+  lastValidatedAt        DateTime?
+  lastValidationOk       Boolean?
+  lastValidationMessage  String?
+  createdAt              DateTime             @default(now())
+  updatedAt              DateTime             @updatedAt
+  listings               MarketplaceListing[]
+  syncJobs               MarketplaceSyncJob[]
+  apiLogs                MarketplaceApiLog[]
+  orders                 MarketplaceOrder[]
+  returns                MarketplaceReturn[]
+
+  @@unique([channel, storeName])
+  @@index([channel, isActive])
+}
+
+model MarketplaceListing {
+  id                 String                   @id @default(uuid())
+  accountId          String
+  variantId          String?
+  equivalenceGroupId String?
+  publishMode        MarketplacePublishMode   @default(CATALOG_MATCH)
+  externalProductId  String?
+  externalSku        String?
+  externalBarcode    String?
+  listingStatus      MarketplaceListingStatus @default(DRAFT)
+  isEnabled          Boolean                  @default(false)
+  allowedGrades      QcGrade[]                @default([A, B])
+  safetyStock        Int                      @default(0)
+  stockVersion       Int                      @default(1)
+  priceRuleJson      Json?
+  minAllowedPrice    Decimal?                 @db.Decimal(12, 2)
+  lastSyncedStock    Int?
+  lastSyncedPrice    Decimal?                 @db.Decimal(12, 2)
+  lastSyncedAt       DateTime?
+  lastError          String?
+  createdAt          DateTime                 @default(now())
+  updatedAt          DateTime                 @updatedAt
+  account            MarketplaceAccount       @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  variant            Variant?                 @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  equivalenceGroup   ProductEquivalenceGroup? @relation(fields: [equivalenceGroupId], references: [id], onDelete: Cascade)
+  orderItems         MarketplaceOrderItem[]
+
+  @@index([accountId])
+  @@index([variantId])
+  @@index([equivalenceGroupId])
+  @@index([externalBarcode])
+}
+
+model MarketplaceSyncJob {
+  id              String                   @id @default(uuid())
+  accountId       String
+  jobType         String
+  direction       MarketplaceSyncDirection @default(OUTBOUND)
+  priority        Int                      @default(5)
+  idempotencyKey  String                   @unique
+  externalBatchId String?
+  status          MarketplaceSyncJobStatus @default(QUEUED)
+  payloadSummary  Json?
+  resultSummary   Json?
+  errorSummary    String?
+  retryCount      Int                      @default(0)
+  maxAttempts     Int                      @default(5)
+  nextAttemptAt   DateTime?
+  createdAt       DateTime                 @default(now())
+  updatedAt       DateTime                 @updatedAt
+  account         MarketplaceAccount       @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  apiLogs         MarketplaceApiLog[]
+
+  @@index([status, priority, nextAttemptAt])
+  @@index([accountId, createdAt])
+}
+
+model MarketplaceApiLog {
+  id                 BigInt              @id @default(autoincrement())
+  accountId          String?
+  syncJobId          String?
+  correlationId      String
+  channel            MarketplaceChannel
+  method             String
+  endpoint           String
+  httpStatus         Int?
+  requestMaskedJson  Json?
+  responseMaskedJson Json?
+  latencyMs          Int                 @default(0)
+  errorCategory      String?
+  createdAt          DateTime            @default(now())
+  account            MarketplaceAccount? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  syncJob            MarketplaceSyncJob? @relation(fields: [syncJobId], references: [id], onDelete: SetNull)
+
+  @@index([channel, createdAt])
+  @@index([accountId, createdAt])
+  @@index([correlationId])
+}
+
+
+// ───────── Pazaryeri OMS & Sipariş Rezervasyonu (Faz 1) ─────────
+enum MarketplaceOrderStatus {
+  NEW
+  RESERVED
+  PICKING
+  PACKED
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  PARTIAL_CANCELLED
+  STOCK_SHORTAGE
+}
+
+enum MarketplacePackageStatus {
+  CREATED
+  PICKING
+  PACKED
+  SHIPPED
+  DELIVERED
+  CANCELLED
+}
+
+model MarketplaceOrder {
+  id                  String                 @id @default(uuid())
+  accountId           String
+  externalOrderId     String
+  externalOrderNumber String?
+  status              MarketplaceOrderStatus @default(NEW)
+  customerSummaryJson Json?
+  totalAmount         Decimal?               @db.Decimal(12, 2)
+  currency            String                 @default("TRY")
+  orderedAt           DateTime?
+  cargoDeadlineAt     DateTime?
+  rawPayloadJson      Json?
+  createdAt           DateTime               @default(now())
+  updatedAt           DateTime               @updatedAt
+  account             MarketplaceAccount     @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  packages            MarketplacePackage[]
+  items               MarketplaceOrderItem[]
+  returns             MarketplaceReturn[]
+  shipments           MarketplaceShipment[]
+  invoices            MarketplaceInvoice[]
+
+  @@unique([accountId, externalOrderId])
+  @@index([accountId, status])
+  @@index([orderedAt])
+}
+
+model MarketplacePackage {
+  id                String                   @id @default(uuid())
+  orderId           String
+  externalPackageId String
+  status            MarketplacePackageStatus @default(CREATED)
+  carrierCode       String?
+  trackingNumber    String?
+  cargoDeadlineAt   DateTime?
+  packedAt          DateTime?
+  shippedAt         DateTime?
+  createdAt         DateTime                 @default(now())
+  updatedAt         DateTime                 @updatedAt
+  order             MarketplaceOrder         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  items             MarketplaceOrderItem[]
+  shipment          MarketplaceShipment?
+
+  @@unique([orderId, externalPackageId])
+  @@index([status])
+}
+
+model MarketplaceOrderItem {
+  id              String                @id @default(uuid())
+  orderId         String
+  packageId       String?
+  listingId       String?
+  variantId       String?
+  externalLineId  String?
+  externalSku     String?
+  externalBarcode String?
+  productName     String?
+  quantity        Int
+  cancelledQty    Int                   @default(0)
+  unitPrice       Decimal?              @db.Decimal(12, 2)
+  vatRate         Int                   @default(20)
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
+  order           MarketplaceOrder      @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  package         MarketplacePackage?   @relation(fields: [packageId], references: [id], onDelete: SetNull)
+  listing         MarketplaceListing?   @relation(fields: [listingId], references: [id], onDelete: SetNull)
+  variant         Variant?              @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  allocations     OrderUnitAllocation[]
+
+  @@index([orderId])
+  @@index([packageId])
+  @@index([listingId])
+}
+
+model OrderUnitAllocation {
+  id          String               @id @default(uuid())
+  orderItemId String
+  unitId      String
+  allocatedAt DateTime             @default(now())
+  pickedAt    DateTime?
+  packedAt    DateTime?
+  shippedAt   DateTime?
+  releasedAt  DateTime?
+  orderItem   MarketplaceOrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  unit        Unit                 @relation(fields: [unitId], references: [id], onDelete: Cascade)
+
+  @@index([orderItemId])
+  @@index([unitId])
+}
+
+
+// ───────── Pazaryeri Kategori, Marka ve Özellik Eşleştirme (Faz 2) ─────────
+model MarketplaceCategoryMapping {
+  id                   String                        @id @default(uuid())
+  channel              MarketplaceChannel
+  categoryId           String
+  externalCategoryId   String
+  externalCategoryPath String
+  shipmentTemplate     String?
+  preparingDay         Int                           @default(3)
+  createdAt            DateTime                      @default(now())
+  updatedAt            DateTime                      @updatedAt
+  category             Category                      @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  attributeMappings    MarketplaceAttributeMapping[]
+
+  @@unique([channel, categoryId])
+  @@index([channel, externalCategoryId])
+}
+
+model MarketplaceAttributeMapping {
+  id                    String                     @id @default(uuid())
+  categoryMappingId     String
+  externalAttributeId   String
+  externalAttributeName String
+  isRequired            Boolean                    @default(false)
+  erpAttributeKey       String?
+  defaultValue          String?
+  valueMapJson          Json?
+  createdAt             DateTime                   @default(now())
+  updatedAt             DateTime                   @updatedAt
+  categoryMapping       MarketplaceCategoryMapping @relation(fields: [categoryMappingId], references: [id], onDelete: Cascade)
+
+  @@unique([categoryMappingId, externalAttributeId])
+}
+
+model MarketplaceBrandMapping {
+  id                String             @id @default(uuid())
+  channel           MarketplaceChannel
+  brandId           String
+  externalBrandId   String
+  externalBrandName String?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+  brand             Brand              @relation(fields: [brandId], references: [id], onDelete: Cascade)
+
+  @@unique([channel, brandId])
+}
+
+
+// ───────── Pazaryeri İade ve Hak Talepleri (Faz 3) ─────────
+enum MarketplaceReturnDecision {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum MarketplaceReturnStatus {
+  REQUESTED
+  RECEIVED_AT_WAREHOUSE
+  QC_IN_PROGRESS
+  DECIDED_APPROVED
+  DECIDED_REJECTED
+  CLOSED
+}
+
+model MarketplaceReturn {
+  id              String                    @id @default(uuid())
+  accountId       String
+  orderId         String?
+  externalClaimId String
+  externalOrderId String?
+  claimStatus     String?
+  status          MarketplaceReturnStatus   @default(REQUESTED)
+  decision        MarketplaceReturnDecision @default(PENDING)
+  reasonCode      String?
+  reasonText      String?
+  decisionNote    String?
+  decidedById     String?
+  decidedAt       DateTime?
+  rawPayloadJson  Json?
+  createdAt       DateTime                  @default(now())
+  updatedAt       DateTime                  @updatedAt
+  account         MarketplaceAccount        @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  order           MarketplaceOrder?         @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  items           MarketplaceReturnItem[]
+
+  @@unique([accountId, externalClaimId])
+  @@index([accountId, status])
+}
+
+model MarketplaceReturnItem {
+  id                  String            @id @default(uuid())
+  returnId            String
+  orderItemId         String?
+  unitId              String?
+  externalClaimItemId String?
+  externalSku         String?
+  externalBarcode     String?
+  productName         String?
+  quantity            Int               @default(1)
+  receivedAt          DateTime?
+  receivedById        String?
+  qcGradeAfterReturn  QcGrade?
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
+  return              MarketplaceReturn @relation(fields: [returnId], references: [id], onDelete: Cascade)
+  unit                Unit?             @relation(fields: [unitId], references: [id], onDelete: SetNull)
+
+  @@index([returnId])
+  @@index([unitId])
+}
+
+
+// ───────── Pazaryeri Sevkiyat & E-Fatura / E-Arşiv (Faz 6) ─────────
+enum MarketplaceInvoiceType {
+  E_ARSIV
+  E_FATURA
+}
+
+enum MarketplaceInvoiceStatus {
+  PENDING
+  ISSUED
+  SENT
+  FAILED
+}
+
+model MarketplaceShipment {
+  id              String             @id @default(uuid())
+  packageId       String             @unique
+  orderId         String
+  carrierCode     String?
+  carrierName     String?
+  trackingNumber  String?
+  labelStorageKey String?
+  labelFormat     String?
+  notifiedAt      DateTime?
+  status          String             @default("CREATED")
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+  package         MarketplacePackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  order           MarketplaceOrder   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId])
+}
+
+model MarketplaceInvoice {
+  id                  String                   @id @default(uuid())
+  orderId             String
+  packageId           String?
+  invoiceType         MarketplaceInvoiceType   @default(E_ARSIV)
+  invoiceNumber       String
+  ettn                String?
+  pdfStorageKey       String?
+  publicUrl           String?
+  status              MarketplaceInvoiceStatus @default(ISSUED)
+  sentToMarketplaceAt DateTime?
+  lastError           String?
+  createdAt           DateTime                 @default(now())
+  updatedAt           DateTime                 @updatedAt
+  order               MarketplaceOrder         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId])
+  @@index([status])
 }

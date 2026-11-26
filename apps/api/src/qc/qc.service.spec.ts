@@ -821,5 +821,44 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
       expect(res.labelPayload.barcodeCode).toBe('6942103155999');
       expect(res.unit.variant.product.name).toBe('Huawei FreeBuds Siyah');
     });
+
+    it('putawayUnits sonrasında pazaryeri stok senkronizasyonunu bloklamadan tetikler', async () => {
+      const { prisma, tx, audit } = makePrismaMock();
+      prisma.variant = {
+        findMany: jest.fn().mockResolvedValue([{ id: 'var-1', equivalenceGroupId: 'grp-1' }]),
+      };
+      tx.location.findUnique.mockResolvedValue({
+        id: 'loc-sell-a',
+        code: 'A1-01',
+        type: 'SELLABLE_SHELF',
+        targetGrade: 'A',
+        capacity: 20,
+        isActive: true,
+        warehouse: { id: 'wh-1', code: 'DEP1', name: 'Ana Depo', category: 'SELLABLE' },
+      });
+      tx.unit.findMany.mockResolvedValue([
+        {
+          id: 'u-sell-1',
+          erpSerial: '1000000099',
+          variantId: 'var-1',
+          qcGrade: 'A',
+          status: 'SELLABLE_PENDING_PUTAWAY',
+          locationId: 'loc-stg',
+        },
+      ]);
+      const marketplaceStock = {
+        syncAffectedListings: jest.fn().mockRejectedValue(new Error('Marketplace API offline')),
+      };
+
+      const svc = new QcService(prisma, audit as any, marketplaceStock as any);
+      const res = await svc.putawayUnits(whManager, ctx, {
+        unitIds: ['u-sell-1'],
+        targetLocationId: 'loc-sell-a',
+      });
+
+      expect(res.ok).toBe(true);
+      expect(res.nextStatus).toBe('SELLABLE');
+      expect(marketplaceStock.syncAffectedListings).toHaveBeenCalledWith('var-1', 'grp-1', ctx);
+    });
   });
 });

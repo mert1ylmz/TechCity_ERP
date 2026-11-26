@@ -1,0 +1,702 @@
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { MarketplaceChannel } from '@prisma/client';
+import * as crypto from 'crypto';
+import { PrismaService } from '../../../prisma/prisma.service';
+import { CredentialCryptoService } from '../../core/credential-crypto.service';
+import {
+  BatchSubmissionResult,
+  ExternalAttributeDef,
+  ExternalCategoryNode,
+  ICatalogAdapter,
+  IInventoryPriceAdapter,
+  IInvoiceAdapter,
+  IMarketplaceCoreAdapter,
+  IOrderAdapter,
+  IReturnAdapter,
+  MarketplaceCapabilities,
+  NormalizedCatalogPayload,
+  NormalizedOrder,
+  NormalizedReturn,
+  RemoteStoreProduct,
+} from '../../interfaces/marketplace.interfaces';
+import { MarketplaceLogService } from '../../logging/marketplace-log.service';
+import { MarketplaceOutboxService } from '../../queues/marketplace-outbox.service';
+
+export interface TrendyolCredentials {
+  supplierId: string;
+  apiKey: string;
+  apiSecret: string;
+  userAgent?: string;
+}
+
+@Injectable()
+export class TrendyolAdapter
+  implements
+    IMarketplaceCoreAdapter,
+    IInventoryPriceAdapter,
+    IOrderAdapter,
+    IReturnAdapter,
+    IInvoiceAdapter,
+    ICatalogAdapter
+{
+  readonly channel = MarketplaceChannel.TRENDYOL;
+  private readonly baseUrl = 'https://apigw.trendyol.com';
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cryptoSvc: CredentialCryptoService,
+    private readonly logSvc: MarketplaceLogService,
+    private readonly outbox: MarketplaceOutboxService,
+  ) {}
+
+  getCapabilities(): MarketplaceCapabilities {
+    return {
+      supportsWebhooks: true,
+      supportsBatchStockPrice: true,
+      supportsInvoiceLink: true,
+      supportsShippingLabel: false,
+      supportsReturnsApi: true,
+      supportsCatalogOfferMatch: false,
+      supportsProductCreation: true,
+    };
+  }
+
+  async validateConnection(accountId: string): Promise<{ ok: boolean; message?: string }> {
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+
+    let res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      `/integration/product/sellers/${sid}/products?page=0&size=1`,
+    );
+    if (!res.ok && res.status === 404) {
+      res = await this.requestJson<Record<string, unknown>>(
+        accountId,
+        'GET',
+        `/integration/product/sellers/${sid}/products/approved?page=0&size=1`,
+      );
+    }
+
+    if (res.ok) {
+      const total =
+        typeof res.data?.totalElements === 'number'
+          ? res.data.totalElements
+          : Array.isArray(res.data?.content)
+            ? res.data.content.length
+            : 0;
+      return {
+        ok: true,
+        message: `Trendyol Seller API bağlantısı doğrulandı (ürün sayısı: ${total}).`,
+      };
+    }
+
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        message: `Trendyol kimlik doğrulaması reddedildi (HTTP ${res.status}). supplierId/apiKey/apiSecret/User-Agent kontrol edin.`,
+      };
+    }
+
+    return {
+      ok: false,
+      message: res.errorMessage || `Trendyol bağlantı hatası (HTTP ${res.status ?? 'NETWORK'})`,
+    };
+  }
+
+  async fetchStoreProducts(
+    accountId: string,
+    params: { page?: number; size?: number },
+  ): Promise<{ products: RemoteStoreProduct[]; totalCount?: number }> {
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+    const page = Math.max(0, params.page ?? 0);
+    const size = Math.min(Math.max(params.size ?? 20, 1), 100);
+
+    let res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      `/integration/product/sellers/${sid}/products?page=${page}&size=${size}`,
+    );
+    if (!res.ok && res.status === 404) {
+      res = await this.requestJson<Record<string, unknown>>(
+        accountId,
+        'GET',
+        `/integration/product/sellers/${sid}/products/approved?page=${page}&size=${size}`,
+      );
+    }
+
+    if (!res.ok) {
+      throw new BadRequestException(
+        res.errorMessage || `Trendyol ürün listesi alınamadı (HTTP ${res.status ?? 'NETWORK'}).`,
+      );
+    }
+
+    const rawList = Array.isArray(res.data?.content) ? res.data.content : [];
+    const products: RemoteStoreProduct[] = rawList.map((entry) => {
+      const item = (entry ?? {}) as Record<string, unknown>;
+      return {
+        externalProductId: item.productContentId != null ? String(item.productContentId) : item.id != null ? String(item.id) : undefined,
+        stockCode: typeof item.stockCode === 'string' ? item.stockCode : undefined,
+        barcode: typeof item.barcode === 'string' ? item.barcode : undefined,
+        title: typeof item.title === 'string' ? item.title : '(İsimsiz Ürün)',
+        salePrice: typeof item.salePrice === 'number' ? item.salePrice : Number(item.salePrice) || undefined,
+        listPrice: typeof item.listPrice === 'number' ? item.listPrice : Number(item.listPrice) || undefined,
+        quantity: typeof item.quantity === 'number' ? item.quantity : Number(item.quantity) || 0,
+        status: item.onSale ? 'ON_SALE' : item.approved ? 'APPROVED' : 'PENDING',
+        raw: item,
+      };
+    });
+
+    const totalCount =
+      typeof res.data?.totalElements === 'number' ? res.data.totalElements : products.length;
+
+    return { products, totalCount };
+  }
+
+  async fetchOrders(
+    accountId: string,
+    params: { updatedAfter?: Date; page?: number; size?: number; status?: string },
+  ): Promise<{ orders: NormalizedOrder[]; totalCount?: number }> {
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+    const query = new URLSearchParams();
+    query.set('page', String(Math.max(0, params.page ?? 0)));
+    query.set('size', String(Math.min(Math.max(params.size ?? 20, 1), 100)));
+    if (params.status) query.set('status', params.status);
+    if (params.updatedAfter) query.set('startDate', String(params.updatedAfter.getTime()));
+
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      `/integration/order/sellers/${sid}/orders?${query.toString()}`,
+    );
+
+    if (!res.ok) {
+      throw new BadRequestException(
+        res.errorMessage || `Trendyol sipariş listesi alınamadı (HTTP ${res.status ?? 'NETWORK'}).`,
+      );
+    }
+
+    const rawList = Array.isArray(res.data?.content) ? res.data.content : [];
+    const orders: NormalizedOrder[] = rawList.map((entry) => {
+      const pkg = (entry ?? {}) as Record<string, unknown>;
+      const rawLines = Array.isArray(pkg.lines) ? pkg.lines : [];
+      return {
+        externalOrderId: String(pkg.orderNumber ?? pkg.id ?? ''),
+        externalOrderNumber: pkg.orderNumber != null ? String(pkg.orderNumber) : undefined,
+        externalPackageId: pkg.id != null ? String(pkg.id) : undefined,
+        status: String(pkg.status ?? pkg.shipmentPackageStatus ?? 'UNKNOWN'),
+        totalAmount: typeof pkg.totalPrice === 'number' ? pkg.totalPrice : Number(pkg.totalPrice) || undefined,
+        orderedAt: typeof pkg.orderDate === 'number' ? new Date(pkg.orderDate) : undefined,
+        cargoDeadlineAt: typeof pkg.agreedDeliveryDate === 'number' ? new Date(pkg.agreedDeliveryDate) : undefined,
+        items: rawLines.map((line) => {
+          const l = (line ?? {}) as Record<string, unknown>;
+          return {
+            externalLineId: l.id != null ? String(l.id) : undefined,
+            stockCode: typeof l.merchantSku === 'string' ? l.merchantSku : undefined,
+            barcode: typeof l.barcode === 'string' ? l.barcode : undefined,
+            productName: typeof l.productName === 'string' ? l.productName : undefined,
+            quantity: Number(l.quantity) || 1,
+            unitPrice: Number(l.amount ?? l.price) || undefined,
+          };
+        }),
+        raw: pkg,
+      };
+    });
+
+    const totalCount =
+      typeof res.data?.totalElements === 'number' ? res.data.totalElements : orders.length;
+
+    return { orders, totalCount };
+  }
+
+  async pushStockBatch(
+    accountId: string,
+    items: Array<{ externalSku: string; barcode: string; quantity: number }>,
+    idempotencyKey: string,
+  ): Promise<BatchSubmissionResult> {
+    if (items.length === 0) {
+      throw new BadRequestException('Stok güncelleme listesi boş olamaz.');
+    }
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+    const { job } = await this.outbox.enqueue({
+      accountId,
+      jobType: 'TRENDYOL_STOCK_UPDATE',
+      priority: 1,
+      idempotencyKey,
+      payloadSummary: { count: items.length, barcodes: items.slice(0, 10).map((i) => i.barcode) },
+    });
+
+    const payloadItems = items.map((item) => ({
+      barcode: item.barcode || item.externalSku,
+      quantity: Math.max(0, Math.floor(item.quantity)),
+    }));
+
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'POST',
+      `/integration/inventory/sellers/${sid}/products/price-and-inventory`,
+      { items: payloadItems },
+      job.id,
+    );
+
+    if (!res.ok) {
+      const nonRetryable = res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429;
+      await this.outbox.recordFailure(job.id, res.errorMessage || `HTTP ${res.status}`, { nonRetryable });
+      return { syncJobId: job.id, externalBatchId: '', submittedCount: items.length, status: 'FAILED' };
+    }
+
+    const batchId = String(res.data?.batchRequestId ?? '');
+    await this.outbox.markSubmitted(job.id, batchId);
+    return { syncJobId: job.id, externalBatchId: batchId, submittedCount: items.length, status: 'SUBMITTED' };
+  }
+
+  async pushPriceBatch(
+    accountId: string,
+    items: Array<{
+      externalSku: string;
+      barcode: string;
+      salePrice: number;
+      listPrice?: number;
+      currency: 'TRY';
+    }>,
+    idempotencyKey: string,
+  ): Promise<BatchSubmissionResult> {
+    if (items.length === 0) {
+      throw new BadRequestException('Fiyat güncelleme listesi boş olamaz.');
+    }
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+    const { job } = await this.outbox.enqueue({
+      accountId,
+      jobType: 'TRENDYOL_PRICE_UPDATE',
+      priority: 5,
+      idempotencyKey,
+      payloadSummary: { count: items.length, barcodes: items.slice(0, 10).map((i) => i.barcode) },
+    });
+
+    const payloadItems = items.map((item) => {
+      const salePrice = Number(item.salePrice.toFixed(2));
+      const listPrice = Number(Math.max(salePrice, item.listPrice ?? salePrice).toFixed(2));
+      return {
+        barcode: item.barcode || item.externalSku,
+        salePrice,
+        listPrice,
+      };
+    });
+
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'POST',
+      `/integration/inventory/sellers/${sid}/products/price-and-inventory`,
+      { items: payloadItems },
+      job.id,
+    );
+
+    if (!res.ok) {
+      const nonRetryable = res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429;
+      await this.outbox.recordFailure(job.id, res.errorMessage || `HTTP ${res.status}`, { nonRetryable });
+      return { syncJobId: job.id, externalBatchId: '', submittedCount: items.length, status: 'FAILED' };
+    }
+
+    const batchId = String(res.data?.batchRequestId ?? '');
+    await this.outbox.markSubmitted(job.id, batchId);
+    return { syncJobId: job.id, externalBatchId: batchId, submittedCount: items.length, status: 'SUBMITTED' };
+  }
+
+  async getBatchStatus(accountId: string, externalBatchId: string) {
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      `/integration/product/sellers/${sid}/products/batch-requests/${encodeURIComponent(externalBatchId)}`,
+    );
+
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Trendyol batch durumu sorgulanamadı.');
+    }
+
+    const rawStatus = String(res.data?.status ?? 'IN_PROGRESS').toUpperCase();
+    const status: 'IN_PROGRESS' | 'COMPLETED' | 'FAILED' =
+      rawStatus === 'FAILED'
+        ? 'FAILED'
+        : rawStatus === 'COMPLETED'
+          ? 'COMPLETED'
+          : 'IN_PROGRESS';
+
+    const items = Array.isArray(res.data?.items) ? res.data.items : [];
+    const itemResults = items.map((it) => {
+      const obj = (it ?? {}) as Record<string, unknown>;
+      const reqItem = (obj.requestItem ?? {}) as Record<string, unknown>;
+      const reasons = Array.isArray(obj.failureReasons) ? obj.failureReasons.join('; ') : undefined;
+      return {
+        barcode: String(reqItem.barcode ?? ''),
+        success: String(obj.status ?? '').toUpperCase() === 'SUCCESS' && !reasons,
+        errorMessage: reasons,
+      };
+    });
+
+    return { status, itemResults };
+  }
+
+  async fetchReturns(
+    accountId: string,
+    params: { updatedAfter: Date; cursor?: string },
+  ): Promise<{ returns: NormalizedReturn[]; nextCursor?: string }> {
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+    const startMs = params.updatedAfter.getTime();
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      `/integration/order/sellers/${sid}/claims?startDate=${startMs}&page=0&size=50`,
+    );
+
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Trendyol iade talepleri alınamadı.');
+    }
+
+    const rawList = Array.isArray(res.data?.content) ? res.data.content : [];
+    const returns: NormalizedReturn[] = rawList.map((entry) => {
+      const c = (entry ?? {}) as Record<string, unknown>;
+      const items = Array.isArray(c.items) ? c.items : [];
+      const firstItem = (items[0] ?? {}) as Record<string, unknown>;
+      const claimItemStatus = (firstItem.claimItemStatus ?? {}) as Record<string, unknown>;
+      const customerReason = (firstItem.customerClaimItemReason ?? {}) as Record<string, unknown>;
+      return {
+        externalClaimId: String(c.id ?? ''),
+        externalOrderId: c.orderNumber != null ? String(c.orderNumber) : undefined,
+        status: String(claimItemStatus.name ?? c.claimStatus ?? 'CREATED'),
+        reason: typeof customerReason.name === 'string' ? customerReason.name : undefined,
+        raw: c,
+      };
+    });
+
+    return { returns };
+  }
+
+  async approveReturn(accountId: string, externalClaimId: string, itemIds: string[]): Promise<void> {
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+    const res = await this.requestJson(
+      accountId,
+      'PUT',
+      `/integration/order/sellers/${sid}/claims/${encodeURIComponent(externalClaimId)}/items/approve`,
+      { claimLineItemIdList: itemIds, params: {} },
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Trendyol iade onayı gönderilemedi.');
+    }
+  }
+
+  async rejectReturn(
+    accountId: string,
+    externalClaimId: string,
+    itemIds: string[],
+    reasonCode: string,
+    note?: string,
+  ): Promise<void> {
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+    const res = await this.requestJson(
+      accountId,
+      'POST',
+      `/integration/order/sellers/${sid}/claims/${encodeURIComponent(externalClaimId)}/issue`,
+      {
+        claimIssueReasonId: Number(reasonCode) || 1,
+        claimItemIdList: itemIds,
+        description: note || 'İade reddedildi.',
+      },
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Trendyol iade reddi gönderilemedi.');
+    }
+  }
+
+  async sendInvoiceLink(
+    accountId: string,
+    payload: {
+      externalOrderId: string;
+      externalPackageId?: string;
+      invoiceNumber: string;
+      invoiceUrl: string;
+      invoiceDate: Date;
+    },
+  ): Promise<void> {
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+    const res = await this.requestJson(
+      accountId,
+      'POST',
+      `/integration/sellers/${sid}/seller-invoice-links`,
+      {
+        invoiceLink: payload.invoiceUrl,
+        shipmentPackageId: Number(payload.externalPackageId) || payload.externalPackageId,
+        invoiceNumber: payload.invoiceNumber,
+        invoiceDateTime: Math.floor(payload.invoiceDate.getTime() / 1000),
+      },
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Trendyol fatura linki gönderilemedi.');
+    }
+  }
+
+  async getCategories(accountId: string): Promise<ExternalCategoryNode[]> {
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      '/integration/product/product-categories',
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Trendyol kategori ağacı alınamadı.');
+    }
+    const rawCats = Array.isArray(res.data?.categories) ? res.data.categories : [];
+    const mapNode = (node: unknown): ExternalCategoryNode => {
+      const c = (node ?? {}) as Record<string, unknown>;
+      const sub = Array.isArray(c.subCategories) ? c.subCategories.map(mapNode) : undefined;
+      return {
+        externalCategoryId: String(c.id ?? ''),
+        name: String(c.name ?? ''),
+        parentId: c.parentId != null ? String(c.parentId) : undefined,
+        children: sub,
+      };
+    };
+    return rawCats.map(mapNode);
+  }
+
+  async getCategoryAttributes(
+    accountId: string,
+    externalCategoryId: string,
+  ): Promise<ExternalAttributeDef[]> {
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      `/integration/product/product-categories/${encodeURIComponent(externalCategoryId)}/attributes`,
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Trendyol kategori özellikleri alınamadı.');
+    }
+    const rawAttrs = Array.isArray(res.data?.categoryAttributes) ? res.data.categoryAttributes : [];
+    return rawAttrs.map((entry) => {
+      const a = (entry ?? {}) as Record<string, unknown>;
+      const attr = (a.attribute ?? a) as Record<string, unknown>;
+      const vals = Array.isArray(a.attributeValues)
+        ? a.attributeValues.map((v) => {
+            const vo = (v ?? {}) as Record<string, unknown>;
+            return { id: String(vo.id ?? ''), name: String(vo.name ?? '') };
+          })
+        : undefined;
+      return {
+        externalAttributeId: String(attr.id ?? ''),
+        name: String(attr.name ?? ''),
+        isRequired: Boolean(a.required ?? false),
+        allowCustomValue: Boolean(a.allowCustom ?? false),
+        values: vals,
+      };
+    });
+  }
+
+  async createProductsBatch(
+    accountId: string,
+    products: NormalizedCatalogPayload[],
+    idempotencyKey: string,
+  ): Promise<BatchSubmissionResult> {
+    if (products.length === 0) {
+      throw new BadRequestException('Ürün oluşturma listesi boş olamaz.');
+    }
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+    const { job } = await this.outbox.enqueue({
+      accountId,
+      jobType: 'TRENDYOL_PRODUCT_CREATE',
+      priority: 10,
+      idempotencyKey,
+      payloadSummary: { count: products.length, barcodes: products.slice(0, 10).map((p) => p.barcode) },
+    });
+
+    const items = products.map((p) => {
+      const salePrice = Number(p.salePrice.toFixed(2));
+      const listPrice = Number(Math.max(salePrice, p.listPrice ?? salePrice).toFixed(2));
+      return {
+        barcode: p.barcode,
+        title: p.title,
+        productMainId: p.productMainId || p.externalSku,
+        brandId: Number(p.externalBrandId) || undefined,
+        categoryId: Number(p.externalCategoryId) || p.externalCategoryId,
+        quantity: Math.max(0, Math.floor(p.quantity)),
+        stockCode: p.externalSku,
+        dimensionalWeight: 1,
+        description: p.description || p.title,
+        currencyType: 'TRY',
+        listPrice,
+        salePrice,
+        vatRate: p.vatRate ?? 20,
+        images: p.images.map((url) => ({ url })),
+        attributes: p.attributes.map((a) => ({
+          attributeId: Number(a.attributeId) || a.attributeId,
+          ...(a.valueId ? { attributeValueId: Number(a.valueId) || a.valueId } : {}),
+          ...(a.customValue ? { customAttributeValue: a.customValue } : {}),
+        })),
+      };
+    });
+
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'POST',
+      `/integration/product/sellers/${sid}/v2/products`,
+      { items },
+      job.id,
+    );
+
+    if (!res.ok) {
+      const nonRetryable = res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429;
+      await this.outbox.recordFailure(job.id, res.errorMessage || `HTTP ${res.status}`, { nonRetryable });
+      return { syncJobId: job.id, externalBatchId: '', submittedCount: products.length, status: 'FAILED' };
+    }
+
+    const batchId = String(res.data?.batchRequestId ?? '');
+    await this.outbox.markSubmitted(job.id, batchId);
+    return { syncJobId: job.id, externalBatchId: batchId, submittedCount: products.length, status: 'SUBMITTED' };
+  }
+
+  private async loadCredentials(accountId: string): Promise<TrendyolCredentials> {
+    const account = await this.prisma.marketplaceAccount.findUnique({ where: { id: accountId } });
+    if (!account) {
+      throw new NotFoundException(`Pazaryeri hesabı bulunamadı: ${accountId}`);
+    }
+    const creds = this.cryptoSvc.decrypt<TrendyolCredentials>(account.credentialsEncrypted);
+    if (!creds.supplierId || !creds.apiKey || !creds.apiSecret) {
+      throw new BadRequestException('Trendyol hesabı için supplierId/apiKey/apiSecret eksik.');
+    }
+    return creds;
+  }
+
+  private buildHeaders(creds: TrendyolCredentials, hasBody: boolean): Record<string, string> {
+    const token = Buffer.from(`${creds.apiKey}:${creds.apiSecret}`).toString('base64');
+    const rawUa = (creds.userAgent || `${creds.supplierId} - SelfIntegration`)
+      .split('#')[0]
+      .trim();
+    const asciiUa = rawUa
+      .replace(/ğ/g, 'g')
+      .replace(/Ğ/g, 'G')
+      .replace(/ş/g, 's')
+      .replace(/Ş/g, 'S')
+      .replace(/ı/g, 'i')
+      .replace(/İ/g, 'I')
+      .replace(/ö/g, 'o')
+      .replace(/Ö/g, 'O')
+      .replace(/ü/g, 'u')
+      .replace(/Ü/g, 'U')
+      .replace(/ç/g, 'c')
+      .replace(/Ç/g, 'C')
+      .replace(/[^\x20-\x7E]/g, '')
+      .trim();
+    const userAgent =
+      creds.supplierId && !asciiUa.startsWith(creds.supplierId)
+        ? `${creds.supplierId} - ${asciiUa || 'SelfIntegration'}`
+        : asciiUa || `${creds.supplierId} - SelfIntegration`;
+
+    return {
+      Authorization: `Basic ${token}`,
+      'User-Agent': userAgent,
+      Accept: 'application/json',
+      ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
+    };
+  }
+
+  private async requestJson<T>(
+    accountId: string,
+    method: 'GET' | 'POST' | 'PUT',
+    path: string,
+    body?: unknown,
+    syncJobId?: string,
+  ): Promise<{ ok: boolean; status?: number; data?: T; errorMessage?: string }> {
+    const creds = await this.loadCredentials(accountId);
+    const correlationId = crypto.randomUUID();
+    const headers = this.buildHeaders(creds, body !== undefined);
+    const startedAt = Date.now();
+    let httpStatus: number | undefined;
+    let parsedBody: unknown;
+    let errorCategory: string | undefined;
+
+    try {
+      const response = await fetch(`${this.baseUrl}${path}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(15_000),
+      });
+      httpStatus = response.status;
+      const text = await response.text();
+      try {
+        parsedBody = text ? JSON.parse(text) : null;
+      } catch {
+        parsedBody = { rawText: text.slice(0, 1000) };
+      }
+
+      if (!response.ok) {
+        errorCategory =
+          httpStatus === 401 || httpStatus === 403
+            ? 'AUTH'
+            : httpStatus === 429
+              ? 'RATE_LIMIT'
+              : httpStatus >= 500
+                ? 'UPSTREAM_5XX'
+                : 'VALIDATION_4XX';
+      }
+
+      await this.safeLog({
+        accountId,
+        syncJobId,
+        correlationId,
+        channel: MarketplaceChannel.TRENDYOL,
+        method,
+        endpoint: path,
+        httpStatus,
+        requestHeaders: headers,
+        requestBody: body,
+        responseBody: parsedBody,
+        latencyMs: Date.now() - startedAt,
+        errorCategory,
+      });
+
+      if (!response.ok) {
+        const obj = (parsedBody && typeof parsedBody === 'object' ? parsedBody : {}) as Record<string, unknown>;
+        const msg =
+          (typeof obj.message === 'string' && obj.message) ||
+          (Array.isArray(obj.errors) ? JSON.stringify(obj.errors) : undefined) ||
+          `HTTP ${httpStatus}`;
+        return { ok: false, status: httpStatus, data: parsedBody as T, errorMessage: msg };
+      }
+      return { ok: true, status: httpStatus, data: parsedBody as T };
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : 'Trendyol ağ hatası';
+      await this.safeLog({
+        accountId,
+        syncJobId,
+        correlationId,
+        channel: MarketplaceChannel.TRENDYOL,
+        method,
+        endpoint: path,
+        httpStatus,
+        requestHeaders: headers,
+        requestBody: body,
+        responseBody: { error: errorMessage },
+        latencyMs: Date.now() - startedAt,
+        errorCategory: 'NETWORK',
+      });
+      return { ok: false, status: httpStatus, errorMessage };
+    }
+  }
+
+  private async safeLog(input: Parameters<MarketplaceLogService['record']>[0]): Promise<void> {
+    try {
+      await this.logSvc.record(input);
+    } catch {
+      // ignore logging error
+    }
+  }
+}

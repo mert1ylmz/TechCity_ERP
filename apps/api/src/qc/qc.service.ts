@@ -3,7 +3,9 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { normalizeBarcode } from '@techcity/shared';
 import { randomBytes } from 'crypto';
@@ -19,6 +21,7 @@ import {
 import { AuditContext, AuditService } from '../audit/audit.service';
 import { AuthUser } from '../auth/decorators';
 import { loadCategoryPathMap } from '../catalog/category-path';
+import { MarketplaceStockService } from '../marketplace/sync/marketplace-stock.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   AcceptQcReleaseDto,
@@ -106,7 +109,50 @@ export function makeDocNo(prefix: string): string {
 
 @Injectable()
 export class QcService {
-  constructor(private prisma: PrismaService, private audit: AuditService) {}
+  private readonly logger = new Logger(QcService.name);
+
+  constructor(
+    private prisma: PrismaService,
+    private audit: AuditService,
+    @Optional() private readonly marketplaceStock?: MarketplaceStockService,
+  ) {}
+
+  private async notifyMarketplaceStockSync(variantIds: string[], ctx: AuditContext) {
+    if (!this.marketplaceStock || variantIds.length === 0) return;
+    const uniqueVariantIds = [...new Set(variantIds.filter(Boolean))];
+    if (uniqueVariantIds.length === 0) return;
+
+    const eqByVariant = new Map<string, string | null>();
+    if (typeof (this.prisma as { variant?: { findMany?: unknown } }).variant?.findMany === 'function') {
+      try {
+        const variants = await this.prisma.variant.findMany({
+          where: { id: { in: uniqueVariantIds } },
+          select: { id: true, equivalenceGroupId: true },
+        });
+        for (const v of variants) {
+          eqByVariant.set(v.id, v.equivalenceGroupId ?? null);
+        }
+      } catch (err) {
+        this.logger.warn(
+          `Pazaryeri stok bildiriminde varyant bilgisi alınamadı: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    for (const vId of uniqueVariantIds) {
+      try {
+        await this.marketplaceStock.syncAffectedListings(
+          vId,
+          eqByVariant.get(vId) ?? null,
+          ctx,
+        );
+      } catch (err) {
+        this.logger.warn(
+          `Pazaryeri stok tetiklemesi başarısız (${vId}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
 
   private async resolveUserNames(ids: (string | null | undefined)[]): Promise<Map<string, string>> {
     const unique = [...new Set(ids.filter((x): x is string => Boolean(x)))];
@@ -572,15 +618,15 @@ export class QcService {
           qcCompletedBy: this.person(names, i.unit.qcCompletedById),
           release: i.releaseItem
             ? {
-                releaseId: i.releaseItem.releaseId,
-                releaseNo: i.releaseItem.release.releaseNo,
-                status: i.releaseItem.release.status,
-                decision: i.releaseItem.decision,
-                releasedAt: i.releaseItem.release.releasedAt,
-                acceptedAt: i.releaseItem.release.acceptedAt,
-                releasedBy: this.person(names, i.releaseItem.release.releasedById),
-                receivedBy: this.person(names, i.releaseItem.release.receivedById),
-              }
+              releaseId: i.releaseItem.releaseId,
+              releaseNo: i.releaseItem.release.releaseNo,
+              status: i.releaseItem.release.status,
+              decision: i.releaseItem.decision,
+              releasedAt: i.releaseItem.release.releasedAt,
+              acceptedAt: i.releaseItem.release.acceptedAt,
+              releasedBy: this.person(names, i.releaseItem.release.releasedById),
+              receivedBy: this.person(names, i.releaseItem.release.receivedById),
+            }
             : null,
         })),
       };
@@ -806,18 +852,18 @@ export class QcService {
         qcCompletedBy: this.person(names, u.qcCompletedById),
         latestTransfer: tr
           ? {
-              ...tr,
-              handedOverByName: tr.handedOverById ? names.get(tr.handedOverById) ?? 'Depo' : null,
-              acceptedByName: (tr.acceptedById ? names.get(tr.acceptedById) : null) ??
-                (tr.handedOverToId ? names.get(tr.handedOverToId) : null) ?? 'KK',
-            }
+            ...tr,
+            handedOverByName: tr.handedOverById ? names.get(tr.handedOverById) ?? 'Depo' : null,
+            acceptedByName: (tr.acceptedById ? names.get(tr.acceptedById) : null) ??
+              (tr.handedOverToId ? names.get(tr.handedOverToId) : null) ?? 'KK',
+          }
           : null,
         pendingRelease: rel
           ? {
-              ...rel,
-              releasedByName: rel.releasedById ? names.get(rel.releasedById) ?? 'KK' : null,
-              receivedByName: rel.receivedById ? names.get(rel.receivedById) ?? 'Depo' : null,
-            }
+            ...rel,
+            releasedByName: rel.releasedById ? names.get(rel.releasedById) ?? 'KK' : null,
+            receivedByName: rel.receivedById ? names.get(rel.receivedById) ?? 'Depo' : null,
+          }
           : null,
         inspections: u.inspections.map((ins) => ({
           ...ins,
@@ -995,6 +1041,8 @@ export class QcService {
 
       const now = new Date();
       const openInspection = unit.inspections[0];
+      const startedAt = openInspection?.startedAt ?? unit.qcStartedAt ?? now;
+      const durationSeconds = Math.max(0, Math.round((now.getTime() - startedAt.getTime()) / 1000));
 
       if (openInspection) {
         await tx.qcInspection.update({
@@ -1006,6 +1054,7 @@ export class QcService {
             passed: true,
             relabelRequired: true,
             completedAt: now,
+            durationSeconds,
           },
         });
       } else {
@@ -1017,8 +1066,9 @@ export class QcService {
             notes,
             passed: true,
             relabelRequired: true,
-            startedAt: unit.qcStartedAt ?? now,
+            startedAt,
             completedAt: now,
+            durationSeconds,
           },
         });
       }
@@ -1941,7 +1991,8 @@ export class QcService {
     }
 
     const unitIds = [...new Set(dto.unitIds)];
-    return this.prisma.$transaction(async (tx) => {
+    const affectedVariantIds = new Set<string>();
+    const result = await this.prisma.$transaction(async (tx) => {
       const loc = await tx.location.findUnique({
         where: { id: dto.targetLocationId },
         include: { warehouse: true },
@@ -1991,6 +2042,10 @@ export class QcService {
           );
         }
 
+        if (nextStatus === 'SELLABLE' || u.status === 'SELLABLE') {
+          if (u.variantId) affectedVariantIds.add(u.variantId);
+        }
+
         await tx.unit.update({
           where: { id: u.id },
           data: { status: nextStatus, locationId: loc.id },
@@ -2034,8 +2089,8 @@ export class QcService {
       const currentOccupancy =
         typeof tx.unit.count === 'function'
           ? await tx.unit.count({
-              where: { locationId: loc.id, status: { notIn: ['SOLD', 'SCRAP'] } },
-            })
+            where: { locationId: loc.id, status: { notIn: ['SOLD', 'SCRAP'] } },
+          })
           : units.length;
       const capacity = loc.capacity ?? null;
       const isOverCapacity = capacity != null && currentOccupancy > capacity;
@@ -2053,6 +2108,9 @@ export class QcService {
         overflowCount,
       };
     });
+
+    await this.notifyMarketplaceStockSync([...affectedVariantIds], ctx);
+    return result;
   }
 
   async scanPutawayUnit(user: AuthUser, ctx: AuditContext, dto: ScanPutawayUnitDto) {
@@ -2070,7 +2128,8 @@ export class QcService {
       throw new BadRequestException('Barkod veya ERP seri numarası boş olamaz');
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    let affectedVariantId: string | null = null;
+    const result = await this.prisma.$transaction(async (tx) => {
       const loc = await tx.location.findUnique({
         where: { id: dto.targetLocationId },
         include: { warehouse: true },
@@ -2175,6 +2234,9 @@ export class QcService {
       const previousLocationCode = unit.location?.code ?? null;
       const previousWarehouseName = unit.location?.warehouse?.name ?? null;
       const moveType: MovementType = nextStatus === 'SCRAP' ? 'SCRAP' : 'TRANSFER';
+      if (nextStatus === 'SELLABLE' || unit.status === 'SELLABLE') {
+        affectedVariantId = unit.variantId;
+      }
 
       await tx.unit.update({
         where: { id: unit.id },
@@ -2232,8 +2294,8 @@ export class QcService {
       const currentOccupancy =
         typeof tx.unit.count === 'function'
           ? await tx.unit.count({
-              where: { locationId: loc.id, status: { notIn: ['SOLD', 'SCRAP'] } },
-            })
+            where: { locationId: loc.id, status: { notIn: ['SOLD', 'SCRAP'] } },
+          })
           : 1;
       const capacity = loc.capacity ?? null;
       const isAtCapacity = capacity != null && currentOccupancy === capacity;
@@ -2275,6 +2337,11 @@ export class QcService {
         },
       };
     });
+
+    if (affectedVariantId) {
+      await this.notifyMarketplaceStockSync([affectedVariantId], ctx);
+    }
+    return result;
   }
 
   async undoPutawayUnits(user: AuthUser, ctx: AuditContext, dto: UndoPutawayDto) {
@@ -2288,7 +2355,8 @@ export class QcService {
     }
 
     const unitIds = [...new Set(dto.unitIds)];
-    return this.prisma.$transaction(async (tx) => {
+    const affectedVariantIds = new Set<string>();
+    const result = await this.prisma.$transaction(async (tx) => {
       const units = await tx.unit.findMany({
         where: { id: { in: unitIds } },
         include: { location: true },
@@ -2306,6 +2374,10 @@ export class QcService {
           throw new BadRequestException(
             `${u.erpSerial.trim()} raftan geri alınabilir durumda değil (Durum: ${u.status})`,
           );
+        }
+
+        if (u.status === 'SELLABLE' && u.variantId) {
+          affectedVariantIds.add(u.variantId);
         }
 
         const prevLocId = u.locationId;
@@ -2358,6 +2430,9 @@ export class QcService {
 
       return { ok: true, count: units.length };
     });
+
+    await this.notifyMarketplaceStockSync([...affectedVariantIds], ctx);
+    return result;
   }
 
   async lookupUnitForShelfAudit(code: string) {
@@ -2494,21 +2569,21 @@ export class QcService {
         inspectorName: r.inspectorId ? names.get(r.inspectorId) ?? 'Bilinmeyen Personel' : 'Sistem',
         transfer: tr
           ? {
-              transferNo: tr.transferNo,
-              handedOverByName: tr.handedOverById ? names.get(tr.handedOverById) ?? 'Depo' : null,
-              acceptedByName: (tr.acceptedById ? names.get(tr.acceptedById) : null) ??
-                (tr.handedOverToId ? names.get(tr.handedOverToId) : null) ?? 'KK',
-              acceptedAt: tr.acceptedAt,
-            }
+            transferNo: tr.transferNo,
+            handedOverByName: tr.handedOverById ? names.get(tr.handedOverById) ?? 'Depo' : null,
+            acceptedByName: (tr.acceptedById ? names.get(tr.acceptedById) : null) ??
+              (tr.handedOverToId ? names.get(tr.handedOverToId) : null) ?? 'KK',
+            acceptedAt: tr.acceptedAt,
+          }
           : null,
         release: rel
           ? {
-              releaseNo: rel.releaseNo,
-              releasedByName: rel.releasedById ? names.get(rel.releasedById) ?? 'KK' : null,
-              acceptedByName: (rel.acceptedById ? names.get(rel.acceptedById) : null) ??
-                (rel.receivedById ? names.get(rel.receivedById) : null) ?? 'Depo',
-              acceptedAt: rel.acceptedAt,
-            }
+            releaseNo: rel.releaseNo,
+            releasedByName: rel.releasedById ? names.get(rel.releasedById) ?? 'KK' : null,
+            acceptedByName: (rel.acceptedById ? names.get(rel.acceptedById) : null) ??
+              (rel.receivedById ? names.get(rel.receivedById) : null) ?? 'Depo',
+            acceptedAt: rel.acceptedAt,
+          }
           : null,
       };
     });
@@ -2548,11 +2623,11 @@ export class QcService {
       loadCategoryPathMap(this.prisma),
       typeof (this.prisma as any).stockMovement?.findMany === 'function'
         ? this.prisma.stockMovement.findMany({
-            where: isUuid
-              ? { unitId: clean, refType: 'QC_VARIANT_REASSIGN' }
-              : { unit: { erpSerial: clean }, refType: 'QC_VARIANT_REASSIGN' },
-            orderBy: { at: 'desc' },
-          })
+          where: isUuid
+            ? { unitId: clean, refType: 'QC_VARIANT_REASSIGN' }
+            : { unit: { erpSerial: clean }, refType: 'QC_VARIANT_REASSIGN' },
+          orderBy: { at: 'desc' },
+        })
         : Promise.resolve([]),
     ]);
 
@@ -2760,9 +2835,9 @@ export class QcService {
     return this.prisma.authorizedVendor.findMany({
       where: brand
         ? {
-            brand: { equals: brand, mode: 'insensitive' },
-            isActive: true,
-          }
+          brand: { equals: brand, mode: 'insensitive' },
+          isActive: true,
+        }
         : undefined,
       orderBy: [{ brand: 'asc' }, { name: 'asc' }],
     });
@@ -2821,14 +2896,14 @@ export class QcService {
         },
         ...(brand
           ? {
-              variant: {
-                product: {
-                  brand: {
-                    name: { equals: brand, mode: 'insensitive' },
-                  },
+            variant: {
+              product: {
+                brand: {
+                  name: { equals: brand, mode: 'insensitive' },
                 },
               },
-            }
+            },
+          }
           : {}),
       },
       orderBy: { createdAt: 'desc' },
@@ -2873,13 +2948,13 @@ export class QcService {
         warehouseName: u.location?.warehouse?.name ?? '-',
         serviceTicket: ticket
           ? {
-              id: ticket.id,
-              ticketNo: ticket.ticketNo,
-              issueDescription: ticket.issueDescription,
-              status: ticket.status,
-              vendorId: ticket.vendorId,
-              vendorName: ticket.vendor?.name ?? ticket.externalVendor,
-            }
+            id: ticket.id,
+            ticketNo: ticket.ticketNo,
+            issueDescription: ticket.issueDescription,
+            status: ticket.status,
+            vendorId: ticket.vendorId,
+            vendorName: ticket.vendor?.name ?? ticket.externalVendor,
+          }
           : null,
       };
     });
@@ -3502,11 +3577,11 @@ export class QcService {
       ...(query?.status ? { status: query.status } : {}),
       ...(scopeMe
         ? {
-            OR: [
-              { requestedById: user.id },
-              { assignedWarehouseUserId: user.id },
-            ],
-          }
+          OR: [
+            { requestedById: user.id },
+            { assignedWarehouseUserId: user.id },
+          ],
+        }
         : {}),
     };
 

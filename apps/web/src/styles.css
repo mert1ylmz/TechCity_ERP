@@ -1290,3 +1290,118 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   margin: 0 auto 14px auto;
   line-height: 1.5;
 }
+
+
+/* ── Semantik Rozet Renkleri ── */
+.badge.success { color: var(--ok); border-color: var(--ok-border); background: var(--ok-bg); }
+.badge.danger { color: var(--danger); border-color: var(--danger-border); background: var(--danger-bg); }
+.badge.warning { color: var(--warn); border-color: var(--warn-border); background: var(--warn-bg); }
+.badge.info { color: var(--accent); border-color: #bfdbfe; background: var(--accent-soft); }
+
+/* ── Pazaryeri Entegrasyon Paneli UX Bileşenleri ── */
+.mp-help-box {
+  background: var(--surface);
+  border: 1px solid #bfdbfe;
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  margin-bottom: 16px;
+  box-shadow: var(--shadow-sm);
+}
+
+.mp-help-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.mp-help-item {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.mp-help-item strong {
+  display: block;
+  color: var(--text);
+  margin-bottom: 3px;
+}
+
+.mp-account-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 14px;
+}
+
+.mp-account-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mp-account-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mp-channel-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+.mp-channel-pill.TRENDYOL { background: #fff7ed; color: #c2410c; border: 1px solid #fed7aa; }
+.mp-channel-pill.HEPSIBURADA { background: #fff1f2; color: #be123c; border: 1px solid #fecdd3; }
+.mp-channel-pill.N11 { background: #f5f3ff; color: #6d28d9; border: 1px solid #ddd6fe; }
+.mp-channel-pill.AMAZON { background: #fefce8; color: #a16207; border: 1px solid #fde047; }
+.mp-channel-pill.IDEFIX { background: #ecfeff; color: #0e7490; border: 1px solid #a5f3fc; }
+
+.mp-account-meta {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  font-size: 12.5px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+}
+
+.mp-account-diag {
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.mp-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.mp-search-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}

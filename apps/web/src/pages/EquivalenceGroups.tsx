@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import type { Me } from '../App';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
+import { SendToMarketplaceModal } from '../components/SendToMarketplaceModal';
 import { UniversalScanModal } from '../components/UniversalScanModal';
 import { useUiFeedback } from '../context/UiFeedbackContext';
 import {
@@ -91,6 +92,7 @@ export function EquivalenceGroups({ me }: { me: Me }) {
 
   const [showMergeModal, setShowMergeModal] = useState(false);
   const [mergeSourceId, setMergeSourceId] = useState('');
+  const [showMarketplaceModal, setShowMarketplaceModal] = useState(false);
 
   const [channelForm, setChannelForm] = useState({
     channel: 'HEPSIBURADA',
@@ -431,6 +433,15 @@ export function EquivalenceGroups({ me }: { me: Me }) {
                   )}
                 </div>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {me.permissions.includes('marketplace.manage') && (
+                    <button
+                      type="button"
+                      className="sm primary"
+                      onClick={() => setShowMarketplaceModal(true)}
+                    >
+                      🛒 Pazaryerine Gönder
+                    </button>
+                  )}
                   <button type="button" className="sm" onClick={() => setScanModalCode(detail.group.altCode)}>
                     🔍 Barkod Okuma Görünümü
                   </button>
@@ -1050,6 +1061,18 @@ export function EquivalenceGroups({ me }: { me: Me }) {
       )}
 
       {printLabels && <LabelPrintModal labels={printLabels} onClose={() => setPrintLabels(null)} />}
+      {showMarketplaceModal && detail && (
+        <SendToMarketplaceModal
+          equivalenceGroup={{
+            id: detail.group.id,
+            altCode: detail.group.altCode,
+            canonicalName: detail.group.canonicalName,
+            primaryBarcode: detail.members.find((m) => m.primaryBarcode)?.primaryBarcode ?? null,
+            unifiedSalePrice: detail.group.unifiedSalePrice,
+          }}
+          onClose={() => setShowMarketplaceModal(false)}
+        />
+      )}
       {scanModalCode !== null && (
         <UniversalScanModal initialCode={scanModalCode} onClose={() => setScanModalCode(null)} />
       )}
