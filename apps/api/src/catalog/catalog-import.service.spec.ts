@@ -635,5 +635,42 @@ describe('CatalogImportService — Alternatif Kod Çatısı & Dosya İçi Eşle�
         }),
       );
     });
+
+    it('Aynı barkoda sahip satırlar farklı birim maliyetle geldiğinde ağırlıklı ortalama hesaplar', async () => {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('Sheet1');
+      ws.addRow(['EAN', 'Ürün Adı', 'Adet', 'Birim Maliyet']);
+      ws.addRow(['0029981', 'Jbl Tune 530BT Multi Connect', 1, 1499]);
+      ws.addRow(['0029981', 'Jbl Tune 530BT Multi Connect', 1, 799]);
+      const buf = Buffer.from((await wb.xlsx.writeBuffer()) as ArrayBuffer);
+
+      const prismaMock: any = {
+        productBarcode: { findMany: jest.fn().mockResolvedValue([]) },
+        variant: { findMany: jest.fn().mockResolvedValue([]) },
+        brand: { findMany: jest.fn().mockResolvedValue([]) },
+        equivalenceGroup: { findMany: jest.fn().mockResolvedValue([]) },
+      };
+      const service = new CatalogImportService(prismaMock, { log: jest.fn() } as any);
+      const preview = await service.preview(
+        {
+          buffer: buf,
+          originalname: 'test.xlsx',
+          mimetype: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        } as any,
+        {
+          nameCol: 'Ürün Adı',
+          codeCol: 'EAN',
+          qtyCol: 'Adet',
+          costCol: 'Birim Maliyet',
+        },
+        { mode: 'PURCHASE_ORDER' },
+      );
+
+      expect(preview.rows).toHaveLength(1);
+      expect(preview.rows[0].qty).toBe(2);
+      expect(preview.rows[0].costPrice).toBe(1149);
+      expect(preview.rows[0].qty * preview.rows[0].costPrice!).toBe(2298);
+      expect(preview.rows[0].warnings.some((w: string) => w.includes('ağırlıklı ortalama'))).toBe(true);
+    });
   });
 });

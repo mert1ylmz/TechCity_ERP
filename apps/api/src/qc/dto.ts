@@ -8,6 +8,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  MaxLength,
   Min,
   MinLength,
   ValidateNested,
@@ -38,18 +39,24 @@ export class CompleteQcDto {
   @IsEnum(QcGrade)
   grade: QcGrade;
 
+  @IsString()
+  notes: string;
+
   @IsOptional()
   @IsString()
-  notes?: string;
+  warrantyNumber?: string;
 }
 
 export class CorrectQcDto {
   @IsEnum(QcGrade)
   grade: QcGrade;
 
+  @IsString()
+  notes: string;
+
   @IsOptional()
   @IsString()
-  notes?: string;
+  warrantyNumber?: string;
 
   @IsOptional()
   @IsString()
@@ -124,10 +131,6 @@ export class PutawayDto {
 
   @IsUUID()
   targetLocationId: string;
-
-  @IsOptional()
-  @IsBoolean()
-  forceGradeMismatch?: boolean;
 
   @IsOptional()
   @IsString()
@@ -212,10 +215,6 @@ export class ScanPutawayUnitDto {
   @IsString()
   @MinLength(1)
   barcode: string;
-
-  @IsOptional()
-  @IsBoolean()
-  forceGradeMismatch?: boolean;
 
   @IsOptional()
   @IsString()
@@ -408,5 +407,22 @@ export class RespondQcRequestDto {
   @IsOptional()
   @IsString()
   responseNote?: string;
+}
+
+export class ReassignQcUnitVariantDto {
+  @IsOptional()
+  @IsUUID()
+  targetVariantId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MinLength(2)
+  @MaxLength(120)
+  targetCode?: string;
+
+  @IsString()
+  @MinLength(5, { message: 'Ürün/barkod değişikliği için en az 5 karakterlik zorunlu yorum girilmelidir' })
+  @MaxLength(500)
+  reason!: string;
 }
 

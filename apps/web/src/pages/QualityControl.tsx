@@ -8,6 +8,7 @@ import { useUiFeedback } from '../context/UiFeedbackContext';
 import { CategoryPath } from '../components/CategoryPath';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { QcCardModal } from '../components/QcCardModal';
+import { playScanBeep as playBeep } from '../utils/scanSound';
 import {
   PersonRef,
   QC_GRADES,
@@ -106,6 +107,8 @@ interface QueueUnit {
   id: string;
   erpSerial: string;
   barcodeCode: string | null;
+  warrantyNumber?: string | null;
+  warrantyRequired?: boolean;
   status: string;
   qcGrade: string | null;
   qcNotes: string | null;
@@ -135,6 +138,17 @@ interface QueueUnit {
     product: { id: string; name: string; model: string | null };
     barcodes: { code: string }[];
   };
+}
+
+interface ReassignVariantHit {
+  variantId: string;
+  sku: string;
+  productId: string;
+  productName: string;
+  model: string | null;
+  imageUrl: string | null;
+  primaryBarcode: string;
+  barcodes: string[];
 }
 
 interface QcReleaseItemRow {
@@ -219,26 +233,6 @@ function fmt(iso?: string | null) {
   });
 }
 
-function playBeep(ok: boolean) {
-  try {
-    const AudioCtx =
-      window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = ok ? 'sine' : 'square';
-    osc.frequency.value = ok ? 1200 : 320;
-    gain.gain.value = 0.08;
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + (ok ? 0.08 : 0.18));
-  } catch {
-    // sessiz geç
-  }
-}
-
 interface QcRequestItem {
   id: string;
   requestNo: string;
@@ -268,6 +262,27 @@ interface QcRequestItem {
 }
 
 type TabKey = 'handover' | 'requests' | 'inspect' | 'release' | 'history';
+
+function countQcWords(text: string): number {
+  return text.trim().split(/\s+/).filter(Boolean).length;
+}
+
+const QC_NOTE_MAX_WORDS = 30;
+
+const CLIENT_WARRANTY_PATTERNS: RegExp[] = [
+  /robot\s*s[üu]p[üu]rge/i,
+  /roborock|dreame|roomba|viomi|ecovacs|deebot|vacuum[\s-]*mop/i,
+  /mutfak|blender|mikser|air[\s-]*fryer|frit[öo]z|tost\s*makine|[çc]ay\s*makine|kettle|su\s*[ıi]s[ıi]t[ıi]c[ıi]|do[ğg]ray[ıi]c[ıi]|rondo|ekmek\s*k[ıi]zartma|waffle|f[ıi]r[ıi]n|mikrodalga|ocak|davlumbaz/i,
+  /kahve\s*makine|espresso|t[üu]rk\s*kahvesi|filtre\s*kahve|kaps[üu]l\s*kahve|barista|delonghi|nespresso|tchibo|arzum\s*okka|karaca\s*hat[ıi]r/i,
+  /bilgisayar|laptop|notebook|ultrabook|macbook|masa[üu]st[üu]|all[\s-]*in[\s-]*one|mini\s*pc|monit[öo]r|ekran\s*kart[ıi]|anakart|i[şs]lemci|\bimac\b|mac\s*mini|mac\s*studio|chromebook|thinkpad|ideapad|zenbook|vivobook|legion|victus|omen|pavilion|inspiron|latitude|\bxps\b|predator|\bpc\b/i,
+];
+
+function checkUnitWarrantyRequired(unit?: QueueUnit | null): boolean {
+  if (!unit) return false;
+  if (unit.warrantyRequired !== undefined) return Boolean(unit.warrantyRequired);
+  const hay = [unit.variant.product.name, ...(unit.categoryPath ?? [])].join(' ');
+  return CLIENT_WARRANTY_PATTERNS.some((rx) => rx.test(hay));
+}
 
 export function QualityControl({ me }: { me: Me }) {
   const qc = useQueryClient();
@@ -329,11 +344,22 @@ export function QualityControl({ me }: { me: Me }) {
   const [activeUnit, setActiveUnit] = useState<QueueUnit | null>(null);
   const [grade, setGrade] = useState<string>('A');
   const [notes, setNotes] = useState('');
+  const [warrantyNumber, setWarrantyNumber] = useState('');
+
+  // Tab 2: ERP Seri → Ürün / EAN / SKU Değiştirme Modalı
+  const [reassignOpen, setReassignOpen] = useState(false);
+  const [reassignQuery, setReassignQuery] = useState('');
+  const [reassignSearching, setReassignSearching] = useState(false);
+  const [reassignResults, setReassignResults] = useState<ReassignVariantHit[]>([]);
+  const [selectedTargetVariant, setSelectedTargetVariant] = useState<ReassignVariantHit | null>(null);
+  const [reassignReason, setReassignReason] = useState('');
+  const [reassignBusy, setReassignBusy] = useState(false);
 
   // Tab 3: KK Yönetici Düzeltme & Depo Çıkış
   const [correctingUnit, setCorrectingUnit] = useState<QueueUnit | null>(null);
   const [corrGrade, setCorrGrade] = useState('A');
   const [corrNotes, setCorrNotes] = useState('');
+  const [corrWarrantyNumber, setCorrWarrantyNumber] = useState('');
   const [corrReason, setCorrReason] = useState('');
 
   const [selectedReleaseIds, setSelectedReleaseIds] = useState<string[]>([]);
@@ -640,6 +666,7 @@ export function QualityControl({ me }: { me: Me }) {
       setActiveUnit(unit);
       setGrade(unit.qcGrade || 'A');
       setNotes(unit.qcNotes || '');
+      setWarrantyNumber(unit.warrantyNumber || '');
       setScanSerial('');
       invalidateAll();
     } catch (err) {
@@ -653,6 +680,21 @@ export function QualityControl({ me }: { me: Me }) {
   const handleComplete = async (e: FormEvent) => {
     e.preventDefault();
     if (!activeUnit) return;
+    const trimmedNotes = notes.trim();
+    const wc = countQcWords(trimmedNotes);
+    if (!trimmedNotes) {
+      setError('Kalite kontrol yorumu girilmesi zorunludur.');
+      return;
+    }
+    if (wc > QC_NOTE_MAX_WORDS) {
+      setError(`Kalite kontrol yorumu en fazla ${QC_NOTE_MAX_WORDS} kelime olabilir (şu an: ${wc} kelime).`);
+      return;
+    }
+    const wReq = checkUnitWarrantyRequired(activeUnit);
+    if (wReq && !warrantyNumber.trim()) {
+      setError('Bu ürün grubu için garanti numarası girilmesi zorunludur (Robot Süpürge, Mutfak, Kahve/Espresso Makinesi, PC).');
+      return;
+    }
     setBusy(true);
     setError('');
     setSuccess('');
@@ -661,10 +703,12 @@ export function QualityControl({ me }: { me: Me }) {
         method: 'POST',
         body: JSON.stringify({
           grade,
-          notes: notes || undefined,
+          notes: trimmedNotes,
+          warrantyNumber: warrantyNumber.trim() || undefined,
         }),
       });
       setActiveUnit(null);
+      setWarrantyNumber('');
       setSuccess(
         `${res.labelPayload.erpSerial} (${res.labelPayload.productName}) için Derece ${grade} kaydedildi. KK Yöneticisi çıkış onayı bekliyor.`,
       );
@@ -677,11 +721,88 @@ export function QualityControl({ me }: { me: Me }) {
     }
   };
 
+  const openReassignModal = () => {
+    setReassignOpen(true);
+    setReassignQuery('');
+    setReassignResults([]);
+    setSelectedTargetVariant(null);
+    setReassignReason('');
+  };
+
+  const searchReassignVariants = async (queryText: string) => {
+    setReassignQuery(queryText);
+    const trimmed = queryText.trim();
+    if (trimmed.length < 2) {
+      setReassignResults([]);
+      return;
+    }
+    setReassignSearching(true);
+    try {
+      const hits = await api<ReassignVariantHit[]>(
+        `/qc/variants/search?q=${encodeURIComponent(trimmed)}`,
+      );
+      setReassignResults(hits);
+      // Tam barkod/SKU eşleşmesi tek sonuç döndürdüyse otomatik seç
+      if (
+        hits.length === 1 &&
+        (hits[0].primaryBarcode.toLowerCase() === trimmed.toLowerCase() ||
+          hits[0].sku.toLowerCase() === trimmed.toLowerCase() ||
+          hits[0].barcodes.some((b) => b.toLowerCase() === trimmed.toLowerCase()))
+      ) {
+        setSelectedTargetVariant(hits[0]);
+      }
+    } catch {
+      setReassignResults([]);
+    } finally {
+      setReassignSearching(false);
+    }
+  };
+
+  const submitReassignVariant = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!activeUnit) return;
+    const reason = reassignReason.trim();
+    if (reason.length < 5) {
+      setError('Ürün / EAN / SKU değişikliği için en az 5 karakterlik zorunlu yorum girilmelidir.');
+      return;
+    }
+    const targetCode = reassignQuery.trim();
+    if (!selectedTargetVariant && targetCode.length < 2) {
+      setError('Lütfen katalogdan yeni ürünü seçin veya geçerli bir EAN / SKU okutun.');
+      return;
+    }
+    setReassignBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await api<{
+        unit: QueueUnit;
+        changeNote: string;
+        labelPayload: PrintableLabel;
+      }>(`/qc/units/${activeUnit.id}/reassign-variant`, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(selectedTargetVariant ? { targetVariantId: selectedTargetVariant.variantId } : { targetCode }),
+          reason,
+        }),
+      });
+      setActiveUnit(res.unit);
+      setReassignOpen(false);
+      setSuccess(`✓ ${res.unit.erpSerial} seri numarasının ürün/barkod eşleşmesi güncellendi: ${res.unit.variant.product.name} (${res.labelPayload.barcodeCode})`);
+      invalidateAll();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setReassignBusy(false);
+    }
+  };
+
   // ── Tab 3 Handlers (KK Yönetici & Depo Çıkış) ──
   const openCorrect = (u: QueueUnit) => {
     setCorrectingUnit(u);
     setCorrGrade(u.qcGrade || 'A');
     setCorrNotes(u.qcNotes || '');
+    setCorrWarrantyNumber(u.warrantyNumber || '');
     setCorrReason('');
     setError('');
   };
@@ -689,6 +810,21 @@ export function QualityControl({ me }: { me: Me }) {
   const submitCorrection = async (e: FormEvent) => {
     e.preventDefault();
     if (!correctingUnit) return;
+    const trimmedNotes = corrNotes.trim();
+    const wc = countQcWords(trimmedNotes);
+    if (!trimmedNotes) {
+      setError('Kalite kontrol yorumu girilmesi zorunludur.');
+      return;
+    }
+    if (wc > QC_NOTE_MAX_WORDS) {
+      setError(`Kalite kontrol yorumu en fazla ${QC_NOTE_MAX_WORDS} kelime olabilir (şu an: ${wc} kelime).`);
+      return;
+    }
+    const wReq = checkUnitWarrantyRequired(correctingUnit);
+    if (wReq && !corrWarrantyNumber.trim()) {
+      setError('Bu ürün grubu için garanti numarası girilmesi zorunludur.');
+      return;
+    }
     setBusy(true);
     setError('');
     setSuccess('');
@@ -699,7 +835,8 @@ export function QualityControl({ me }: { me: Me }) {
           method: 'POST',
           body: JSON.stringify({
             grade: corrGrade,
-            notes: corrNotes || undefined,
+            notes: trimmedNotes,
+            warrantyNumber: corrWarrantyNumber.trim() || undefined,
             correctionReason: corrReason || undefined,
           }),
         },
@@ -1877,9 +2014,22 @@ export function QualityControl({ me }: { me: Me }) {
                 <h2>
                   Aktif QC Muayenesi — <span className="code-pill">{activeUnit.erpSerial}</span>
                 </h2>
-                <button type="button" className="sm" onClick={() => setActiveUnit(null)}>
-                  Kapat
-                </button>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  {canWriteQc && (
+                    <button
+                      type="button"
+                      className="sm"
+                      style={{ borderColor: '#f59e0b', background: '#fffbeb', color: '#92400e', fontWeight: 600 }}
+                      onClick={openReassignModal}
+                      title="Kutu içinden farklı renk/model ürün çıktıysa ERP serisine bağlı EAN / SKU / ürünü zorunlu yorumla değiştirin"
+                    >
+                      🔄 Ürün / EAN / SKU Değiştir
+                    </button>
+                  )}
+                  <button type="button" className="sm" onClick={() => setActiveUnit(null)}>
+                    Kapat
+                  </button>
+                </div>
               </div>
               <div style={{ padding: '18px 20px' }}>
                 <div className="meta-grid" style={{ marginBottom: 16 }}>
@@ -1942,14 +2092,56 @@ export function QualityControl({ me }: { me: Me }) {
                     </select>
                   </div>
                   <div className="field" style={{ flex: 2 }}>
-                    <label>QC Yorumu</label>
+                    <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span>QC Yorumu * (Zorunlu, En fazla {QC_NOTE_MAX_WORDS} kelime)</span>
+                      <span
+                        style={{
+                          fontSize: 11.5,
+                          fontWeight: 700,
+                          color: countQcWords(notes) > QC_NOTE_MAX_WORDS ? '#dc2626' : '#475569',
+                        }}
+                      >
+                        {countQcWords(notes)} / {QC_NOTE_MAX_WORDS} kelime
+                      </span>
+                    </label>
                     <input
+                      required
                       value={notes}
                       onChange={(e) => setNotes(e.target.value)}
-                      placeholder="Kozmetik, kutu, aksesuar veya arıza/servis gözlemi…"
+                      placeholder="Kozmetik, kutu, aksesuar veya arıza/servis gözlemi (en fazla 30 kelime)…"
                     />
                   </div>
                 </div>
+
+                {(() => {
+                  const warrantyReq = checkUnitWarrantyRequired(activeUnit);
+                  return (
+                    <div className="row" style={{ marginTop: 4 }}>
+                      <div className="field" style={{ maxWidth: 420 }}>
+                        <label style={{ color: warrantyReq ? '#b45309' : undefined, fontWeight: warrantyReq ? 700 : undefined }}>
+                          Garanti Numarası {warrantyReq ? '* (Bu ERP seri no için zorunlu)' : '(Opsiyonel · Bu ERP seri noya özel)'}
+                        </label>
+                        <input
+                          className="mono"
+                          required={warrantyReq}
+                          value={warrantyNumber}
+                          onChange={(e) => setWarrantyNumber(e.target.value)}
+                          placeholder={
+                            warrantyReq
+                              ? 'Zorunlu: Garanti belgesi / seri numarasını girin veya okutun…'
+                              : 'Varsa garanti numarasını girin…'
+                          }
+                          style={warrantyReq ? { borderColor: '#f59e0b', background: '#fffbeb' } : undefined}
+                        />
+                        {warrantyReq && (
+                          <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>
+                            Robot süpürge, mutfak ürünleri, kahve/espresso makineleri ve PC ürünlerinde zorunludur; muayene kartında ve serviste görünür.
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                   <button className="primary" disabled={busy}>
@@ -2511,8 +2703,31 @@ export function QualityControl({ me }: { me: Me }) {
               </select>
             </div>
             <div className="field">
-              <label>QC Yorumu</label>
-              <textarea rows={3} value={corrNotes} onChange={(e) => setCorrNotes(e.target.value)} />
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>QC Yorumu * (Zorunlu, En fazla {QC_NOTE_MAX_WORDS} kelime)</span>
+                <span
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: 700,
+                    color: countQcWords(corrNotes) > QC_NOTE_MAX_WORDS ? '#dc2626' : '#475569',
+                  }}
+                >
+                  {countQcWords(corrNotes)} / {QC_NOTE_MAX_WORDS} kelime
+                </span>
+              </label>
+              <textarea required rows={3} value={corrNotes} onChange={(e) => setCorrNotes(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>
+                Garanti Numarası {checkUnitWarrantyRequired(correctingUnit) ? '* (Zorunlu · Bu ERP Seriye Özel)' : '(Opsiyonel)'}
+              </label>
+              <input
+                className="mono"
+                required={checkUnitWarrantyRequired(correctingUnit)}
+                value={corrWarrantyNumber}
+                onChange={(e) => setCorrWarrantyNumber(e.target.value)}
+                placeholder="Garanti numarası…"
+              />
             </div>
             <div className="field">
               <label>Düzeltme Gerekçesi</label>
@@ -2537,6 +2752,146 @@ export function QualityControl({ me }: { me: Me }) {
       {printLabels && <LabelPrintModal labels={printLabels} onClose={() => setPrintLabels(null)} />}
       {selectedCardSerial && (
         <QcCardModal identifier={selectedCardSerial} onClose={() => setSelectedCardSerial(null)} />
+      )}
+
+      {reassignOpen && activeUnit && (
+        <div className="modal-backdrop" onClick={() => !reassignBusy && setReassignOpen(false)}>
+          <form className="modal-card" style={{ maxWidth: 640 }} onSubmit={submitReassignVariant} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3 style={{ margin: 0, fontSize: 16 }}>
+                🔄 Ürün / EAN / SKU Değiştir — <span className="code-pill">{activeUnit.erpSerial}</span>
+              </h3>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => !reassignBusy && setReassignOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+            <p className="muted" style={{ fontSize: 12.5, marginTop: 0 }}>
+              Kutu içinden farklı renk/model ürün çıkarsa doğru kutuya bu ERP seri etiketini yapıştırıp yeni EAN/SKU ile eşleştirin. ERP seri no aynı kalır; değişiklik ve yorum kayıt altına alınır.
+            </p>
+            <div
+              style={{
+                padding: '8px 12px',
+                borderRadius: 6,
+                background: 'var(--surface-subtle)',
+                border: '1px solid var(--border)',
+                marginBottom: 12,
+                fontSize: 12.5,
+              }}
+            >
+              <strong>Mevcut Kayıt:</strong> {activeUnit.variant.product.name} ·{' '}
+              <span className="code-pill">{activeUnit.variant.sku}</span> /{' '}
+              <span className="code-pill">{activeUnit.barcodeCode ?? activeUnit.variant.barcodes[0]?.code ?? activeUnit.variant.sku}</span>
+            </div>
+
+            <div className="field">
+              <label>Yeni Ürün EAN / Barkod, SKU veya Ürün Adı Ara *</label>
+              <input
+                autoFocus
+                value={reassignQuery}
+                onChange={(e) => {
+                  setSelectedTargetVariant(null);
+                  void searchReassignVariants(e.target.value);
+                }}
+                placeholder="Örn. yeni EAN barkodu okutun, SKU veya 'Huawei Siyah' yazın…"
+              />
+              {reassignSearching && <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>Katalogda aranıyor…</div>}
+              {reassignResults.length > 0 && (
+                <div
+                  style={{
+                    marginTop: 6,
+                    maxHeight: 200,
+                    overflowY: 'auto',
+                    border: '1px solid var(--border)',
+                    borderRadius: 6,
+                  }}
+                >
+                  {reassignResults.map((v) => {
+                    const isSel = selectedTargetVariant?.variantId === v.variantId;
+                    return (
+                      <button
+                        key={v.variantId}
+                        type="button"
+                        onClick={() => setSelectedTargetVariant(v)}
+                        style={{
+                          width: '100%',
+                          textAlign: 'left',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 10,
+                          padding: '8px 10px',
+                          border: 'none',
+                          borderBottom: '1px solid var(--border)',
+                          background: isSel ? '#eff6ff' : '#fff',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {v.imageUrl && (
+                          <img
+                            src={v.imageUrl}
+                            alt={v.productName}
+                            style={{ width: 32, height: 32, objectFit: 'contain', borderRadius: 4, border: '1px solid var(--border)', background: '#fff' }}
+                          />
+                        )}
+                        <div style={{ flex: 1 }}>
+                          <div style={{ fontWeight: 600, fontSize: 13 }}>{v.productName}</div>
+                          <div className="muted" style={{ fontSize: 11.5 }}>
+                            SKU: <span className="code-pill">{v.sku}</span> · Barkod: <span className="code-pill">{v.primaryBarcode}</span>
+                          </div>
+                        </div>
+                        {isSel && <span className="badge ACTIVE">Seçildi</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {selectedTargetVariant && (
+              <div
+                style={{
+                  padding: '8px 12px',
+                  borderRadius: 6,
+                  background: '#ecfdf5',
+                  border: '1px solid #86efac',
+                  marginBottom: 12,
+                  fontSize: 12.5,
+                }}
+              >
+                <strong>Yeni Eşleşme:</strong> {selectedTargetVariant.productName} ·{' '}
+                <span className="code-pill">{selectedTargetVariant.sku}</span> /{' '}
+                <span className="code-pill">{selectedTargetVariant.primaryBarcode}</span>
+              </div>
+            )}
+
+            <div className="field">
+              <label>Değişiklik Yorumu * (Zorunlu, En az 5 karakter)</label>
+              <textarea
+                required
+                minLength={5}
+                rows={3}
+                value={reassignReason}
+                onChange={(e) => setReassignReason(e.target.value)}
+                placeholder="Örn. Beyaz kutu açıldı, içinden siyah kulaklık çıktı. Siyah kutuya alınıp ERP etiketi yapıştırıldı ve siyah EAN ile eşleştirildi."
+              />
+            </div>
+
+            <div className="modal-actions">
+              <button type="button" onClick={() => setReassignOpen(false)} disabled={reassignBusy}>
+                Vazgeç
+              </button>
+              <button
+                className="primary"
+                disabled={reassignBusy || reassignReason.trim().length < 5 || (!selectedTargetVariant && reassignQuery.trim().length < 2)}
+              >
+                {reassignBusy ? 'Kaydediliyor…' : '✓ EAN / SKU & Ürünü Güncelle'}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </>
   );

@@ -16,6 +16,7 @@ import {
   DeliverServiceDispatchDto,
   HandoverServiceDispatchDto,
   PutawayDto,
+  ReassignQcUnitVariantDto,
   RespondQcRequestDto,
   ReturnServiceUnitDto,
   ScanPutawayUnitDto,
@@ -125,6 +126,23 @@ export class QcController {
   @Post('scan')
   scan(@CurrentUser() user: AuthUser, @AuditCtx() ctx: AuditContext, @Body() dto: ScanQcUnitDto) {
     return this.svc.scanForQc(user, ctx, dto.erpSerial);
+  }
+
+  @RequirePermissions('qc.write')
+  @Get('variants/search')
+  searchVariants(@Query('q') q?: string) {
+    return this.svc.searchCatalogVariantsForQc(q ?? '');
+  }
+
+  @RequirePermissions('qc.write')
+  @Post('units/:id/reassign-variant')
+  reassignVariant(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ReassignQcUnitVariantDto,
+  ) {
+    return this.svc.reassignUnitVariant(user, ctx, id, dto);
   }
 
   @RequirePermissions('qc.write')

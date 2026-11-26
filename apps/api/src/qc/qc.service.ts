@@ -5,6 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { normalizeBarcode } from '@techcity/shared';
 import { randomBytes } from 'crypto';
 import {
   MovementType,
@@ -33,6 +34,7 @@ import {
   DeliverServiceDispatchDto,
   HandoverServiceDispatchDto,
   PutawayDto,
+  ReassignQcUnitVariantDto,
   RespondQcRequestDto,
   ReturnServiceUnitDto,
   ScanPutawayUnitDto,
@@ -56,6 +58,41 @@ import {
 } from './qc-rules';
 
 type Tx = Prisma.TransactionClient;
+
+export const QC_NOTE_MAX_WORDS = 30;
+
+export function countQcWords(text: string): number {
+  return text.trim().split(/\s+/).filter(Boolean).length;
+}
+
+export function validateQcNotes(raw?: string | null): string {
+  const clean = (raw ?? '').trim();
+  if (!clean) {
+    throw new BadRequestException('Kalite kontrol yorumu girilmesi zorunludur.');
+  }
+  const wc = countQcWords(clean);
+  if (wc > QC_NOTE_MAX_WORDS) {
+    throw new BadRequestException(
+      `Kalite kontrol yorumu en fazla ${QC_NOTE_MAX_WORDS} kelime olabilir (şu an: ${wc} kelime).`,
+    );
+  }
+  return clean;
+}
+
+const WARRANTY_REQUIRED_PATTERNS: RegExp[] = [
+  /robot\s*s[üu]p[üu]rge/i,
+  /roborock|dreame|roomba|viomi|ecovacs|deebot|vacuum[\s-]*mop/i,
+  /mutfak|blender|mikser|air[\s-]*fryer|frit[öo]z|tost\s*makine|[çc]ay\s*makine|kettle|su\s*[ıi]s[ıi]t[ıi]c[ıi]|do[ğg]ray[ıi]c[ıi]|rondo|ekmek\s*k[ıi]zartma|waffle|f[ıi]r[ıi]n|mikrodalga|ocak|davlumbaz/i,
+  /kahve\s*makine|espresso|t[üu]rk\s*kahvesi|filtre\s*kahve|kaps[üu]l\s*kahve|barista|delonghi|nespresso|tchibo|arzum\s*okka|karaca\s*hat[ıi]r/i,
+  /bilgisayar|laptop|notebook|ultrabook|macbook|masa[üu]st[üu]|all[\s-]*in[\s-]*one|mini\s*pc|monit[öo]r|ekran\s*kart[ıi]|anakart|i[şs]lemci|\bimac\b|mac\s*mini|mac\s*studio|chromebook|thinkpad|ideapad|zenbook|vivobook|legion|victus|omen|pavilion|inspiron|latitude|\bxps\b|predator|\bpc\b/i,
+];
+
+/** Robot süpürge, mutfak, kahve/espresso makinesi ve PC ürünlerinde garanti numarası zorunlu tutulur. */
+export function isWarrantyNumberRequired(productName?: string | null, categoryPath?: string[] | null): boolean {
+  const haystack = [productName ?? '', ...(categoryPath ?? [])].join(' ').trim();
+  if (!haystack) return false;
+  return WARRANTY_REQUIRED_PATTERNS.some((rx) => rx.test(haystack));
+}
 
 export function makeDocNo(prefix: string): string {
   const now = new Date();
@@ -296,7 +333,7 @@ export class QcService {
           include: {
             _count: {
               select: {
-                units: { where: { status: { notIn: ['SOLD', 'SCRAP'] } } },
+                units: { where: { status: { notIn: ['SOLD', 'SCRAP', 'CANCELLED'] } } },
               },
             },
           },
@@ -759,10 +796,12 @@ export class QcService {
     return units.map((u) => {
       const tr = u.qcTransferItems[0]?.transfer;
       const rel = u.qcReleaseItems[0]?.release;
+      const catPath = categoryPaths.get(u.variant.product.categoryId) ?? [];
       return {
         ...u,
         erpSerial: u.erpSerial.trim(),
-        categoryPath: categoryPaths.get(u.variant.product.categoryId) ?? [],
+        categoryPath: catPath,
+        warrantyRequired: isWarrantyNumberRequired(u.variant.product.name, catPath),
         qcStartedBy: this.person(names, u.qcStartedById),
         qcCompletedBy: this.person(names, u.qcCompletedById),
         latestTransfer: tr
@@ -883,10 +922,12 @@ export class QcService {
           tx,
         );
 
+        const updatedCatPath = categoryPaths.get(updated.variant.product.categoryId) ?? [];
         return {
           ...updated,
           erpSerial: updated.erpSerial.trim(),
-          categoryPath: categoryPaths.get(updated.variant.product.categoryId) ?? [],
+          categoryPath: updatedCatPath,
+          warrantyRequired: isWarrantyNumberRequired(updated.variant.product.name, updatedCatPath),
           inspectorName,
           handoverChain,
         };
@@ -898,36 +939,42 @@ export class QcService {
         tx,
       );
 
+      const unitCatPath = categoryPaths.get(unit.variant.product.categoryId) ?? [];
       return {
         ...unit,
         erpSerial: unit.erpSerial.trim(),
-        categoryPath: categoryPaths.get(unit.variant.product.categoryId) ?? [],
+        categoryPath: unitCatPath,
+        warrantyRequired: isWarrantyNumberRequired(unit.variant.product.name, unitCatPath),
         inspectorName,
         handoverChain,
       };
     });
   }
 
-  /** KK Elemanı yalnızca Kalite Derecesi + QC Yorumu girer ve etiket basar (V/K ve hedef raf yok). */
+  /** KK Elemanı Kalite Derecesi + Zorunlu QC Yorumu (max 30 kelime) + gereken ürünlerde Garanti Numarası girer ve etiket basar. */
   async completeQc(user: AuthUser, ctx: AuditContext, unitId: string, dto: CompleteQcDto) {
+    const notes = validateQcNotes(dto.notes);
     return this.prisma.$transaction(async (tx) => {
-      const unit = await tx.unit.findUnique({
-        where: { id: unitId },
-        include: {
-          variant: {
-            include: {
-              product: { select: { id: true, name: true } },
-              barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
-              equivalenceGroup: { select: { altCode: true, status: true } },
+      const [unit, categoryPaths] = await Promise.all([
+        tx.unit.findUnique({
+          where: { id: unitId },
+          include: {
+            variant: {
+              include: {
+                product: { select: { id: true, name: true, categoryId: true } },
+                barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+                equivalenceGroup: { select: { altCode: true, status: true } },
+              },
+            },
+            inspections: {
+              where: { completedAt: null },
+              orderBy: { startedAt: 'desc' },
+              take: 1,
             },
           },
-          inspections: {
-            where: { completedAt: null },
-            orderBy: { startedAt: 'desc' },
-            take: 1,
-          },
-        },
-      });
+        }),
+        loadCategoryPathMap(tx),
+      ]);
       if (!unit) throw new NotFoundException('Cihaz bulunamadı');
       if (!canCompleteQc(unit.status)) {
         throw new BadRequestException(
@@ -935,8 +982,18 @@ export class QcService {
         );
       }
 
+      const catPath = unit.variant.product.categoryId
+        ? categoryPaths.get(unit.variant.product.categoryId) ?? []
+        : [];
+      const warrantyReq = isWarrantyNumberRequired(unit.variant.product.name, catPath);
+      const warrantyNumber = dto.warrantyNumber?.trim() || unit.warrantyNumber?.trim() || null;
+      if (warrantyReq && !warrantyNumber) {
+        throw new BadRequestException(
+          'Bu ürün grubu için garanti numarası girilmesi zorunludur (Robot Süpürge, Mutfak, Kahve/Espresso Makinesi, PC).',
+        );
+      }
+
       const now = new Date();
-      const notes = dto.notes?.trim() || null;
       const openInspection = unit.inspections[0];
 
       if (openInspection) {
@@ -972,6 +1029,7 @@ export class QcService {
           status: 'QC_DONE_AWAITING_RELEASE',
           qcGrade: dto.grade,
           qcNotes: notes,
+          ...(warrantyNumber !== null ? { warrantyNumber } : {}),
           qcCompletedAt: now,
           qcCompletedById: user.id,
         },
@@ -1048,23 +1106,27 @@ export class QcService {
 
   /** KK Yöneticisi kaydı günceller — eski kayıt silinmez, düzeltme kaydı eklenir. */
   async correctQc(user: AuthUser, ctx: AuditContext, unitId: string, dto: CorrectQcDto) {
+    const notes = validateQcNotes(dto.notes);
     return this.prisma.$transaction(async (tx) => {
-      const unit = await tx.unit.findUnique({
-        where: { id: unitId },
-        include: {
-          variant: {
-            include: {
-              product: { select: { id: true, name: true } },
-              barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
-              equivalenceGroup: { select: { altCode: true, status: true } },
+      const [unit, categoryPaths] = await Promise.all([
+        tx.unit.findUnique({
+          where: { id: unitId },
+          include: {
+            variant: {
+              include: {
+                product: { select: { id: true, name: true, categoryId: true } },
+                barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+                equivalenceGroup: { select: { altCode: true, status: true } },
+              },
+            },
+            inspections: { orderBy: { createdAt: 'desc' }, take: 1 },
+            qcReleaseItems: {
+              where: { release: { status: 'PENDING_ACCEPTANCE' } },
             },
           },
-          inspections: { orderBy: { createdAt: 'desc' }, take: 1 },
-          qcReleaseItems: {
-            where: { release: { status: 'PENDING_ACCEPTANCE' } },
-          },
-        },
-      });
+        }),
+        loadCategoryPathMap(tx),
+      ]);
       if (!unit) throw new NotFoundException('Cihaz bulunamadı');
       if (!canCorrectQc(unit.status)) {
         throw new BadRequestException(
@@ -1072,9 +1134,22 @@ export class QcService {
         );
       }
 
+      const catPath = unit.variant.product.categoryId
+        ? categoryPaths.get(unit.variant.product.categoryId) ?? []
+        : [];
+      const warrantyReq = isWarrantyNumberRequired(unit.variant.product.name, catPath);
+      const warrantyNumber =
+        dto.warrantyNumber !== undefined
+          ? dto.warrantyNumber.trim() || null
+          : unit.warrantyNumber?.trim() || null;
+      if (warrantyReq && !warrantyNumber) {
+        throw new BadRequestException(
+          'Bu ürün grubu için garanti numarası girilmesi zorunludur (Robot Süpürge, Mutfak, Kahve/Espresso Makinesi, PC).',
+        );
+      }
+
       const prev = unit.inspections[0];
       const now = new Date();
-      const notes = dto.notes?.trim() || null;
       const reason = dto.correctionReason?.trim() || 'KK yöneticisi güncellemesi';
       const gradeChanged = unit.qcGrade !== dto.grade;
 
@@ -1099,6 +1174,7 @@ export class QcService {
         data: {
           qcGrade: dto.grade,
           qcNotes: notes,
+          ...(dto.warrantyNumber !== undefined ? { warrantyNumber } : {}),
         },
         include: {
           location: { include: { warehouse: true } },
@@ -1176,6 +1252,258 @@ export class QcService {
         },
         inspectorName,
         handoverChain,
+      };
+    });
+  }
+
+  /** KK aşamasında yanlış kutu/renk/varyant çıkan cihaz için katalogdan hedef ürün/barkod/SKU arar. */
+  async searchCatalogVariantsForQc(rawQuery: string) {
+    const q = rawQuery.trim();
+    if (q.length < 2) return [];
+    const clean = normalizeBarcode(q);
+    const stripped = clean.replace(/^0+/, '');
+    const candidates = [...new Set([clean, stripped, stripped ? `0${stripped}` : '', `0${clean}`].filter(Boolean))];
+
+    const variants = await this.prisma.variant.findMany({
+      where: {
+        status: { not: 'ARCHIVED' },
+        OR: [
+          { sku: { contains: q, mode: 'insensitive' } },
+          { sku2: { contains: q, mode: 'insensitive' } },
+          { supplierCode: { contains: q, mode: 'insensitive' } },
+          ...(candidates.length > 0 ? [{ barcodes: { some: { code: { in: candidates } } } }] : []),
+          { barcodes: { some: { code: { contains: q, mode: 'insensitive' } } } },
+          { product: { name: { contains: q, mode: 'insensitive' } } },
+          { product: { model: { contains: q, mode: 'insensitive' } } },
+        ],
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: 15,
+      include: {
+        product: { select: { id: true, name: true, model: true, imageUrl: true } },
+        barcodes: { orderBy: { isPrimary: 'desc' }, select: { code: true, isPrimary: true } },
+      },
+    });
+
+    return variants.map((v) => ({
+      variantId: v.id,
+      sku: v.sku,
+      productId: v.product.id,
+      productName: v.product.name,
+      model: v.product.model,
+      imageUrl: v.product.imageUrl ?? null,
+      primaryBarcode: v.barcodes.find((b) => b.isPrimary)?.code ?? v.barcodes[0]?.code ?? v.sku,
+      barcodes: v.barcodes.map((b) => b.code),
+    }));
+  }
+
+  /**
+   * KK personeli kutu içerisinden farklı renk/model/varyant ürün çıkması halinde
+   * ERP seri numarasını koruyarak cihaza bağlı ürün varyantını / EAN / SKU kodunu değiştirir.
+   * İşlem için en az 5 karakterlik zorunlu yorum gerekir.
+   */
+  async reassignUnitVariant(user: AuthUser, ctx: AuditContext, unitId: string, dto: ReassignQcUnitVariantDto) {
+    const reason = dto.reason?.trim() ?? '';
+    if (reason.length < 5) {
+      throw new BadRequestException('Ürün / EAN / SKU değişikliği için en az 5 karakterlik zorunlu yorum girilmelidir');
+    }
+    const rawCode = dto.targetCode?.trim() ?? '';
+    if (!dto.targetVariantId && rawCode.length < 2) {
+      throw new BadRequestException('Yeni ürün varyantı seçilmeli veya geçerli bir EAN / SKU girilmelidir');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const unit = await tx.unit.findUnique({
+        where: { id: unitId },
+        include: {
+          variant: {
+            include: {
+              product: { select: { id: true, name: true, model: true, categoryId: true } },
+              barcodes: { orderBy: { isPrimary: 'desc' } },
+            },
+          },
+        },
+      });
+      if (!unit) throw new NotFoundException('Cihaz bulunamadı');
+
+      if (!['QC_PENDING', 'QC_IN_PROGRESS', 'QC_DONE_AWAITING_RELEASE'].includes(unit.status)) {
+        throw new BadRequestException(
+          `Ürün/barkod değişikliği yalnızca Kalite Kontrol aşamasındaki cihazlarda yapılabilir (Mevcut durum: ${unit.status})`,
+        );
+      }
+
+      const variantInclude = {
+        product: { select: { id: true, name: true, model: true, categoryId: true, imageUrl: true } },
+        barcodes: { orderBy: { isPrimary: 'desc' as const } },
+        equivalenceGroup: { select: { altCode: true, status: true } },
+      };
+
+      let matchedBarcodeCode: string | null = null;
+      let targetVariant: any = null;
+
+      if (dto.targetVariantId) {
+        targetVariant = await tx.variant.findFirst({
+          where: { id: dto.targetVariantId, status: { not: 'ARCHIVED' } },
+          include: variantInclude,
+        });
+      } else {
+        const clean = normalizeBarcode(rawCode);
+        const stripped = clean.replace(/^0+/, '');
+        const candidates = [...new Set([clean, stripped, stripped ? `0${stripped}` : '', `0${clean}`].filter(Boolean))];
+        if (candidates.length > 0 && typeof (tx as any).productBarcode?.findFirst === 'function') {
+          const pb = await tx.productBarcode.findFirst({
+            where: { code: { in: candidates }, variant: { status: { not: 'ARCHIVED' } } },
+            include: { variant: { include: variantInclude } },
+          });
+          if (pb?.variant) {
+            targetVariant = pb.variant;
+            matchedBarcodeCode = pb.code;
+          }
+        }
+        if (!targetVariant) {
+          targetVariant = await tx.variant.findFirst({
+            where: {
+              status: { not: 'ARCHIVED' },
+              OR: [
+                { sku: { equals: rawCode, mode: 'insensitive' } },
+                { sku2: { equals: rawCode, mode: 'insensitive' } },
+                { supplierCode: { equals: rawCode, mode: 'insensitive' } },
+              ],
+            },
+            include: variantInclude,
+          });
+        }
+      }
+
+      if (!targetVariant || !targetVariant.product) {
+        throw new NotFoundException('Girilen EAN / Barkod veya SKU katalogda bulunamadı');
+      }
+
+      const targetBarcodes: { code: string; isPrimary?: boolean }[] = targetVariant.barcodes ?? [];
+      const newBarcodeCode =
+        matchedBarcodeCode ??
+        targetBarcodes.find((b) => b.isPrimary)?.code ??
+        targetBarcodes[0]?.code ??
+        targetVariant.sku;
+
+      if (targetVariant.id === unit.variantId && newBarcodeCode === unit.barcodeCode) {
+        throw new BadRequestException('Seçilen ürün/barkod mevcut kayıtla aynı');
+      }
+
+      const oldVariantId = unit.variantId;
+      const oldProductName = unit.variant.product.name;
+      const oldSku = unit.variant.sku;
+      const oldBarcode =
+        unit.originalBarcodeCode ?? unit.barcodeCode ?? unit.variant.barcodes[0]?.code ?? unit.variant.sku;
+
+      const updated = await tx.unit.update({
+        where: { id: unit.id },
+        data: {
+          variantId: targetVariant.id,
+          barcodeCode: newBarcodeCode,
+          originalBarcodeCode: newBarcodeCode,
+        },
+        include: {
+          location: { include: { warehouse: true } },
+          variant: {
+            include: {
+              product: { select: { id: true, name: true, model: true, categoryId: true } },
+              barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
+              equivalenceGroup: { select: { altCode: true, status: true } },
+            },
+          },
+          inspections: { orderBy: { createdAt: 'desc' }, take: 5 },
+          qcTransferItems: {
+            orderBy: { transfer: { createdAt: 'desc' } },
+            take: 1,
+            include: { transfer: true },
+          },
+          qcReleaseItems: {
+            orderBy: { release: { createdAt: 'desc' } },
+            take: 1,
+            include: { release: true },
+          },
+        },
+      });
+
+      const changeNote = `KK Ürün/Barkod Değişimi: ${oldProductName} (${oldSku} / ${oldBarcode}) → ${targetVariant.product.name} (${targetVariant.sku} / ${newBarcodeCode}) · Yorum: ${reason}`;
+
+      await tx.stockMovement.create({
+        data: {
+          unitId: unit.id,
+          type: 'ADJUSTMENT',
+          fromLocationId: unit.locationId,
+          toLocationId: unit.locationId,
+          userId: user.id,
+          refType: 'QC_VARIANT_REASSIGN',
+          refId: unit.id,
+          note: changeNote,
+        },
+      });
+
+      await this.event(tx, {
+        actorId: user.id,
+        eventType: 'QC_VARIANT_REASSIGN',
+        unitId: unit.id,
+        note: changeNote,
+        data: {
+          batchId: unit.purchaseBatchId ?? null,
+          erpSerial: unit.erpSerial.trim(),
+          oldVariantId,
+          oldProductName,
+          oldSku,
+          oldBarcode,
+          newVariantId: targetVariant.id,
+          newProductName: targetVariant.product.name,
+          newSku: targetVariant.sku,
+          newBarcode: newBarcodeCode,
+          reason,
+        },
+      });
+
+      await this.audit.log(
+        ctx,
+        'QC_VARIANT_REASSIGN',
+        'Unit',
+        unit.id,
+        { variantId: oldVariantId, sku: oldSku, barcodeCode: oldBarcode, productName: oldProductName },
+        { variantId: targetVariant.id, sku: targetVariant.sku, barcodeCode: newBarcodeCode, productName: targetVariant.product.name, reason },
+        tx,
+      );
+
+      const categoryPaths =
+        typeof (tx as any).category?.findMany === 'function'
+          ? await loadCategoryPathMap(tx)
+          : new Map<string, string[]>();
+      const newCatPath = targetVariant.product.categoryId
+        ? categoryPaths.get(targetVariant.product.categoryId) ?? []
+        : [];
+      const { handoverChain, inspectorName } = await this.buildHandoverChain(
+        updated,
+        { id: user.id, fullName: user.fullName },
+        tx,
+      );
+      const altCode =
+        updated.variant.equivalenceGroup?.status === 'ACTIVE' ? updated.variant.equivalenceGroup.altCode : undefined;
+
+      return {
+        unit: {
+          ...updated,
+          erpSerial: updated.erpSerial.trim(),
+          categoryPath: newCatPath,
+          warrantyRequired: isWarrantyNumberRequired(updated.variant.product.name, newCatPath),
+          inspectorName,
+          handoverChain,
+        },
+        changeNote,
+        labelPayload: {
+          unitId: updated.id,
+          erpSerial: updated.erpSerial.trim(),
+          barcodeCode: newBarcodeCode,
+          ...(altCode ? { altCode } : {}),
+          productName: updated.variant.product.name,
+          grade: updated.qcGrade ?? undefined,
+        },
       };
     });
   }
@@ -1627,37 +1955,30 @@ export class QcService {
         throw new NotFoundException('Seçilen cihazlardan biri bulunamadı');
       }
 
-      if (!dto.forceGradeMismatch) {
-        const mismatches: { erpSerial: string; actualGrade: string | null; expectedGrade: string | null; reason: string }[] = [];
-        for (const u of units) {
-          const compat = checkShelfGradeCompatibility(
-            u.qcGrade,
-            loc.code,
-            loc.targetGrade,
-            loc.warehouse?.category,
-          );
-          if (!compat.compatible) {
-            mismatches.push({
-              erpSerial: u.erpSerial.trim(),
-              actualGrade: compat.actualGrade,
-              expectedGrade: compat.expectedGrade,
-              reason: compat.reason ?? 'Kalite derecesi uyuşmazlığı',
-            });
-          }
+      const mismatches: { erpSerial: string; actualGrade: string | null; expectedGrade: string | null; reason: string }[] = [];
+      for (const u of units) {
+        const compat = checkShelfGradeCompatibility(
+          u.qcGrade,
+          loc.code,
+          loc.targetGrade,
+          loc.warehouse?.category,
+          loc.type,
+        );
+        if (!compat.compatible) {
+          mismatches.push({
+            erpSerial: u.erpSerial.trim(),
+            actualGrade: compat.actualGrade,
+            expectedGrade: compat.expectedGrade,
+            reason: compat.reason ?? 'Kalite derecesi uyuşmazlığı',
+          });
         }
-        if (mismatches.length > 0) {
-          return {
-            ok: false,
-            requiresConfirmation: true,
-            mismatchReason:
-              mismatches.length === 1
-                ? mismatches[0].reason
-                : `${mismatches.length} cihazın kalite derecesi hedef raf (${loc.code}) ile uyuşmuyor (Örn: ${mismatches[0].erpSerial} → Derece ${mismatches[0].actualGrade ?? '—'}).`,
-            mismatches,
-            locationCode: loc.code,
-            warehouseName: loc.warehouse.name,
-          };
-        }
+      }
+      if (mismatches.length > 0) {
+        throw new BadRequestException(
+          mismatches.length === 1
+            ? `${mismatches[0].reason} Ürün farklı dereceli rafa yerleştirilemez.`
+            : `${mismatches.length} cihazın kalite derecesi hedef raf (${loc.code}) ile uyuşmuyor (Örn: ${mismatches[0].erpSerial} → Derece ${mismatches[0].actualGrade ?? '—'}). Ürün farklı dereceli rafa yerleştirilemez.`,
+        );
       }
 
       const nextStatus = statusForPutawayLocation(loc.type);
@@ -1834,46 +2155,19 @@ export class QcService {
         );
       }
 
-      // Kalite derecesi / raf uyumu kontrolü (onaylanmadıysa uyarı döndür)
+      // Kalite derecesi / raf uyumu kontrolü (katı kural: derece uyuşmuyorsa kesinlikle yerleştirilmez)
       const compat = checkShelfGradeCompatibility(
         unit.qcGrade,
         loc.code,
         loc.targetGrade,
         loc.warehouse.category,
+        loc.type,
       );
 
-      if (!compat.compatible && !dto.forceGradeMismatch) {
-        return {
-          ok: false,
-          requiresConfirmation: true,
-          mismatchReason: compat.reason,
-          expectedGrade: compat.expectedGrade,
-          actualGrade: compat.actualGrade,
-          scannedBarcode: clean,
-          unit: {
-            id: unit.id,
-            erpSerial: unit.erpSerial.trim(),
-            barcodeCode: unit.barcodeCode,
-            qcGrade: unit.qcGrade,
-            qcNotes: unit.qcNotes,
-            productName: unit.variant.product.name,
-            productId: unit.variant.product.id,
-            sku: unit.variant.sku,
-            altCode:
-              unit.variant.equivalenceGroup?.status === 'ACTIVE'
-                ? unit.variant.equivalenceGroup.altCode
-                : null,
-            previousLocationCode: unit.location?.code ?? null,
-          },
-          location: {
-            id: loc.id,
-            code: loc.code,
-            warehouseName: loc.warehouse.name,
-            warehouseCode: loc.warehouse.code,
-            capacity: loc.capacity ?? null,
-            targetGrade: loc.targetGrade ?? inferExpectedGradeForLocation(loc.code, loc.targetGrade),
-          },
-        };
+      if (!compat.compatible) {
+        throw new BadRequestException(
+          `${compat.reason ?? 'Kalite derecesi hedef raf ile uyuşmuyor.'} Ürün farklı dereceli rafa yerleştirilemez.`,
+        );
       }
 
       const wasRelocated =
@@ -2225,7 +2519,7 @@ export class QcService {
     const clean = identifier.trim();
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean);
 
-    const [unit, categoryPaths] = await Promise.all([
+    const [unit, categoryPaths, variantChangeMoves] = await Promise.all([
       this.prisma.unit.findFirst({
         where: isUuid ? { id: clean } : { erpSerial: clean },
         include: {
@@ -2252,23 +2546,43 @@ export class QcService {
         },
       }),
       loadCategoryPathMap(this.prisma),
+      typeof (this.prisma as any).stockMovement?.findMany === 'function'
+        ? this.prisma.stockMovement.findMany({
+            where: isUuid
+              ? { unitId: clean, refType: 'QC_VARIANT_REASSIGN' }
+              : { unit: { erpSerial: clean }, refType: 'QC_VARIANT_REASSIGN' },
+            orderBy: { at: 'desc' },
+          })
+        : Promise.resolve([]),
     ]);
 
     if (!unit) {
       throw new NotFoundException(`Cihaz bulunamadı: ${clean}`);
     }
 
-    const { handoverChain, inspectorName, inspectionsWithNames } = await this.buildHandoverChain(unit);
+    const [{ handoverChain, inspectorName, inspectionsWithNames }, moveActorNames] = await Promise.all([
+      this.buildHandoverChain(unit),
+      this.resolveUserNames((variantChangeMoves as { userId?: string | null }[]).map((m) => m.userId)),
+    ]);
 
+    const cardCatPath = categoryPaths.get(unit.variant.product.categoryId) ?? [];
     return {
       unit: {
         ...unit,
         erpSerial: unit.erpSerial.trim(),
-        categoryPath: categoryPaths.get(unit.variant.product.categoryId) ?? [],
+        categoryPath: cardCatPath,
+        warrantyNumber: unit.warrantyNumber ?? null,
+        warrantyRequired: isWarrantyNumberRequired(unit.variant.product.name, cardCatPath),
       },
       inspectorName,
       handoverChain,
       inspections: inspectionsWithNames,
+      variantChanges: (variantChangeMoves as { id: string; at: Date; userId?: string | null; note: string | null }[]).map((m) => ({
+        id: m.id,
+        at: m.at,
+        actorName: m.userId ? moveActorNames.get(m.userId) ?? 'KK Personeli' : 'KK Personeli',
+        note: m.note,
+      })),
     };
   }
 
@@ -2307,6 +2621,7 @@ export class QcService {
       brandName: r.unit.variant.product.brand?.name ?? r.vendor?.brand ?? '-',
       modelName: r.unit.variant.product.model ?? r.unit.variant.product.name,
       barcodeCode: r.unit.barcodeCode || r.unit.variant.barcodes[0]?.code || r.unit.variant.sku,
+      warrantyNumber: r.unit.warrantyNumber ?? null,
     }));
   }
 
@@ -2544,6 +2859,7 @@ export class QcService {
         id: u.id,
         erpSerial: u.erpSerial.trim(),
         manufacturerSerial: u.manufacturerSerial?.trim() || null,
+        warrantyNumber: u.warrantyNumber?.trim() || null,
         barcodeCode: u.barcodeCode || u.variant.barcodes[0]?.code || u.variant.sku,
         qcGrade: u.qcGrade,
         conditionTag: u.conditionTag,
@@ -2645,6 +2961,7 @@ export class QcService {
         barcode: u.barcodeCode || u.variant?.barcodes?.[0]?.code || u.variant?.sku || '-',
         pixaSeri: u.erpSerial.trim(),
         originalSeri: u.manufacturerSerial?.trim() || '',
+        warrantyNumber: u.warrantyNumber?.trim() || '',
         issueDescription:
           item.issueDescription ||
           item.serviceTicket?.issueDescription ||

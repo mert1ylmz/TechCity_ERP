@@ -16,7 +16,7 @@ export interface ActivationCheckInput {
   brandId?: string | null;
   categoryId?: string | null;
   needsEnrichment?: boolean;
-  variants: { sku: string; barcodes: { isPrimary: boolean; verified: boolean }[] }[];
+  variants: { sku: string; barcodes: { isPrimary: boolean; verified?: boolean }[] }[];
 }
 
 /** Aktif yapmadan önce eksikleri Türkçe mesajlarla döndürür. */
@@ -30,7 +30,6 @@ export function activationProblems(p: ActivationCheckInput): string[] {
   for (const v of p.variants) {
     const primary = v.barcodes.find((b) => b.isPrimary);
     if (!primary) problems.push(`${v.sku}: birincil barkod/ürün kodu tanımlı değil`);
-    else if (!primary.verified) problems.push(`${v.sku}: birincil barkod/ürün kodu insan tarafından doğrulanmamış`);
   }
   return problems;
 }

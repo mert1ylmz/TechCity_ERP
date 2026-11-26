@@ -91,7 +91,7 @@ function computeStockFromCounts(
   const sellable = statusCounts['SELLABLE'] || 0;
   let physical = 0;
   for (const [status, count] of Object.entries(statusCounts)) {
-    if (status !== 'SOLD' && status !== 'SCRAP' && status !== 'PRE_ACCEPTED') {
+    if (status !== 'SOLD' && status !== 'SCRAP' && status !== 'PRE_ACCEPTED' && status !== 'CANCELLED') {
       physical += count;
     }
   }
@@ -1220,6 +1220,34 @@ export class CatalogService {
     });
   }
 
+  /** Pixa dahili veri kaynağından çekilen ürün kartının kullanıcı tarafından kontrol edilip onaylanmasını kaydeder. */
+  async approvePixaReview(ctx: AuditContext, id: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const old = await tx.product.findUnique({ where: { id } });
+      if (!old) throw new NotFoundException('Ürün bulunamadı');
+
+      const reviewer = ctx.userId
+        ? await tx.user.findUnique({ where: { id: ctx.userId }, select: { fullName: true } })
+        : null;
+
+      const updated = await tx.product.update({
+        where: { id },
+        data: {
+          pixaReviewPending: false,
+          pixaReviewedAt: new Date(),
+          pixaReviewedById: ctx.userId ?? null,
+          pixaReviewedByName: reviewer?.fullName ?? null,
+          version: { increment: 1 },
+        },
+        include: productInclude,
+      });
+
+      await this.audit.log(ctx, 'APPROVE_PIXA_REVIEW', 'Product', id, old, updated, tx);
+      this.listBadgeCountsCache.clear();
+      return updated;
+    });
+  }
+
   async changeStatus(ctx: AuditContext, id: string, dto: ChangeStatusDto) {
     return this.prisma.$transaction(async (tx) => {
       const p = await tx.product.findUnique({ where: { id }, include: productInclude });
@@ -1358,7 +1386,7 @@ export class CatalogService {
 
       const makePrimary = dto.isPrimary === true || variant.barcodes.length === 0;
       if (makePrimary) await tx.productBarcode.updateMany({ where: { variantId }, data: { isPrimary: false } });
-      const b = await tx.productBarcode.create({ data: { variantId, codeType, code, isPrimary: makePrimary, verified: false } });
+      const b = await tx.productBarcode.create({ data: { variantId, codeType, code, isPrimary: makePrimary, verified: true } });
       await this.audit.log(ctx, 'CREATE', 'ProductBarcode', b.id, undefined, { ...b, sharedCount: sharedWith.length }, tx);
 
       const warnings: string[] = [];
@@ -1422,7 +1450,7 @@ export class CatalogService {
           code: nextCode,
           codeType: nextType,
           ...(dto.isPrimary !== undefined && { isPrimary: dto.isPrimary }),
-          ...(nextCode !== old.code && { verified: false }),
+          verified: true,
         },
       });
 

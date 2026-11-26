@@ -171,9 +171,11 @@ export class CatalogController {
   @Post('products/rescan-missing')
   rescanMissingProducts(
     @AuditCtx() c: AuditContext,
-    @Body() body: { productIds: string[] },
+    @Body() body: { productIds: string[]; onlyPixa?: boolean },
   ) {
-    return this.enrichment.rescanMissingCatalogProducts(c, body?.productIds ?? []);
+    return this.enrichment.rescanMissingCatalogProducts(c, body?.productIds ?? [], {
+      onlyPixa: Boolean(body?.onlyPixa),
+    });
   }
 
   @RequirePermissions('catalog.read')
@@ -251,6 +253,12 @@ export class CatalogController {
     return this.svc.approveIntelReview(c, id);
   }
 
+  @RequirePermissions('catalog.write')
+  @Post('products/:id/approve-pixa')
+  approvePixaReview(@AuditCtx() c: AuditContext, @Param('id', ParseUUIDPipe) id: string) {
+    return this.svc.approvePixaReview(c, id);
+  }
+
   @RequirePermissions('catalog.read')
   @Get('integrations/status')
   integrationsStatus() {
@@ -264,6 +272,12 @@ export class CatalogController {
       trendyol: {
         configured: this.hb.isTrendyolConfigured(),
         supplierId: tyId ? `Tanımlı (***${tyId.slice(-4)})` : null,
+      },
+      icecat: {
+        configured: Boolean(process.env.ICECAT_USERNAME?.trim()),
+      },
+      serper: {
+        configured: Boolean(process.env.SERPER_API_KEY?.trim()),
       },
     };
   }

@@ -11,14 +11,22 @@ describe('product-rules', () => {
     expect(canTransition('DRAFT', 'PASSIVE')).toBe(false);
     expect(canTransition('ARCHIVED', 'ACTIVE')).toBe(false);
   });
-  it('doğrulanmamış birincil barkod aktivasyonu engeller', () => {
-    const p = activationProblems({
+  it('doğrulanmamış birincil barkod aktivasyonu engellemez, ancak birincil barkod yoksa engeller', () => {
+    const ok = activationProblems({
       name: 'iPhone 15',
       brandId: 'b',
       categoryId: 'c',
       variants: [{ sku: 'IP15-128-BLK', barcodes: [{ isPrimary: true, verified: false }] }],
     });
-    expect(p.length).toBe(1);
+    expect(ok).toEqual([]);
+
+    const missing = activationProblems({
+      name: 'iPhone 15',
+      brandId: 'b',
+      categoryId: 'c',
+      variants: [{ sku: 'IP15-128-BLK', barcodes: [] }],
+    });
+    expect(missing).toHaveLength(1);
   });
   it('eksik bilgili (needsEnrichment) taslak ürün aktive edilemez', () => {
     const p = activationProblems({

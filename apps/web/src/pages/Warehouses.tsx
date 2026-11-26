@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useRef, useState } from 'react';
+import { FormEvent, Fragment, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
@@ -6,56 +6,12 @@ import { Me } from '../App';
 import { useUiFeedback } from '../context/UiFeedbackContext';
 import { CategoryPath } from '../components/CategoryPath';
 import { LOCATION_TYPE_TR, QC_GRADES, SUPPLIER_CHANNEL_TR, UNIT_STATUS_TR, WAREHOUSE_CATEGORY_TR } from '../types';
+import { playScanTone, ScanToneType } from '../utils/scanSound';
 
-type BeepType = 'ok' | 'shelf' | 'warn' | 'error';
+type BeepType = ScanToneType;
 
 function playTone(type: BeepType) {
-  try {
-    const AudioCtx =
-      window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-
-    if (type === 'ok') {
-      osc.frequency.setValueAtTime(880, ctx.currentTime);
-      osc.frequency.setValueAtTime(1174.66, ctx.currentTime + 0.08);
-      gain.gain.setValueAtTime(0.18, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.22);
-    } else if (type === 'shelf') {
-      osc.frequency.setValueAtTime(587.33, ctx.currentTime);
-      osc.frequency.setValueAtTime(880, ctx.currentTime + 0.07);
-      osc.frequency.setValueAtTime(1318.5, ctx.currentTime + 0.14);
-      gain.gain.setValueAtTime(0.2, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.28);
-    } else if (type === 'warn') {
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(440, ctx.currentTime);
-      osc.frequency.setValueAtTime(330, ctx.currentTime + 0.12);
-      osc.frequency.setValueAtTime(440, ctx.currentTime + 0.24);
-      gain.gain.setValueAtTime(0.28, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.42);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.42);
-    } else {
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(220, ctx.currentTime);
-      osc.frequency.setValueAtTime(150, ctx.currentTime + 0.14);
-      gain.gain.setValueAtTime(0.25, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.36);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.36);
-    }
-  } catch {
-    // sessiz geç
-  }
+  void playScanTone(type);
 }
 
 interface WarehouseLoc {
@@ -223,7 +179,6 @@ export function Warehouses({ me }: { me: Me }) {
   const [selectedSessionUnitIds, setSelectedSessionUnitIds] = useState<string[]>([]);
   const [relocateTargetShelfInput, setRelocateTargetShelfInput] = useState('');
   const [relocateTargetLocationId, setRelocateTargetLocationId] = useState('');
-  const [pendingGradeConfirm, setPendingGradeConfirm] = useState<PendingGradeConfirmation | null>(null);
 
   const shelfLockInputRef = useRef<HTMLInputElement>(null);
   const rapidScanInputRef = useRef<HTMLInputElement>(null);
@@ -384,7 +339,6 @@ export function Warehouses({ me }: { me: Me }) {
     playTone('shelf');
     setLockedLocationId(found.id);
     setShelfLockInput('');
-    setPendingGradeConfirm(null);
     setSuccess(
       `🎯 Hedef raf "${found.warehouseCode ?? found.warehouseName} / ${found.code}" olarak kilitlendi. Şimdi bu rafa gelecek ürünlerin barkodlarını peş peşe okutabilirsiniz!`,
     );
@@ -394,17 +348,12 @@ export function Warehouses({ me }: { me: Me }) {
   const executeRapidUnitScan = async (
     targetLocId: string,
     barcode: string,
-    forceGradeMismatch = false,
   ) => {
     setBusy(true);
     setError('');
     try {
       const res = await api<{
         ok: boolean;
-        requiresConfirmation?: boolean;
-        mismatchReason?: string;
-        expectedGrade?: string | null;
-        actualGrade?: string | null;
         scannedBarcode?: string;
         wasRelocated?: boolean;
         previousLocationCode?: string | null;
@@ -437,37 +386,9 @@ export function Warehouses({ me }: { me: Me }) {
         body: JSON.stringify({
           targetLocationId: targetLocId,
           barcode,
-          forceGradeMismatch,
         }),
       });
 
-      if (res.requiresConfirmation) {
-        playTone('warn');
-        setPendingGradeConfirm({
-          targetLocationId: targetLocId,
-          scannedBarcode: barcode,
-          mismatchReason: res.mismatchReason ?? 'Kalite derecesi uyuşmazlığı tespit edildi.',
-          expectedGrade: res.expectedGrade ?? null,
-          actualGrade: res.actualGrade ?? null,
-          unit: {
-            id: res.unit.id,
-            erpSerial: res.unit.erpSerial,
-            qcGrade: res.unit.qcGrade,
-            productName: res.unit.productName,
-            sku: res.unit.sku,
-            previousLocationCode: res.unit.previousLocationCode ?? null,
-          },
-          location: {
-            id: res.location.id,
-            code: res.location.code,
-            warehouseName: res.location.warehouseName,
-          },
-        });
-        setRapidScanInput('');
-        return;
-      }
-
-      setPendingGradeConfirm(null);
       setRapidScanInput('');
 
       const newItem: SessionPlacedItem = {
@@ -545,7 +466,6 @@ export function Warehouses({ me }: { me: Me }) {
       playTone('shelf');
       setLockedLocationId(matchedShelf.id);
       setRapidScanInput('');
-      setPendingGradeConfirm(null);
       setWarningBanner('');
       setSuccess(
         `🎯 Hedef raf "${matchedShelf.warehouseCode ?? matchedShelf.warehouseName} / ${matchedShelf.code}" olarak değiştirildi! Şimdi ${matchedShelf.code} rafına gelecek (veya taşınacak) ürünleri okutabilirsiniz.`,
@@ -554,7 +474,7 @@ export function Warehouses({ me }: { me: Me }) {
       return;
     }
 
-    await executeRapidUnitScan(lockedLocation.id, clean, false);
+    await executeRapidUnitScan(lockedLocation.id, clean);
   };
 
   // Son okutulan (veya seçilen) ürünleri geri al -> yerleştirme kuyruğuna döndür
@@ -588,10 +508,8 @@ export function Warehouses({ me }: { me: Me }) {
     targetLocationId: string;
     note?: string;
   }) => {
-    let res = await api<{
+    const res = await api<{
       ok?: boolean;
-      requiresConfirmation?: boolean;
-      mismatchReason?: string;
       count?: number;
       warehouseName: string;
       locationCode: string;
@@ -601,23 +519,6 @@ export function Warehouses({ me }: { me: Me }) {
       method: 'POST',
       body: JSON.stringify(payload),
     });
-
-    if (res.requiresConfirmation) {
-      playTone('warn');
-      const ok = await confirm({
-        title: '⚠️ Kalite Derecesi / Raf Uyuşmazlığı',
-        message: `${res.mismatchReason}\n\nYine de "${res.warehouseName} / ${res.locationCode}" rafına yerleştirmek istiyor musunuz?`,
-        confirmLabel: 'Evet, Yine de Yerleştir',
-        cancelLabel: 'İptal',
-      });
-      if (!ok) {
-        return null;
-      }
-      res = await api<typeof res>('/qc/putaway', {
-        method: 'POST',
-        body: JSON.stringify({ ...payload, forceGradeMismatch: true }),
-      });
-    }
     return res;
   };
 
@@ -1306,7 +1207,6 @@ export function Warehouses({ me }: { me: Me }) {
                             className="sm"
                             onClick={() => {
                               setLockedLocationId('');
-                              setPendingGradeConfirm(null);
                               setWarningBanner('');
                               setTimeout(() => shelfLockInputRef.current?.focus(), 50);
                             }}
@@ -1340,7 +1240,6 @@ export function Warehouses({ me }: { me: Me }) {
                             value={lockedLocationId}
                             onChange={(e) => {
                               setLockedLocationId(e.target.value);
-                              setPendingGradeConfirm(null);
                               setWarningBanner('');
                             }}
                           >
@@ -1576,65 +1475,6 @@ export function Warehouses({ me }: { me: Me }) {
                               💡 <strong>İpucu 2 (Sığmayan Ürünleri Barkodla Taşıma):</strong> Örn. <code>B01</code> rafına 15 ürün okuttunuz ama 5 tanesi sığmadıysa; doğrudan bu kutuya yeni rafı (<code>B02</code>) okutup elinizde kalan 5 ürünün barkodunu okutarak otomatik olarak <code>B01 → B02</code> transferi yapabilirsiniz!
                             </div>
                           </div>
-
-                          {/* KALİTE DERECESİ UYUŞMAZLIĞI ONAY KUTUSU */}
-                          {pendingGradeConfirm && (
-                            <div
-                              style={{
-                                marginTop: 14,
-                                padding: '14px 16px',
-                                borderRadius: 8,
-                                backgroundColor: '#fffbeb',
-                                border: '2px solid #f59e0b',
-                                display: 'flex',
-                                justifyContent: 'space-between',
-                                alignItems: 'center',
-                                flexWrap: 'wrap',
-                                gap: 12,
-                              }}
-                            >
-                              <div>
-                                <div style={{ fontWeight: 700, color: '#b45309', fontSize: 14 }}>
-                                  ⚠️ Kalite Derecesi / Raf Uyuşmazlığı Uyarısı
-                                </div>
-                                <div style={{ fontSize: 13, color: '#78350f', marginTop: 3 }}>
-                                  {pendingGradeConfirm.mismatchReason}
-                                </div>
-                                <div style={{ fontSize: 12.5, marginTop: 4 }}>
-                                  Cihaz: <strong>{pendingGradeConfirm.unit.erpSerial}</strong> —{' '}
-                                  {pendingGradeConfirm.unit.productName} (Derece:{' '}
-                                  <strong>{pendingGradeConfirm.unit.qcGrade ?? '—'}</strong>) → Hedef Raf:{' '}
-                                  <strong>{pendingGradeConfirm.location.code}</strong>
-                                </div>
-                              </div>
-                              <div style={{ display: 'flex', gap: 8 }}>
-                                <button
-                                  type="button"
-                                  className="primary"
-                                  style={{ backgroundColor: '#d97706', borderColor: '#d97706' }}
-                                  disabled={busy}
-                                  onClick={() =>
-                                    executeRapidUnitScan(
-                                      pendingGradeConfirm.targetLocationId,
-                                      pendingGradeConfirm.scannedBarcode,
-                                      true,
-                                    )
-                                  }
-                                >
-                                  ✓ Onayla ve Yine de Yerleştir
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setPendingGradeConfirm(null);
-                                    setTimeout(() => rapidScanInputRef.current?.focus(), 50);
-                                  }}
-                                >
-                                  ✕ İptal (Rafa Koyma)
-                                </button>
-                              </div>
-                            </div>
-                          )}
                         </div>
                       )}
                     </div>
@@ -2225,12 +2065,12 @@ export function Warehouses({ me }: { me: Me }) {
             </div>
           )}
 
-          {/* ── SEÇİLİ DEPO VEYA RAF İÇERİĞİ (TOPLU RAF DEĞİŞTİRME DESTEKLİ) ── */}
-          {scope && (
+          {/* ── SEÇİLİ DEPO İÇERİĞİ (TOPLU RAF DEĞİŞTİRME DESTEKLİ; RAF İÇERİKLERİ TIKLANAN RAFIN ALTINDA AÇILIR) ── */}
+          {scope && scope.type === 'warehouse' && (
             <div className="card flush" style={{ borderLeft: '4px solid var(--accent)' }}>
               <div className="card-header">
                 <h2>
-                  {scope.type === 'warehouse' ? 'Depo İçeriği:' : 'Raf İçeriği:'} {scope.label}{' '}
+                  Depo İçeriği: {scope.label}{' '}
                   {unitsQ.data && <span className="badge neutral" style={{ marginLeft: 8 }}>{unitsQ.data.total} cihaz</span>}
                 </h2>
                 <button
@@ -2325,11 +2165,12 @@ export function Warehouses({ me }: { me: Me }) {
                   </form>
                 )}
               </div>
+              <div style={{ maxHeight: 420, overflowY: 'auto', overflowX: 'auto' }}>
               <table>
                 <thead>
                   <tr>
                     {canPutaway && (
-                      <th style={{ width: 34 }}>
+                      <th style={{ width: 34, position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>
                         <input
                           type="checkbox"
                           checked={
@@ -2344,13 +2185,13 @@ export function Warehouses({ me }: { me: Me }) {
                         />
                       </th>
                     )}
-                    <th>ERP Seri No</th>
-                    <th>Ürün Adı</th>
-                    <th>Barkod</th>
-                    <th>Raf Kodu</th>
-                    <th>Derece</th>
-                    <th>QC Yorumu</th>
-                    <th>Durum</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>ERP Seri No</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün Adı</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Barkod</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Raf Kodu</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Derece</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>QC Yorumu</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Durum</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2390,6 +2231,7 @@ export function Warehouses({ me }: { me: Me }) {
                   )}
                 </tbody>
               </table>
+              </div>
             </div>
           )}
 
@@ -2516,15 +2358,24 @@ export function Warehouses({ me }: { me: Me }) {
                       const pct = cap && cap > 0 ? Math.min(100, Math.round((count / cap) * 100)) : 0;
                       const grade = inferShelfGrade(l.code, l.targetGrade);
                       const isLocked = lockedLocationId === l.id;
+                      const isExpanded = scope?.type === 'location' && scope.id === l.id;
+                      const toggleLocation = () => {
+                        setScopeSelectedUnitIds([]);
+                        setScope((prev) =>
+                          prev?.type === 'location' && prev.id === l.id
+                            ? null
+                            : { type: 'location', id: l.id, label: `${w.code ?? w.name} / ${l.code}` },
+                        );
+                      };
 
                       return (
+                        <Fragment key={l.id}>
                         <tr
-                          key={l.id}
                           style={{
                             cursor: 'pointer',
-                            backgroundColor: isLocked ? '#f0fdf4' : over > 0 ? '#fff1f2' : undefined,
+                            backgroundColor: isExpanded ? '#eff6ff' : isLocked ? '#f0fdf4' : over > 0 ? '#fff1f2' : undefined,
                           }}
-                          onClick={() => setScope({ type: 'location', id: l.id, label: `${w.code ?? w.name} / ${l.code}` })}
+                          onClick={toggleLocation}
                         >
                           <td>
                             <span className="code-pill" style={{ fontWeight: 700 }}>{l.code}</span>
@@ -2598,14 +2449,200 @@ export function Warehouses({ me }: { me: Me }) {
                               )}
                               <button
                                 type="button"
-                                className="sm"
-                                onClick={() => setScope({ type: 'location', id: l.id, label: `${w.code ?? w.name} / ${l.code}` })}
+                                className={`sm ${isExpanded ? 'primary' : ''}`}
+                                onClick={toggleLocation}
                               >
-                                Raftaki Ürünler
+                                {isExpanded ? '▲ Ürünleri Gizle' : '▼ Raftaki Ürünler'}
                               </button>
                             </div>
                           </td>
                         </tr>
+                        {isExpanded && (
+                          <tr key={`${l.id}-units`}>
+                            <td colSpan={4} style={{ padding: 0, background: '#f8fafc' }}>
+                              <div style={{ margin: '10px 14px', border: '1px solid #bfdbfe', borderLeft: '4px solid var(--accent)', borderRadius: 8, background: '#fff', overflow: 'hidden' }}>
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    justifyContent: 'space-between',
+                                    alignItems: 'center',
+                                    padding: '10px 14px',
+                                    borderBottom: '1px solid var(--border)',
+                                    background: '#eff6ff',
+                                    flexWrap: 'wrap',
+                                    gap: 8,
+                                  }}
+                                >
+                                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>
+                                    📦 {w.code ?? w.name} / {l.code} Raftaki Ürünler{' '}
+                                    {unitsQ.data && (
+                                      <span className="badge neutral" style={{ marginLeft: 6 }}>
+                                        {unitsQ.data.total} cihaz
+                                      </span>
+                                    )}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className="sm"
+                                    onClick={() => {
+                                      setScope(null);
+                                      setScopeSelectedUnitIds([]);
+                                    }}
+                                  >
+                                    Kapat ✕
+                                  </button>
+                                </div>
+                                <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--border)' }}>
+                                  <div className="toolbar" style={{ marginBottom: canPutaway ? 8 : 0, flexWrap: 'wrap' }}>
+                                    <input
+                                      placeholder="🔍 Barkod, ERP seri no, SKU veya ürün adı ara…"
+                                      value={search}
+                                      onChange={(e) => setSearch(e.target.value)}
+                                      style={{ width: 300 }}
+                                    />
+                                    <select value={gradeFilter} onChange={(e) => setGradeFilter(e.target.value)}>
+                                      <option value="">Tüm dereceler</option>
+                                      {QC_GRADES.map((g) => (
+                                        <option key={g} value={g}>
+                                          Derece {g}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {(search || gradeFilter) && (
+                                      <button
+                                        type="button"
+                                        className="sm"
+                                        onClick={() => {
+                                          setSearch('');
+                                          setGradeFilter('');
+                                        }}
+                                      >
+                                        Filtreleri Temizle
+                                      </button>
+                                    )}
+                                  </div>
+                                  {canPutaway && (
+                                    <form
+                                      onSubmit={handleScopeRelocate}
+                                      style={{
+                                        display: 'flex',
+                                        gap: 8,
+                                        alignItems: 'center',
+                                        flexWrap: 'wrap',
+                                        padding: '6px 10px',
+                                        backgroundColor: '#f8fafc',
+                                        borderRadius: 6,
+                                        border: '1px solid var(--border)',
+                                      }}
+                                    >
+                                      <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                        Seçili ({scopeSelectedUnitIds.length}) ürünü başka rafa taşı:
+                                      </span>
+                                      <select
+                                        value={scopeRelocateTargetId}
+                                        onChange={(e) => setScopeRelocateTargetId(e.target.value)}
+                                        style={{ minWidth: 210 }}
+                                      >
+                                        <option value="">— Yeni Hedef Raf Seçin —</option>
+                                        {allTargetLocations.map((locOpt) => (
+                                          <option key={locOpt.id} value={locOpt.id}>
+                                            {locOpt.label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      <button
+                                        type="submit"
+                                        className="primary sm"
+                                        disabled={busy || scopeSelectedUnitIds.length === 0 || !scopeRelocateTargetId}
+                                      >
+                                        ➔ Yeni Rafa Aktar
+                                      </button>
+                                      {scopeSelectedUnitIds.length > 0 && (
+                                        <button
+                                          type="button"
+                                          className="sm"
+                                          disabled={busy}
+                                          onClick={() => {
+                                            handleUndoUnits(scopeSelectedUnitIds);
+                                            setScopeSelectedUnitIds([]);
+                                          }}
+                                        >
+                                          ↩ Kuyruğa Geri Al
+                                        </button>
+                                      )}
+                                    </form>
+                                  )}
+                                </div>
+                                <div style={{ maxHeight: 340, overflowY: 'auto', overflowX: 'auto' }}>
+                                  <table>
+                                    <thead>
+                                      <tr>
+                                        {canPutaway && (
+                                          <th style={{ width: 34, position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>
+                                            <input
+                                              type="checkbox"
+                                              checked={
+                                                (unitsQ.data?.items.length ?? 0) > 0 &&
+                                                scopeSelectedUnitIds.length === (unitsQ.data?.items.length ?? 0)
+                                              }
+                                              onChange={(e) =>
+                                                setScopeSelectedUnitIds(
+                                                  e.target.checked ? (unitsQ.data?.items ?? []).map((u) => u.id) : [],
+                                                )
+                                              }
+                                            />
+                                          </th>
+                                        )}
+                                        <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>ERP Seri No</th>
+                                        <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün Adı</th>
+                                        <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Barkod</th>
+                                        <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Derece</th>
+                                        <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>QC Yorumu</th>
+                                        <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Durum</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {unitsQ.data?.items.map((u) => (
+                                        <tr key={u.id}>
+                                          {canPutaway && (
+                                            <td>
+                                              <input
+                                                type="checkbox"
+                                                checked={scopeSelectedUnitIds.includes(u.id)}
+                                                onChange={() =>
+                                                  setScopeSelectedUnitIds((prev) =>
+                                                    prev.includes(u.id) ? prev.filter((id) => id !== u.id) : [...prev, u.id],
+                                                  )
+                                                }
+                                              />
+                                            </td>
+                                          )}
+                                          <td><span className="code-pill">{u.erpSerial.trim()}</span></td>
+                                          <td><Link to={`/urunler/${u.variant.product.id}`}>{u.variant.product.name}</Link></td>
+                                          <td><span className="code-pill">{u.barcodeCode ?? u.variant.barcodes[0]?.code ?? u.variant.sku}</span></td>
+                                          <td>{u.qcGrade ? <strong>{u.qcGrade}</strong> : '—'}</td>
+                                          <td style={{ fontSize: 12.5 }}>{u.qcNotes || <span className="muted">—</span>}</td>
+                                          <td><span className={`badge ${u.status === 'SELLABLE' ? 'ACTIVE' : 'DRAFT'}`}>{UNIT_STATUS_TR[u.status] ?? u.status}</span></td>
+                                        </tr>
+                                      ))}
+                                      {unitsQ.isLoading && (
+                                        <tr>
+                                          <td colSpan={canPutaway ? 7 : 6} className="muted">Cihazlar yükleniyor…</td>
+                                        </tr>
+                                      )}
+                                      {!unitsQ.isLoading && unitsQ.data?.items.length === 0 && (
+                                        <tr>
+                                          <td colSpan={canPutaway ? 7 : 6} className="muted">Bu rafta/aramada cihaz bulunamadı.</td>
+                                        </tr>
+                                      )}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                        </Fragment>
                       );
                     })}
                     {w.locations.length === 0 && (

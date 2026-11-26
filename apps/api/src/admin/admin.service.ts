@@ -316,8 +316,14 @@ export class AdminService {
       this.prisma.auditLog.count(),
       this.prisma.auditLog.count({
         where: {
-          action: { in: ['DELETE_BATCH', 'DELETE_BATCH_ITEM', 'PRICE_UPDATE', 'QC_TRANSFER_CANCEL', 'LOGIN_FAILED'] },
           at: { gte: today },
+          OR: [
+            { action: { startsWith: 'DELETE_' } },
+            { action: { startsWith: 'PURGE_' } },
+            { action: { startsWith: 'CANCEL_' } },
+            { action: { contains: 'REJECT' } },
+            { action: { in: ['EQUIVALENCE_DELETE', 'PRICE_UPDATE', 'QC_TRANSFER_CANCEL', 'LOGIN_FAILED'] } },
+          ],
         },
       }),
     ]);

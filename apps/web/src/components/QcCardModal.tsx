@@ -44,6 +44,7 @@ export interface QcCardData {
     erpSerial: string;
     barcodeCode: string | null;
     manufacturerSerial: string | null;
+    warrantyNumber?: string | null;
     status: string;
     qcGrade: string | null;
     qcNotes: string | null;
@@ -64,6 +65,7 @@ export interface QcCardData {
   inspectorName: string | null;
   handoverChain: HandoverStep[];
   inspections: InspectionHistoryItem[];
+  variantChanges?: { id: string; at: string; actorName: string; note: string | null }[];
 }
 
 interface QcCardModalProps {
@@ -208,8 +210,51 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
                     {data.unit.qcNotes || <span className="muted">Muayene notu girilmemiş.</span>}
                   </div>
                 </div>
+
+                {data.unit.warrantyNumber && (
+                  <div className="meta-item">
+                    <label>Garanti Numarası (Bu ERP Seriye Özel)</label>
+                    <div className="meta-value">
+                      <span className="code-pill" style={{ background: '#eff6ff', color: '#1d4ed8', fontWeight: 700 }}>
+                        🛡️ {data.unit.warrantyNumber}
+                      </span>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
+
+            {/* Ürün / EAN / SKU Değişim Geçmişi */}
+            {data.variantChanges && data.variantChanges.length > 0 && (
+              <div
+                className="card flush"
+                style={{ padding: '14px 18px', marginBottom: 16, borderLeft: '4px solid #f59e0b', background: '#fffbeb' }}
+              >
+                <h3 style={{ margin: '0 0 10px', fontSize: 14, color: '#92400e' }}>
+                  🔄 Ürün / EAN / SKU Değişim Geçmişi ({data.variantChanges.length} kayıt)
+                </h3>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {data.variantChanges.map((vc) => (
+                    <div
+                      key={vc.id}
+                      style={{
+                        padding: '8px 12px',
+                        borderRadius: 6,
+                        background: '#fff',
+                        border: '1px solid #fde68a',
+                        fontSize: 13,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
+                        <strong>👤 {vc.actorName}</strong>
+                        <span className="muted" style={{ fontSize: 12 }}>{fmtDate(vc.at)}</span>
+                      </div>
+                      <div style={{ color: '#1e293b' }}>{vc.note || '—'}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Kronolojik Personel ve Teslimat Zinciri */}
             <div className="card flush" style={{ padding: '18px 20px', marginBottom: 16 }}>

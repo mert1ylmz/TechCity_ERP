@@ -7,6 +7,7 @@ import { buildCategorySelectOptions, formatCategorySegments, resolveCategoryPath
 import { ImageLightbox } from '../components/ImageLightbox';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { DescriptionEditor, RichDescription } from '../components/RichDescription';
+import { SearchableCategorySelect } from '../components/SearchableCategorySelect';
 import { UniversalScanModal } from '../components/UniversalScanModal';
 import { useUiFeedback } from '../context/UiFeedbackContext';
 import { BARCODE_TYPE_TR, Product, SERIAL_TR, STATUS_TR, SUPPLIER_CHANNEL_TR, Variant } from '../types';
@@ -290,6 +291,25 @@ export function ProductDetail({ me }: { me: Me }) {
     }
   };
 
+  const updateCategoryDirect = async (categoryId: string) => {
+    const ok = await run(() =>
+      api(`/catalog/products/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ categoryId }),
+      }),
+    );
+    if (ok) {
+      setSuccess('Ürün kategorisi güncellendi.');
+    }
+  };
+
+  const approvePixaReview = async () => {
+    const ok = await run(() => api(`/catalog/products/${id}/approve-pixa`, { method: 'POST' }));
+    if (ok) {
+      setSuccess('Pixa dahili kataloğundan çekilen bilgiler kontrol edildi ve onaylandı.');
+    }
+  };
+
   const verify = async (barcodeId: string) => {
     const r = await run(() => api(`/catalog/barcodes/${barcodeId}/verify`, { method: 'POST' }));
     if (r) setSuccess('Barkod doğrulandı.');
@@ -435,9 +455,20 @@ export function ProductDetail({ me }: { me: Me }) {
               </span>
             )}
           </h1>
-          <p className="page-subtitle">
-            {p.brand.name} · {formatCategorySegments(resolveCategoryPath(p.categoryPath, p.category))}
-            {p.model ? ` · Model: ${p.model}` : ''}
+          <p className="page-subtitle" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span>{p.brand.name} ·</span>
+            {can('catalog.write') && editable ? (
+              <SearchableCategorySelect
+                categories={cats.data ?? []}
+                value={p.category.id}
+                onChange={updateCategoryDirect}
+                inlineLabel={formatCategorySegments(resolveCategoryPath(p.categoryPath, p.category))}
+                compact
+              />
+            ) : (
+              <span>{formatCategorySegments(resolveCategoryPath(p.categoryPath, p.category))}</span>
+            )}
+            {p.model ? <span>· Model: {p.model}</span> : null}
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -518,6 +549,46 @@ export function ProductDetail({ me }: { me: Me }) {
           <span>
             ✓ <strong>Katalog Zekası Kontrolü Onaylandı</strong>
             {p.intelReviewedByName ? ` (${p.intelReviewedByName})` : ''} · {new Date(p.intelReviewedAt).toLocaleString('tr-TR')}
+          </span>
+        </div>
+      )}
+
+      {p.pixaReviewPending && (
+        <div
+          className="warn"
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 12,
+            background: '#fffbeb',
+            borderColor: '#f59e0b',
+            color: '#92400e',
+          }}
+        >
+          <span>
+            <strong>⚠ Pixa Kataloğundan Çekildi (Kontrol &amp; Onay Bekliyor):</strong> Bu kartın bilgileri dahili{' '}
+            <strong>Pixa Kataloğu</strong> kaynağından çekildi. Pixa verileri her zaman güncel veya eksiksiz olmayabileceğinden
+            lütfen ürün adı, marka, görsel ve açıklamayı kontrol edip onaylayın.
+          </span>
+          {can('catalog.write') && editable && (
+            <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+              <button className="sm primary" onClick={approvePixaReview}>
+                ✓ Kontrol Ettim, Onayla
+              </button>
+              <button className="sm" onClick={openEditModal}>
+                Düzenle
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {!p.pixaReviewPending && p.pixaReviewedAt && (
+        <div className="info-banner" style={{ fontSize: 12.5 }}>
+          <span>
+            ✓ <strong>Pixa Kataloğu Kontrolü Onaylandı</strong>
+            {p.pixaReviewedByName ? ` (${p.pixaReviewedByName})` : ''} · {new Date(p.pixaReviewedAt).toLocaleString('tr-TR')}
           </span>
         </div>
       )}
@@ -1465,13 +1536,11 @@ export function ProductDetail({ me }: { me: Me }) {
                   </div>
                   <div className="field">
                     <label>Kategori</label>
-                    <select value={modal.categoryId} onChange={(e) => setModal({ ...modal, categoryId: e.target.value })} required>
-                      {buildCategorySelectOptions(cats.data ?? []).map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.label}
-                        </option>
-                      ))}
-                    </select>
+                    <SearchableCategorySelect
+                      categories={cats.data ?? []}
+                      value={modal.categoryId}
+                      onChange={(categoryId) => setModal({ ...modal, categoryId })}
+                    />
                   </div>
                 </div>
                 <div className="row">

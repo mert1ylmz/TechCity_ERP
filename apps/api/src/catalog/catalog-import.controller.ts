@@ -38,6 +38,7 @@ class CommitRowDto {
   @IsString() @MinLength(2) name: string;
   @IsOptional() @IsString() variantName?: string;
   @IsOptional() @IsString() code: string;
+  @IsOptional() @IsString() originalCode?: string;
   @IsEnum(BarcodeType) codeType: BarcodeType;
   @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => ExtraBarcodeDto) extraBarcodes?: ExtraBarcodeDto[];
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) qty?: number;
@@ -69,6 +70,7 @@ class CommitRowDto {
   @IsOptional() @IsString() altCanonicalName?: string;
   @IsOptional() @IsString() enrichmentSource?: string;
   @IsOptional() @IsBoolean() intelReviewPending?: boolean;
+  @IsOptional() @IsBoolean() pixaReviewPending?: boolean;
   @IsOptional() @IsString() linkToEquivalenceGroupId?: string;
   @IsOptional() @IsString() linkToEquivalenceVariantId?: string;
   @IsOptional() @Type(() => Number) @IsInt() rowNumber?: number;
@@ -159,7 +161,7 @@ export class CatalogImportController {
 
   @RequirePermissions('catalog.write')
   @Post('inspect')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 25 * 1024 * 1024 } }))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 200 * 1024 * 1024 } }))
   inspect(
     @CurrentUser() user: AuthUser,
     @UploadedFile() file: Express.Multer.File,
@@ -175,7 +177,7 @@ export class CatalogImportController {
 
   @RequirePermissions('catalog.write')
   @Post('preview')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 25 * 1024 * 1024 } }))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 200 * 1024 * 1024 } }))
   preview(
     @CurrentUser() user: AuthUser,
     @UploadedFile() file: Express.Multer.File,
@@ -221,6 +223,7 @@ export class CatalogImportController {
         source: string;
         confidence?: string;
         matchedVia?: 'BARCODE' | 'SELLER_CODE';
+        matchedByName?: boolean;
         hbSku?: string;
         isForeignSource?: boolean;
         steps?: string[];
@@ -272,17 +275,19 @@ export class CatalogImportController {
             onlyWeb: body.onlyWeb,
             supplierChannel: body.supplierChannel,
           });
+          const lookupMatchCodes = res.matchedByName
+            ? codes
+            : [...codes, res.barcode, res.hbSku].filter((x): x is string => Boolean(x));
           const existingMatch =
             body.onlyTrendyol || body.onlyAmazon || body.onlyHepsiburada || body.onlyWeb
               ? null
-              : await this.enrichment.findExistingCatalogMatch(
-                  [...codes, res.barcode, res.hbSku].filter((x): x is string => Boolean(x)),
-                );
+              : await this.enrichment.findExistingCatalogMatch(lookupMatchCodes);
           results[item.key] = {
             found: res.matchedBy !== 'NONE' || Boolean(existingMatch),
             source: existingMatch ? `Katalogda Mevcut (${existingMatch.matchedCode})` : res.source,
             confidence: res.confidence,
             matchedVia: res.matchedVia,
+            matchedByName: res.matchedByName,
             hbSku: res.hbSku,
             isForeignSource: res.isForeignSource,
             steps: res.steps,

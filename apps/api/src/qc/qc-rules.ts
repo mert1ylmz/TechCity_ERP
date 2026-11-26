@@ -77,6 +77,7 @@ export function checkShelfGradeCompatibility(
   locationCode: string,
   targetGrade?: string | null,
   warehouseCategory?: string | null,
+  locationType?: LocationType | string | null,
 ): GradeCompatibilityResult {
   const actual = unitGrade ? String(unitGrade).trim().toUpperCase() : null;
   const expected = inferExpectedGradeForLocation(locationCode, targetGrade);
@@ -90,17 +91,47 @@ export function checkShelfGradeCompatibility(
     };
   }
 
-  if (actual && warehouseCategory) {
+  if (actual) {
     const suggestedCat = suggestWarehouseCategoryForGrade(actual as QcGrade);
-    if (
-      (warehouseCategory === 'SELLABLE' && suggestedCat === 'OUTLET') ||
-      (warehouseCategory === 'OUTLET' && actual === 'A')
-    ) {
+    const isServiceShelf =
+      locationType === 'SERVICE' ||
+      locationType === 'EXTERNAL_SERVICE' ||
+      warehouseCategory === 'SERVICE';
+    const isScrapShelf = locationType === 'SCRAP' || warehouseCategory === 'SCRAP';
+
+    if (isServiceShelf && (actual === 'A' || actual === 'B')) {
       return {
         compatible: false,
         expectedGrade: expected,
         actualGrade: actual,
-        reason: `Okutulan cihaz "${actual}" kalite derecesinde (${suggestedCat === 'OUTLET' ? 'Outlet' : 'Sağlam'} önerilir), ancak seçili raf "${warehouseCategory}" kategorisindeki depoda.`,
+        reason: `"${actual}" kalite derecesindeki ürün servis rafına (${locationCode}) alınamaz.`,
+      };
+    }
+
+    if (isScrapShelf && (actual === 'A' || actual === 'B')) {
+      return {
+        compatible: false,
+        expectedGrade: expected,
+        actualGrade: actual,
+        reason: `"${actual}" kalite derecesindeki ürün hurda rafına (${locationCode}) alınamaz.`,
+      };
+    }
+
+    if (warehouseCategory === 'SELLABLE' && suggestedCat !== 'SELLABLE') {
+      return {
+        compatible: false,
+        expectedGrade: expected,
+        actualGrade: actual,
+        reason: `Okutulan cihaz "${actual}" kalite derecesinde (${suggestedCat === 'SERVICE' ? 'Servis' : 'Outlet'} önerilir), ancak seçili raf Sağlam (${warehouseCategory}) kategorisinde.`,
+      };
+    }
+
+    if (warehouseCategory === 'OUTLET' && (actual === 'A' || suggestedCat === 'SERVICE')) {
+      return {
+        compatible: false,
+        expectedGrade: expected,
+        actualGrade: actual,
+        reason: `Okutulan cihaz "${actual}" kalite derecesinde, ancak seçili raf OUTLET kategorisindeki depoda.`,
       };
     }
   }

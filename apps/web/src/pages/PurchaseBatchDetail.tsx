@@ -6,7 +6,7 @@ import type { Me } from '../App';
 import { CategoryPath } from '../components/CategoryPath';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { useUiFeedback } from '../context/UiFeedbackContext';
-import { BARCODE_TYPE_TR, BATCH_ITEM_RESOLUTION_TR, BATCH_STAGE_TR, DOCUMENT_TYPE_TR, PersonRef, STATUS_TR, TRIP_STATUS_TR, UNIT_STATUS_TR } from '../types';
+import { BARCODE_TYPE_TR, BATCH_ITEM_RESOLUTION_TR, BATCH_STAGE_TR, DOCUMENT_TYPE_TR, PersonRef, STATUS_TR, TRIP_STATUS_TR, UNIT_RECEIPT_KIND_TR, UNIT_STATUS_TR } from '../types';
 
 interface StaffOption {
   id: string;
@@ -48,6 +48,8 @@ interface BatchDetail {
     resolutionNote: string | null;
     expectedUnitPrice: number | null;
     replacesItemId: string | null;
+    itemKind?: 'PLANNED' | 'EXTRA' | 'SUBSTITUTE';
+    extraUnitCount?: number;
     needsProductCard: boolean;
     isCancelled?: boolean;
     substitutions: {
@@ -106,7 +108,25 @@ interface BatchDetail {
     barcode: string;
     reason: string;
     actor: PersonRef | null;
+    productId?: string | null;
+    productName?: string | null;
+    imageUrl?: string | null;
   }[];
+  lastScannedPlannedUnit?: {
+    id: string;
+    erpSerial: string;
+    barcodeCode: string | null;
+    receiptKind: string;
+    preAcceptedAt: string | null;
+    preAcceptedBy: PersonRef | null;
+    productId: string;
+    productName: string;
+    imageUrl: string | null;
+    sku: string;
+    batchItemId: string | null;
+    itemExpectedQty: number | null;
+    itemReceivedQty: number | null;
+  } | null;
   trips: {
     id: string;
     status: string;
@@ -729,7 +749,9 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
         { label: '5. İç Kabul', sub: sIdx === 7 ? 'Depoda' : 'Bekliyor', done: sIdx === 7, active: sIdx === 6 },
       ];
 
-  const plannedItems = b.items.filter((i) => !i.replacesItemId);
+  const extraBatchItems = b.items.filter((i) => !i.replacesItemId && i.itemKind === 'EXTRA');
+  const substituteBatchItems = b.items.filter((i) => Boolean(i.replacesItemId) || i.itemKind === 'SUBSTITUTE');
+  const plannedItems = b.items.filter((i) => !i.replacesItemId && i.itemKind !== 'EXTRA');
   const totalExpected = b.summaryCounts?.plannedExpected ?? plannedItems.reduce((s, i) => s + i.expectedQty, 0);
   const totalPre = b.summaryCounts?.plannedReceived ?? plannedItems.reduce((s, i) => s + i.receivedQty, 0);
   const totalGoods = b.summaryCounts?.plannedGoodsReceived ?? plannedItems.reduce((s, i) => s + i.goodsReceivedQty, 0);
@@ -1233,15 +1255,16 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
         )}
 
         {b.trips.length > 0 && (
+          <div style={{ maxHeight: 360, overflowY: 'auto', overflowX: 'auto' }}>
           <table>
             <thead>
               <tr>
-                <th>Görevli &amp; Gidilen Yer</th>
-                <th>Zaman Kayıtları</th>
-                <th>Ürün Sayısı</th>
-                <th>Depo Teslimi</th>
-                <th>Durum</th>
-                <th></th>
+                <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Görevli &amp; Gidilen Yer</th>
+                <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Zaman Kayıtları</th>
+                <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün Sayısı</th>
+                <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Depo Teslimi</th>
+                <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Durum</th>
+                <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}></th>
               </tr>
             </thead>
             <tbody>
@@ -1323,11 +1346,12 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
               ))}
             </tbody>
           </table>
+          </div>
         )}
       </div>
 
       {/* Canlı Kör Dış Kabul Mutabakat & Satın Alma Takip Paneli */}
-      {(b.trips.length > 0 || (b.notFoundScans?.length ?? 0) > 0 || extraCount > 0) && (
+      {(b.trips.length > 0 || (b.notFoundScans?.length ?? 0) > 0 || extraCount > 0 || Boolean(b.lastScannedPlannedUnit)) && (
         <div
           className="card flush"
           style={{
@@ -1356,20 +1380,92 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
           </div>
 
           <div style={{ padding: '14px 20px', display: 'grid', gap: 14 }}>
+            {b.lastScannedPlannedUnit && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  flexWrap: 'wrap',
+                  padding: '10px 14px',
+                  borderRadius: 8,
+                  background: '#ecfdf5',
+                  border: '1px solid #86efac',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  {b.lastScannedPlannedUnit.imageUrl && (
+                    <img
+                      src={b.lastScannedPlannedUnit.imageUrl}
+                      alt={b.lastScannedPlannedUnit.productName}
+                      style={{
+                        width: 40,
+                        height: 40,
+                        objectFit: 'contain',
+                        borderRadius: 6,
+                        border: '1px solid #bbf7d0',
+                        background: '#fff',
+                        flexShrink: 0,
+                      }}
+                    />
+                  )}
+                  <div>
+                    <div style={{ fontSize: 11.5, fontWeight: 700, color: '#166534' }}>
+                      ⚡ Dış Kabul Personelinin Listeden Son Okuttuğu Ürün
+                    </div>
+                    <div style={{ fontSize: 14, fontWeight: 700 }}>
+                      <Link to={`/urunler/${b.lastScannedPlannedUnit.productId}`}>
+                        {b.lastScannedPlannedUnit.productName}
+                      </Link>
+                    </div>
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      Barkod: <span className="code-pill">{b.lastScannedPlannedUnit.barcodeCode ?? b.lastScannedPlannedUnit.sku}</span> ·{' '}
+                      ERP Seri: <span className="code-pill">{b.lastScannedPlannedUnit.erpSerial}</span>
+                      {b.lastScannedPlannedUnit.itemExpectedQty !== null && (
+                        <>
+                          {' '}· İlerleme:{' '}
+                          <strong>
+                            {b.lastScannedPlannedUnit.itemReceivedQty ?? 0} / {b.lastScannedPlannedUnit.itemExpectedQty}
+                          </strong>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <div style={{ textAlign: 'right', fontSize: 12 }}>
+                  <span
+                    className="badge DRAFT"
+                    style={
+                      b.lastScannedPlannedUnit.receiptKind === 'SUBSTITUTE'
+                        ? { background: '#dbeafe', color: '#1e40af', fontWeight: 700 }
+                        : { background: '#dcfce7', color: '#166534', fontWeight: 700 }
+                    }
+                  >
+                    {UNIT_RECEIPT_KIND_TR[b.lastScannedPlannedUnit.receiptKind] ?? 'Planlanan'}
+                  </span>
+                  <div className="muted" style={{ marginTop: 4 }}>
+                    {b.lastScannedPlannedUnit.preAcceptedBy?.name ?? '—'} · {fmt(b.lastScannedPlannedUnit.preAcceptedAt)}
+                  </div>
+                </div>
+              </div>
+            )}
+
             {unscannedItems.length > 0 && (
               <div>
                 <div style={{ fontWeight: 700, fontSize: 13.5, color: '#92400e', marginBottom: 8 }}>
                   ⏳ Henüz Okutulmayan Ürünler ({unscannedItems.reduce((s, i) => s + i.remaining, 0)} adet · {unscannedItems.length} kalem)
                 </div>
+                <div style={{ maxHeight: 360, overflowY: 'auto', overflowX: 'auto', border: '1px solid var(--border)', borderRadius: 6 }}>
                 <table>
                   <thead>
                     <tr>
-                      <th>Ürün Adı</th>
-                      <th>SKU</th>
-                      <th>EAN / Barkod</th>
-                      <th>Beklenen / Okutulan</th>
-                      <th>Kalan</th>
-                      {canAssign && <th>Satın Alma Aksiyonu</th>}
+                      <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün Adı</th>
+                      <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>SKU</th>
+                      <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>EAN / Barkod</th>
+                      <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Beklenen / Okutulan</th>
+                      <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Kalan</th>
+                      {canAssign && <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Satın Alma Aksiyonu</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -1427,6 +1523,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                     ))}
                   </tbody>
                 </table>
+                </div>
               </div>
             )}
 
@@ -1435,19 +1532,51 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                 <div style={{ fontWeight: 700, fontSize: 13.5, color: '#991b1b', marginBottom: 8 }}>
                   ⚠️ Dış Kabulde Tanımsız / Kenara Ayrılan Okutmalar ({b.notFoundScans.length})
                 </div>
+                <div style={{ maxHeight: 320, overflowY: 'auto', overflowX: 'auto', border: '1px solid var(--border)', borderRadius: 6 }}>
                 <table>
                   <thead>
                     <tr>
-                      <th>Okutulan Barkod</th>
-                      <th>Neden</th>
-                      <th>Okutan</th>
-                      <th>Saat</th>
+                      <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Okutulan Barkod</th>
+                      <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Katalogdaki Ürün</th>
+                      <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Neden</th>
+                      <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Okutan</th>
+                      <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Saat</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {b.notFoundScans.slice(0, 15).map((scan) => (
+                    {b.notFoundScans.map((scan) => (
                       <tr key={scan.id}>
                         <td><span className="code-pill">{scan.barcode}</span></td>
+                        <td>
+                          {scan.productName ? (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              {scan.imageUrl && (
+                                <img
+                                  src={scan.imageUrl}
+                                  alt={scan.productName}
+                                  style={{
+                                    width: 32,
+                                    height: 32,
+                                    objectFit: 'contain',
+                                    borderRadius: 6,
+                                    border: '1px solid var(--border)',
+                                    background: '#fff',
+                                    flexShrink: 0,
+                                  }}
+                                />
+                              )}
+                              {scan.productId ? (
+                                <Link to={`/urunler/${scan.productId}`} style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {scan.productName}
+                                </Link>
+                              ) : (
+                                <span style={{ fontSize: 12.5, fontWeight: 600 }}>{scan.productName}</span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="muted" style={{ fontSize: 12 }}>—</span>
+                          )}
+                        </td>
                         <td style={{ fontSize: 12.5, color: '#991b1b' }}>{scan.reason || 'Listede eşleşme bulunamadı / kota dolu'}</td>
                         <td className="muted" style={{ fontSize: 12.5 }}>{scan.actor?.name ?? '—'}</td>
                         <td className="muted" style={{ fontSize: 12.5 }}>{fmt(scan.at)}</td>
@@ -1455,6 +1584,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                     ))}
                   </tbody>
                 </table>
+                </div>
               </div>
             )}
           </div>
@@ -1464,41 +1594,90 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
       {/* Parti Kalemleri */}
       <div className="card flush">
         <div className="card-header">
-          <h2>Alım Listesi Kalemleri ({plannedItems.length} planlanan{b.items.length > plannedItems.length ? ` + ${b.items.length - plannedItems.length} ikame` : ''})</h2>
+          <h2>
+            Alım Listesi Kalemleri ({plannedItems.length} planlanan
+            {extraBatchItems.length > 0 ? ` + ${extraBatchItems.length} fazlalık (+1)` : ''}
+            {substituteBatchItems.length > 0 ? ` + ${substituteBatchItems.length} ikame` : ''})
+          </h2>
         </div>
+        <div style={{ maxHeight: 460, overflowY: 'auto', overflowX: 'auto' }}>
         <table>
           <thead>
             <tr>
-              <th>Ürün Kartı &amp; Kategori</th>
-              <th>SKU</th>
-              <th>Barkod</th>
-              {canViewCost && <th>Birim Maliyet</th>}
-              <th>Beklenen</th>
-              <th>Dış Kabul / Eksik</th>
-              <th>İç Kabul</th>
-              <th>Durum / İkame</th>
-              {canEditCatalog && <th>İşlem</th>}
+              <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Tür</th>
+              <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün Kartı &amp; Kategori</th>
+              <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>SKU</th>
+              <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Barkod</th>
+              {canViewCost && <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Birim Maliyet</th>}
+              <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Beklenen</th>
+              <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Dış Kabul / Eksik</th>
+              <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>İç Kabul</th>
+              <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Durum / İkame</th>
+              {canEditCatalog && <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>İşlem</th>}
             </tr>
           </thead>
           <tbody>
             {b.items.map((item) => {
               const canEditLine = canEditCatalog && item.goodsReceivedQty === 0;
+              const rowKind = item.itemKind ?? (item.replacesItemId ? 'SUBSTITUTE' : 'PLANNED');
               return (
                 <tr
                   key={item.id}
                   style={
                     item.isCancelled
                       ? { background: '#fef2f2', opacity: 0.65, textDecoration: 'line-through' }
-                      : item.replacesItemId
-                        ? { background: '#eff6ff' }
-                        : item.shortageQty > 0
-                          ? { background: '#fff7ed' }
-                          : undefined
+                      : rowKind === 'EXTRA'
+                        ? { background: '#fffbeb' }
+                        : item.replacesItemId
+                          ? { background: '#eff6ff' }
+                          : item.shortageQty > 0
+                            ? { background: '#fff7ed' }
+                            : undefined
                   }
                 >
                   <td>
+                    <span
+                      className="badge DRAFT"
+                      style={
+                        rowKind === 'EXTRA'
+                          ? { background: '#fef3c7', color: '#92400e', fontWeight: 700 }
+                          : rowKind === 'SUBSTITUTE'
+                            ? { background: '#dbeafe', color: '#1e40af', fontWeight: 700 }
+                            : { background: '#dcfce7', color: '#166534' }
+                      }
+                    >
+                      {UNIT_RECEIPT_KIND_TR[rowKind] ?? 'Planlanan'}
+                    </span>
+                    {rowKind === 'PLANNED' && (item.extraUnitCount ?? 0) > 0 && (
+                      <div style={{ marginTop: 3 }}>
+                        <span
+                          className="badge DRAFT"
+                          style={{ background: '#fef3c7', color: '#92400e', fontSize: 10.5, fontWeight: 700 }}
+                        >
+                          +{item.extraUnitCount} Fazlalık (+1)
+                        </span>
+                      </div>
+                    )}
+                  </td>
+                  <td>
                     <Link to={`/urunler/${item.variant.product.id}`}>{item.variant.product.name}</Link>
                     <CategoryPath categoryPath={item.variant.product.categoryPath} style={{ marginTop: 2 }} />
+                    {!item.replacesItemId && item.resolutionNote && /fazlalık|\+\d+/i.test(item.resolutionNote) && (
+                      <div style={{ marginTop: 3 }}>
+                        <span
+                          className="badge"
+                          style={{
+                            background: '#fef3c7',
+                            color: '#92400e',
+                            border: '1px solid #fcd34d',
+                            fontSize: 11,
+                            fontWeight: 700,
+                          }}
+                        >
+                          ➕ {item.resolutionNote}
+                        </span>
+                      </div>
+                    )}
                     {item.replacesItemId && (
                       <div style={{ fontSize: 11.5, color: '#1d4ed8', marginTop: 2 }}>
                         ↳ İkame ürün · {item.resolutionNote ?? ''}
@@ -1620,6 +1799,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
             })}
           </tbody>
         </table>
+        </div>
       </div>
 
       {/* Fazlalık Ürünler (40/40 sayacından ayrı) */}
@@ -1633,21 +1813,28 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
               </div>
             </div>
           </div>
+          <div style={{ maxHeight: 360, overflowY: 'auto', overflowX: 'auto' }}>
           <table>
             <thead>
               <tr>
-                <th>ERP Seri No</th>
-                <th>Barkod</th>
-                <th>Ürün Kartı &amp; Kart Durumu</th>
-                <th>Not</th>
-                <th>Durum</th>
-                {canAssign && <th>Satın Alma İşlemi</th>}
+                <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>ERP Seri No</th>
+                <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Tür</th>
+                <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Barkod</th>
+                <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün Kartı &amp; Kart Durumu</th>
+                <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Not</th>
+                <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Durum</th>
+                {canAssign && <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Satın Alma İşlemi</th>}
               </tr>
             </thead>
             <tbody>
               {b.extraUnits.map((u) => (
                 <tr key={u.id}>
                   <td><span className="code-pill">{u.erpSerial}</span></td>
+                  <td>
+                    <span className="badge DRAFT" style={{ background: '#fef3c7', color: '#92400e', fontWeight: 700 }}>
+                      {UNIT_RECEIPT_KIND_TR.EXTRA}
+                    </span>
+                  </td>
                   <td><span className="code-pill">{u.barcodeCode ?? u.sku}</span></td>
                   <td>
                     <Link to={`/urunler/${u.productId}`}>{u.productName}</Link>
@@ -1715,6 +1902,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
               ))}
             </tbody>
           </table>
+          </div>
         </div>
       )}
 

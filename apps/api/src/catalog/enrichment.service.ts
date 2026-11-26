@@ -4,11 +4,12 @@ import { isValidGs1, normalizeBarcode } from '@techcity/shared';
 import { AuditContext, AuditService } from '../audit/audit.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { AmazonSpApiService } from './amazon-sp-api.service';
+import { cleanPixaHtmlDescription, PixaCatalogService } from './pixa-catalog.service';
 import { HepsiburadaService, MarketplaceProductData, doesProductMatchQuery, repairTurkishMojibake } from './hepsiburada.service';
 import { invalidateCategoryCache } from './category-path';
-import { canonicalizeBrandName, isPlaceholderBrandName } from './brand-name';
+import { canonicalizeBrandName, isPlaceholderBrandName, resolveVerifiedBrand } from './brand-name';
 import { ProductTranslatorService } from './product-translator.service';
-import { buildProductSvgDataUri, TurkishCatalogIntelligenceService } from './turkish-catalog-intelligence.service';
+import { buildProductSvgDataUri, KNOWN_BRANDS, TurkishCatalogIntelligenceService } from './turkish-catalog-intelligence.service';
 
 export type LookupConfidence = 'HIGH' | 'MEDIUM' | 'LOW' | 'CONFLICT' | 'NONE';
 
@@ -25,6 +26,7 @@ export interface EnrichmentCandidate {
   attributes?: Record<string, string>;
   hbSku?: string;
   matchedVia?: 'BARCODE' | 'SELLER_CODE';
+  matchedByName?: boolean;
   source: string;
   confidence?: LookupConfidence;
   isForeignSource?: boolean;
@@ -87,6 +89,7 @@ export class EnrichmentService {
     private turkishIntel: TurkishCatalogIntelligenceService,
     @Optional() private translator: ProductTranslatorService = new ProductTranslatorService(),
     @Optional() private amazonSpApi?: AmazonSpApiService,
+    @Optional() private pixaCatalog?: PixaCatalogService,
   ) {}
 
   /** Doğrudan pazaryeri URL'sinden ürün bilgisini çeker ve yabancı kaynak ise otomatik Türkçeye çevirir. */
@@ -144,6 +147,170 @@ export class EnrichmentService {
     return raw;
   }
 
+  /** Web arama sonuçlarında Türkiye teknoloji ve güvenilir e-ticaret sitelerini önceliklendirir; 2. el / C2C ve sosyal siteleri engeller. */
+  private scoreWebSearchUrl(url: string): number {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 0;
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      if (!host || host.includes('duckduckgo.com')) return 0;
+
+      // Profesyonel olmayan bireysel / 2. el ilan ve yorum odaklı sosyal platformlara istek atılmaz
+      const blockedPrefixes = ['ebay.', 'vinted.', 'gumtree.', 'olx.', 'carousell.', 'pinterest.'];
+      if (blockedPrefixes.some((p) => host.startsWith(p) || host.includes(`.${p}`))) return 0;
+
+      const blockedDomains = [
+        'sahibinden.com',
+        'letgo.com',
+        'dolap.com',
+        'gardrops.com',
+        'zebramo.com',
+        'mercari.com',
+        'poshmark.com',
+        'kleinanzeigen.de',
+        'ebay-kleinanzeigen.de',
+        'wallapop.com',
+        'offerup.com',
+        'craigslist.org',
+        'depop.com',
+        'subito.it',
+        'leboncoin.fr',
+        'marktplaats.nl',
+        'etsy.com',
+        'facebook.com',
+        'instagram.com',
+        'youtube.com',
+        'youtu.be',
+        'tiktok.com',
+        'reddit.com',
+        'x.com',
+        'twitter.com',
+        'quora.com',
+        'eksisozluk.com',
+      ];
+      if (blockedDomains.some((d) => host === d || host.endsWith(`.${d}`))) return 0;
+
+      const tier1 = ['akakce.com', 'epey.com', 'cimri.com', 'mediamarkt.com.tr', 'vatanbilgisayar.com', 'teknosa.com'];
+      if (tier1.some((d) => host === d || host.endsWith(`.${d}`))) return 100;
+
+      const tier2 = ['hepsiburada.com', 'trendyol.com', 'n11.com', 'idefix.com', 'pazarama.com', 'amazon.com.tr'];
+      if (tier2.some((d) => host === d || host.endsWith(`.${d}`))) return 80;
+
+      const tier3 = ['turkcell.com.tr', 'vodafone.com.tr', 'itopya.com', 'incehesap.com', 'gaming.gen.tr', 'sinerji.gen.tr', 'pttavm.com'];
+      if (tier3.some((d) => host === d || host.endsWith(`.${d}`))) return 50;
+
+      return 10;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Open Icecat JSON API üzerinden GTIN/EAN barkod ile küresel marka ürün verisi çeker. */
+  private async lookupIcecatByBarcode(ean: string): Promise<Partial<EnrichmentCandidate> | null> {
+    const username = process.env.ICECAT_USERNAME?.trim();
+    const clean = ean.trim();
+    if (!username || !/^\d{8,14}$/.test(clean)) return null;
+
+    for (const lang of ['tr', 'en'] as const) {
+      try {
+        const url = `https://live.icecat.biz/api/?UserName=${encodeURIComponent(username)}&Language=${lang}&GTIN=${encodeURIComponent(clean)}`;
+        const res = await fetch(url, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(4500),
+        });
+        if (!res.ok) continue;
+
+        const json = (await res.json()) as {
+          data?: {
+            GeneralInfo?: {
+              Title?: string;
+              ProductName?: string;
+              Brand?: string;
+              BrandPartCode?: string;
+              ProductDescriptionUrl?: string;
+              Category?: { Name?: { Value?: string } };
+              Description?: { LongDesc?: string; ShortDesc?: string; URL?: string };
+              SummaryDescription?: { LongSummaryDescription?: string; ShortSummaryDescription?: string };
+            };
+            Image?: { HighPic?: string; Pic500x500?: string; LowPic?: string };
+            Gallery?: Array<{ Pic?: string; Pic500x500?: string }>;
+            FeaturesGroups?: Array<{
+              Features?: Array<{
+                Feature?: { Name?: { Value?: string } };
+                PresentationValue?: string;
+                Value?: string;
+              }>;
+            }>;
+          };
+        };
+
+        const data = json?.data;
+        const info = data?.GeneralInfo;
+        if (!data || !info) continue;
+
+        const title = (info.Title || info.ProductName || '').trim() || undefined;
+        const brand = info.Brand?.trim() || undefined;
+        const model = info.BrandPartCode?.trim() || undefined;
+        const catVal = info.Category?.Name?.Value?.trim();
+        const categoryPath = catVal ? [catVal] : undefined;
+
+        const rawDesc =
+          info.Description?.LongDesc ||
+          info.Description?.ShortDesc ||
+          info.SummaryDescription?.LongSummaryDescription ||
+          info.SummaryDescription?.ShortSummaryDescription ||
+          '';
+        const cleanedDesc = rawDesc ? (cleanPixaHtmlDescription(rawDesc) ?? '').trim() : '';
+
+        const imageSet = new Set<string>();
+        const imageCandidates = [
+          data.Image?.HighPic,
+          data.Image?.Pic500x500,
+          data.Image?.LowPic,
+          ...(data.Gallery ?? []).flatMap((g) => [g?.Pic, g?.Pic500x500]),
+        ];
+        for (const img of imageCandidates) {
+          if (typeof img === 'string' && /^https?:\/\//i.test(img.trim())) {
+            imageSet.add(img.trim());
+          }
+        }
+        const images = [...imageSet];
+
+        const attributes: Record<string, string> = {};
+        for (const group of data.FeaturesGroups ?? []) {
+          for (const feat of group?.Features ?? []) {
+            if (Object.keys(attributes).length >= 20) break;
+            const key = feat?.Feature?.Name?.Value?.trim();
+            const val = (feat?.PresentationValue || feat?.Value || '').trim();
+            if (key && val && !attributes[key]) {
+              attributes[key] = val;
+            }
+          }
+          if (Object.keys(attributes).length >= 20) break;
+        }
+
+        if (!title && images.length === 0 && !cleanedDesc) continue;
+
+        return {
+          title,
+          brand,
+          model,
+          categoryPath,
+          description: cleanedDesc || undefined,
+          imageUrl: images[0],
+          images: images.length > 0 ? images : undefined,
+          attributes: Object.keys(attributes).length > 0 ? attributes : undefined,
+          sourceUrl: info.Description?.URL || info.ProductDescriptionUrl || undefined,
+          isForeignSource: lang !== 'tr',
+        };
+      } catch {
+        continue;
+      }
+    }
+
+    return null;
+  }
+
   /** EAN barkod ve/veya "EAN + Ürün Adı" ile internette arama yapıp çıkan web sitelerinden ürün bilgilerini çeker. */
   private async searchWebByBarcode(
     ean: string,
@@ -162,51 +329,102 @@ export class EnrichmentService {
     const shortHint = cleanHint.split(/\s+/).filter((w) => w.length >= 2).slice(0, 6).join(' ');
     if (!hasValidEan && shortHint.length < 4) return null;
 
+    const serperKey = process.env.SERPER_API_KEY?.trim();
+
     const queries = hasValidEan
       ? preferCombined && shortHint.length >= 4
-        ? [`${clean} ${shortHint}`, clean, shortHint]
-        : [clean, ...(shortHint.length >= 4 ? [`${clean} ${shortHint}`, shortHint] : [])]
+        ? serperKey
+          ? [`${clean} ${shortHint}`, clean]
+          : [`${clean} ${shortHint}`, clean, shortHint]
+        : [
+            clean,
+            ...(shortHint.length >= 4
+              ? serperKey
+                ? [`${clean} ${shortHint}`]
+                : [`${clean} ${shortHint}`, shortHint]
+              : []),
+          ]
       : [shortHint];
 
     try {
       for (const q of queries) {
-        const res = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, {
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-            Accept: 'text/html,application/xhtml+xml',
-            'Accept-Language': 'tr-TR,tr;q=0.9,en;q=0.8',
-          },
-          signal: AbortSignal.timeout(4000),
-        });
-        if (!res.ok) continue;
+        let rawCandidates: Array<{ targetUrl: string; titleText: string; snippetText?: string }> = [];
 
-        const html = await res.text();
-        const headMatches = [
-          ...html.matchAll(/<h2[^>]*class="result__title"[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi),
-        ];
-        const snippetMatches = [...html.matchAll(/<a[^>]+class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi)];
-
-        if (headMatches.length === 0) continue;
-
-        // İlk 3 siteyi paralel olarak aç
-        const candidates = headMatches.slice(0, 3).map((hm, i) => {
-          const rawHref = hm[1];
-          let targetUrl = rawHref;
-          const uddgMatch = rawHref.match(/uddg=([^&]+)/);
-          if (uddgMatch) {
-            try {
-              targetUrl = decodeURIComponent(uddgMatch[1]);
-            } catch {
-              targetUrl = rawHref;
+        if (serperKey) {
+          try {
+            const serperRes = await fetch('https://google.serper.dev/search', {
+              method: 'POST',
+              headers: {
+                'X-API-KEY': serperKey,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ q, gl: 'tr', hl: 'tr', num: 10 }),
+              signal: AbortSignal.timeout(4500),
+            });
+            if (serperRes.ok) {
+              const serperJson = (await serperRes.json()) as {
+                organic?: Array<{ title?: string; link?: string; snippet?: string }>;
+              };
+              rawCandidates = (serperJson.organic ?? [])
+                .filter((item): item is { title?: string; link: string; snippet?: string } => Boolean(item?.link))
+                .map((item) => ({
+                  targetUrl: item.link,
+                  titleText: (item.title || '').trim(),
+                  snippetText: item.snippet?.trim(),
+                }));
             }
+          } catch {
+            // Serper başarısız olursa DuckDuckGo yedeğine düş
           }
-          return {
-            targetUrl,
-            titleText: hm[2].replace(/<[^>]+>/g, '').trim(),
-            snippetText: snippetMatches[i]?.[1]?.replace(/<[^>]+>/g, '').trim(),
-          };
-        });
+        }
+
+        if (rawCandidates.length === 0) {
+          const res = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, {
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+              Accept: 'text/html,application/xhtml+xml',
+              'Accept-Language': 'tr-TR,tr;q=0.9,en;q=0.8',
+            },
+            signal: AbortSignal.timeout(4000),
+          });
+          if (!res.ok) continue;
+
+          const html = await res.text();
+          const headMatches = [
+            ...html.matchAll(/<h2[^>]*class="result__title"[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi),
+          ];
+          const snippetMatches = [...html.matchAll(/<a[^>]+class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi)];
+
+          if (headMatches.length === 0) continue;
+
+          rawCandidates = headMatches.slice(0, 10).map((hm, i) => {
+            const rawHref = hm[1];
+            let targetUrl = rawHref;
+            const uddgMatch = rawHref.match(/uddg=([^&]+)/);
+            if (uddgMatch) {
+              try {
+                targetUrl = decodeURIComponent(uddgMatch[1]);
+              } catch {
+                targetUrl = rawHref;
+              }
+            }
+            return {
+              targetUrl,
+              titleText: hm[2].replace(/<[^>]+>/g, '').trim(),
+              snippetText: snippetMatches[i]?.[1]?.replace(/<[^>]+>/g, '').trim(),
+            };
+          });
+        }
+
+        const candidates = rawCandidates
+          .map((c, idx) => ({ c, score: this.scoreWebSearchUrl(c.targetUrl), idx }))
+          .filter((entry) => entry.score > 0)
+          .sort((a, b) => b.score - a.score || a.idx - b.idx)
+          .slice(0, 3)
+          .map((entry) => entry.c);
+
+        if (candidates.length === 0) continue;
 
         const fetchedPages = await Promise.allSettled(
           candidates.map(async (c) => {
@@ -421,13 +639,16 @@ export class EnrichmentService {
     },
   ): Promise<EnrichmentCandidate> {
     // 0. Yabancı kaynak tespiti ve otomatik Türkçe çeviri
+    // Not: Icecat'ten Language=tr ile gelen sonuçlarda `.biz` uzantılı sourceUrl yüzünden zorunlu çeviriyi tetikleme
+    const translatorSourceUrl =
+      candidate.source?.includes('Icecat') && candidate.isForeignSource === false ? undefined : candidate.sourceUrl;
     const trResult = await this.translator.translateProductFields({
       name: candidate.title,
       description: candidate.description,
       brandName: candidate.brand,
       categoryPath: candidate.categoryPath,
       attributes: candidate.attributes,
-      sourceUrl: candidate.sourceUrl,
+      sourceUrl: translatorSourceUrl,
     });
     if (trResult.wasTranslated) {
       if (trResult.name) candidate.title = trResult.name;
@@ -458,6 +679,9 @@ export class EnrichmentService {
         if (intel.brand && !isPlaceholderBrandName(intel.brand)) {
           candidate.brand = canonicalizeBrandName(intel.brand);
         }
+      } else if (candidate.title) {
+        const verified = resolveVerifiedBrand(candidate.title, candidate.brand, KNOWN_BRANDS);
+        candidate.brand = verified ?? canonicalizeBrandName(candidate.brand);
       } else {
         candidate.brand = canonicalizeBrandName(candidate.brand);
       }
@@ -488,8 +712,9 @@ export class EnrichmentService {
         candidate.attributes = mergedAttrs;
       }
 
-      // Açıklamayı olabildiğince açık ve detaylı hale getir
-      if (!candidate.description || candidate.description.trim().length < 80) {
+      // Açıklamayı olabildiğince açık ve detaylı hale getir (Pixa'nın gerçek açıklamasını sentetik metinle ezme)
+      const isPixaSource = Boolean(candidate.source?.includes('Pixa Dahili Kataloğu'));
+      if (!candidate.description || (!isPixaSource && candidate.description.trim().length < 80)) {
         candidate.description = intel.description;
       } else if (candidate.attributes && Object.keys(candidate.attributes).length > 0) {
         const specSummary = Object.entries(candidate.attributes)
@@ -633,14 +858,14 @@ export class EnrichmentService {
       if (spApiReady) {
         const spHit = await this.amazonSpApi!.searchCatalogItemsByBarcode(ean);
         if (spHit && (spHit.name || spHit.imageUrl || spHit.description)) {
-          steps.push(`✓ 4. Adım [Amazon SP-API Barkod]: EAN (${ean}) resmi Amazon SP-API kataloğunda bulundu (${spHit.source || 'Amazon'})`);
+          steps.push(`✓ [Amazon SP-API Barkod]: EAN (${ean}) resmi Amazon SP-API kataloğunda bulundu (${spHit.source || 'Amazon'})`);
           return { data: spHit, matchedVia: 'BARCODE' };
         }
       }
       if (typeof this.hb.searchAmazonByBarcodeWeb === 'function') {
         const hit = await this.hb.searchAmazonByBarcodeWeb(ean, hints?.hintName);
         if (hit && (hit.name || hit.imageUrl || hit.description)) {
-          steps.push(`✓ 4. Adım [Amazon Barkod]: EAN (${ean}) Amazon kataloğunda bulundu`);
+          steps.push(`✓ [Amazon Barkod]: EAN (${ean}) Amazon kataloğunda bulundu`);
           return { data: hit, matchedVia: 'BARCODE' };
         }
       }
@@ -650,14 +875,16 @@ export class EnrichmentService {
   }
 
   /**
-   * Sıralı ve çapraz doğrulamalı ürün bilgisi arama (Kullanıcının belirlediği kesin sıra):
-   * 0. ADIM (Öncelikli Amazon ASIN): Doğrudan B0... ASIN varsa `/dp/{ASIN}?psc=1` üzerinden çekme
+   * Sıralı ve çapraz doğrulamalı ürün bilgisi arama:
+   * 0. ADIM (Öncelikli Amazon ASIN/Kanal): Doğrudan B0... ASIN veya AMAZON kanalı önceliği
    * 1. ADIM: Hepsiburada -> Barkod (EAN) ile arama (HB Merchant API + HB Web Barkod Arama)
    * 2. ADIM: Bulunamazsa -> Hepsiburada -> Satıcı Stok Kodu / HB Kodu (HBCV... / SKU) ile arama
-   * 3. ADIM: Bulunamazsa -> Trendyol -> Barkod (ve Satıcı Stok Kodu) ile arama (Trendyol Resmi Satıcı API)
-   * 4. ADIM: Bulunamazsa -> Amazon -> Yalnızca ASIN (/dp/{ASIN}) ve Barkod (EAN) ile arama (Amazon TR Web Arama)
-   * 5. ADIM: Bulunamazsa -> Karakter Tamamlama & Türkçe Ürün Zekası + Garantili Görsel & Detay Tamamlama (HB & Amazon)
-   * 6. ADIM: Bulunamazsa -> İnternet / Web Araması ve Harici EAN/GTIN veritabanı (Fallback)
+   * 3. ADIM: Bulunamazsa -> Trendyol -> Barkod ve Satıcı Stok Kodu ile arama (Trendyol Resmi Satıcı API)
+   * 4. ADIM: Bulunamazsa -> Amazon -> ASIN ve Barkod (EAN) ile arama (Amazon SP-API + Amazon Web)
+   * 5. ADIM: Bulunamazsa -> Open Icecat JSON API -> Serper.dev / DuckDuckGo Web Araması -> Harici Global EAN DB
+   * 5.5. ADIM: Bulunamazsa -> Dahili Pixa Veri Kaynağı (Kesin barkod/SKU eşleşmesi, fiyat alınmaz)
+   * 6. ADIM: Bulunamazsa -> Ürün Adıyla Doğrulanmış Hepsiburada Araması
+   * 7. ADIM (Son Çare): Türkçe Katalog Zekası
    */
   async lookupCodes(
     codes: string[],
@@ -669,6 +896,7 @@ export class EnrichmentService {
       onlyAmazon?: boolean;
       onlyHepsiburada?: boolean;
       onlyWeb?: boolean;
+      onlyPixa?: boolean;
       supplierChannel?: string;
     },
   ): Promise<EnrichmentCandidate> {
@@ -714,6 +942,44 @@ export class EnrichmentService {
     const steps: string[] = [];
     const primaryEan = eanCodes[0];
 
+    // Sadece Pixa Dahili Deposunda ara modu (Pazaryeri / İnternet / Katalog Zekası çağrılmaz)
+    if (hints?.onlyPixa) {
+      if (!this.pixaCatalog) {
+        steps.push('⚠ Pixa dahili katalog servisi kullanılamıyor');
+        return { source: 'Bulunamadı', confidence: 'NONE', steps, matchedBy: 'NONE' };
+      }
+      const pixaHit = await this.pixaCatalog
+        .lookupByCodes({ barcodes: eanCodes, skus: allSecondaryCodes })
+        .catch(() => null);
+      if (pixaHit) {
+        steps.push(
+          `✓ [Sadece Pixa Deposu]: Kesin ${pixaHit.matchedVia === 'BARCODE' ? 'barkod' : 'SKU'} eşleşmesi bulundu (doğruluğu kontrol edilmeli)`,
+        );
+        const candidate: EnrichmentCandidate = {
+          title: pixaHit.name,
+          brand: pixaHit.brand || undefined,
+          description: pixaHit.description || undefined,
+          imageUrl: pixaHit.imageUrl || undefined,
+          barcode: pixaHit.barcode || (primaryEan ? normalizeBarcode(primaryEan) : undefined),
+          hbSku: allSecondaryCodes[0] || pixaHit.sku || undefined,
+          matchedVia: pixaHit.matchedVia === 'BARCODE' ? 'BARCODE' : 'SELLER_CODE',
+          source: 'Pixa Dahili Kataloğu',
+          confidence: pixaHit.imageUrl ? 'HIGH' : 'MEDIUM',
+          steps,
+          matchedBy: pixaHit.matchedVia === 'BARCODE' ? 'BARCODE_INTERNAL_REF' : 'SELLER_CODE_INTERNAL_REF',
+        };
+        return this.finalizeAndEnrichCandidate(candidate, {
+          primaryEan,
+          sellerCode: allSecondaryCodes[0],
+          hints,
+          steps,
+          skipVisualNameSearch: true,
+        });
+      }
+      steps.push('– [Sadece Pixa Deposu]: Kesin barkod/SKU eşleşmesi bulunamadı');
+      return { source: 'Bulunamadı', confidence: 'NONE', steps, matchedBy: 'NONE' };
+    }
+
     // Sadece Trendyol API entegrasyon testi modu
     if (hints?.onlyTrendyol) {
       if (typeof this.hb.isTrendyolConfigured === 'function' && !this.hb.isTrendyolConfigured()) {
@@ -757,7 +1023,12 @@ export class EnrichmentService {
       if (primaryEan) {
         candidate.barcode = normalizeBarcode(primaryEan);
       }
-      return candidate;
+      return this.finalizeAndEnrichCandidate(candidate, {
+        primaryEan,
+        sellerCode: allSecondaryCodes[0],
+        hints,
+        steps,
+      });
     }
 
     // Sadece Amazon entegrasyon testi modu (SP-API + Amazon Web Fallback)
@@ -796,34 +1067,41 @@ export class EnrichmentService {
       });
     }
 
-    // Sadece Hepsiburada modu (HB Merchant API + HB Web + Satıcı Kodu)
+    // Sadece Hepsiburada modu (HB Merchant API + HB Web Barkod + HB Satıcı Kodu)
     if (hints?.onlyHepsiburada) {
       let hbHit: MarketplaceProductData | null = null;
       let hbMatchedVia: 'BARCODE' | 'SELLER_CODE' = 'BARCODE';
 
       if (eanCodes.length > 0) {
         hbHit =
-          (typeof this.hb.lookupInMerchantApi === 'function'
-            ? await this.hb.lookupInMerchantApi(eanCodes)
-            : null) ??
-          (typeof this.hb.lookupByBarcodeOrSellerCode === 'function'
-            ? await this.hb.lookupByBarcodeOrSellerCode(eanCodes)
-            : null);
+          typeof this.hb.lookupInMerchantApi === 'function' ? await this.hb.lookupInMerchantApi(eanCodes) : null;
         if (hbHit && (hbHit.name || hbHit.imageUrl || hbHit.description)) {
-          steps.push(`✓ [Sadece HB · Barkod]: EAN (${eanCodes[0]}) Hepsiburada kataloğunda bulundu`);
+          steps.push(`✓ [Sadece HB · Barkod]: EAN (${eanCodes[0]}) Hepsiburada Merchant API'de bulundu`);
           hbMatchedVia = 'BARCODE';
         } else {
           hbHit = null;
+          if (typeof this.hb.searchByBarcodeWeb === 'function') {
+            for (const ean of eanCodes) {
+              const webHit = await this.hb.searchByBarcodeWeb(ean, hints?.hintName);
+              if (webHit && (webHit.name || webHit.imageUrl || webHit.description)) {
+                const webNorm = webHit.barcode ? normalizeBarcode(webHit.barcode).replace(/^0+/, '') : '';
+                const eanNorm = normalizeBarcode(ean).replace(/^0+/, '');
+                if (webNorm && webNorm !== eanNorm) {
+                  steps.push(`⚠ [Sadece HB · Barkod]: HB web araması farklı barkodlu ürün döndürdü (${webHit.barcode}), atlandı`);
+                  continue;
+                }
+                hbHit = webHit;
+                hbMatchedVia = 'BARCODE';
+                steps.push(`✓ [Sadece HB · Barkod]: EAN (${ean}) Hepsiburada web aramasında bulundu`);
+                break;
+              }
+            }
+          }
         }
       }
 
-      if (!hbHit && hbSecondaryCodes.length > 0) {
-        hbHit =
-          typeof this.hb.lookupHbBySellerCode === 'function'
-            ? await this.hb.lookupHbBySellerCode(hbSecondaryCodes, hints?.hintName)
-            : typeof this.hb.lookupByBarcodeOrSellerCode === 'function'
-              ? await this.hb.lookupByBarcodeOrSellerCode(hbSecondaryCodes)
-              : null;
+      if (!hbHit && hbSecondaryCodes.length > 0 && typeof this.hb.lookupHbBySellerCode === 'function') {
+        hbHit = await this.hb.lookupHbBySellerCode(hbSecondaryCodes, hints?.hintName);
         if (hbHit && (hbHit.name || hbHit.imageUrl || hbHit.description)) {
           steps.push(`✓ [Sadece HB · Stok Kodu]: (${hbSecondaryCodes[0]}) Hepsiburada'da bulundu`);
           hbMatchedVia = 'SELLER_CODE';
@@ -851,6 +1129,38 @@ export class EnrichmentService {
 
     // Sadece Web & Global Barkod Arama modu (Barkod + Excel Ürün Adı öncelikli)
     if (hints?.onlyWeb) {
+      const icecatConfigured = Boolean(process.env.ICECAT_USERNAME?.trim());
+      if (eanCodes.length > 0) {
+        if (!icecatConfigured) {
+          steps.push('– [Sadece Web · Open Icecat]: Hesap tanımlı değil, atlandı');
+        } else {
+          for (const ean of eanCodes) {
+            const icecatHit = await this.lookupIcecatByBarcode(ean);
+            if (icecatHit && (icecatHit.title || icecatHit.description || icecatHit.imageUrl)) {
+              steps.push(`✓ [Sadece Web · Open Icecat]: EAN (${ean}) Icecat Open Catalog'dan çekildi`);
+              const candidate: EnrichmentCandidate = {
+                ...icecatHit,
+                barcode: normalizeBarcode(icecatHit.barcode || ean),
+                matchedVia: 'BARCODE',
+                source: 'Icecat Open Catalog',
+                confidence: 'HIGH',
+                steps,
+                matchedBy: 'BARCODE_EXTERNAL_API',
+              };
+              return this.finalizeAndEnrichCandidate(candidate, {
+                primaryEan,
+                sellerCode: allSecondaryCodes[0],
+                hints,
+                steps,
+                skipVisualNameSearch: Boolean(icecatHit.imageUrl),
+              });
+            }
+          }
+          steps.push(`– [Sadece Web · Open Icecat]: EAN (${eanCodes[0]}) Icecat kataloğunda bulunamadı`);
+        }
+      }
+
+      const webEngine = process.env.SERPER_API_KEY?.trim() ? 'Serper.dev Google TR' : 'DuckDuckGo Web';
       const webTargets = eanCodes.length > 0 ? eanCodes : hints?.hintName?.trim() ? [''] : [];
       for (const ean of webTargets) {
         const webHit = await this.searchWebByBarcode(
@@ -868,8 +1178,8 @@ export class EnrichmentService {
           })();
           steps.push(
             ean
-              ? `✓ [Sadece Web]: Barkod (${ean}) + ürün adı ile web sitesinden çekildi (${hostLabel})`
-              : `✓ [Sadece Web]: Ürün adı ile web sitesinden çekildi (${hostLabel})`,
+              ? `✓ [Sadece Web · ${webEngine}]: Barkod (${ean}) + ürün adı ile web sitesinden çekildi (${hostLabel})`
+              : `✓ [Sadece Web · ${webEngine}]: Ürün adı ile web sitesinden çekildi (${hostLabel})`,
           );
           const resolvedBarcode = ean ? normalizeBarcode(webHit.barcode || ean) : webHit.barcode ? normalizeBarcode(webHit.barcode) : undefined;
           const candidate: EnrichmentCandidate = {
@@ -889,11 +1199,14 @@ export class EnrichmentService {
           });
         }
       }
+      if (webTargets.length > 0) {
+        steps.push(`– [Sadece Web · ${webEngine}]: Uygun e-ticaret sayfası bulunamadı`);
+      }
 
       for (const ean of eanCodes) {
         const ext = await this.lookupExternalBarcode(ean);
         if (ext && (ext.title || ext.description || ext.brand)) {
-          steps.push(`⚠ [Sadece Web]: Harici global barkod veritabanında bulundu`);
+          steps.push(`⚠ [Sadece Web · Global Barkod DB]: EAN (${ean}) harici global barkod veritabanında bulundu`);
           const candidate: EnrichmentCandidate = {
             ...ext,
             barcode: normalizeBarcode(ext.barcode || ean),
@@ -911,6 +1224,9 @@ export class EnrichmentService {
             steps,
           });
         }
+      }
+      if (eanCodes.length > 0) {
+        steps.push(`– [Sadece Web · Global Barkod DB]: EAN (${eanCodes[0]}) global barkod veritabanında bulunamadı`);
       }
 
       steps.push('– [Sadece Web Modu]: Web ve global barkod veritabanlarında sonuç bulunamadı');
@@ -989,20 +1305,24 @@ export class EnrichmentService {
     if (eanCodes.length > 0) {
       eanResult = await this.hb.lookupInMerchantApi(eanCodes);
       if (eanResult) {
-        steps.push(`✓ 1. Adım [HB Barkod]: EAN (${primaryEan}) Hepsiburada Merchant API'de bulundu`);
+        steps.push(`✓ 1. Adım [HB Barkod]: EAN (${eanResult.barcode || primaryEan}) Hepsiburada Merchant API'de bulundu`);
       } else {
         steps.push(`– 1. Adım [HB Barkod]: EAN (${primaryEan}) HB Merchant API'de bulunamadı, HB web araması deneniyor`);
-        const webHit = await this.hb.searchByBarcodeWeb(primaryEan, hints?.hintName);
-        if (webHit && (webHit.name || webHit.imageUrl)) {
-          const webNorm = webHit.barcode ? normalizeBarcode(webHit.barcode).replace(/^0+/, '') : '';
-          const eanNorm = normalizeBarcode(primaryEan).replace(/^0+/, '');
-          if (webNorm && webNorm !== eanNorm) {
-            steps.push(`⚠ 1. Adım [HB Barkod]: HB web araması farklı barkodlu ürün döndürdü (${webHit.barcode}), atlandı`);
-          } else {
+        for (const ean of eanCodes) {
+          const webHit = await this.hb.searchByBarcodeWeb(ean, hints?.hintName);
+          if (webHit && (webHit.name || webHit.imageUrl)) {
+            const webNorm = webHit.barcode ? normalizeBarcode(webHit.barcode).replace(/^0+/, '') : '';
+            const eanNorm = normalizeBarcode(ean).replace(/^0+/, '');
+            if (webNorm && webNorm !== eanNorm) {
+              steps.push(`⚠ 1. Adım [HB Barkod]: HB web araması farklı barkodlu ürün döndürdü (${webHit.barcode}), atlandı`);
+              continue;
+            }
             eanResult = webHit;
-            steps.push(`✓ 1. Adım [HB Barkod]: EAN (${primaryEan}) Hepsiburada barkod aramasında bulundu`);
+            steps.push(`✓ 1. Adım [HB Barkod]: EAN (${ean}) Hepsiburada barkod aramasında bulundu`);
+            break;
           }
-        } else {
+        }
+        if (!eanResult) {
           steps.push(`– 1. Adım [HB Barkod]: EAN (${primaryEan}) Hepsiburada'da bulunamadı`);
         }
       }
@@ -1010,56 +1330,6 @@ export class EnrichmentService {
 
     if (eanResult) {
       const candidate = this.toCandidate(eanResult, 'HIGH', steps, 'BARCODE');
-      return this.finalizeAndEnrichCandidate(candidate, {
-        primaryEan,
-        sellerCode: allSecondaryCodes[0],
-        hints,
-        steps,
-      });
-    }
-
-    // Sadece Hepsiburada modu (HB Merchant API + HB Web + Satıcı Kodu)
-    if (hints?.onlyHepsiburada) {
-      let hbHit: MarketplaceProductData | null = null;
-      let hbMatchedVia: 'BARCODE' | 'SELLER_CODE' = 'BARCODE';
-
-      if (eanCodes.length > 0) {
-        hbHit =
-          (typeof this.hb.lookupInMerchantApi === 'function'
-            ? await this.hb.lookupInMerchantApi(eanCodes)
-            : null) ??
-          (typeof this.hb.lookupByBarcodeOrSellerCode === 'function'
-            ? await this.hb.lookupByBarcodeOrSellerCode(eanCodes)
-            : null);
-        if (hbHit && (hbHit.name || hbHit.imageUrl || hbHit.description)) {
-          steps.push(`✓ [Sadece HB · Barkod]: EAN (${eanCodes[0]}) Hepsiburada kataloğunda bulundu`);
-          hbMatchedVia = 'BARCODE';
-        } else {
-          hbHit = null;
-        }
-      }
-
-      if (!hbHit && hbSecondaryCodes.length > 0) {
-        hbHit =
-          typeof this.hb.lookupHbBySellerCode === 'function'
-            ? await this.hb.lookupHbBySellerCode(hbSecondaryCodes, hints?.hintName)
-            : typeof this.hb.lookupByBarcodeOrSellerCode === 'function'
-              ? await this.hb.lookupByBarcodeOrSellerCode(hbSecondaryCodes)
-              : null;
-        if (hbHit && (hbHit.name || hbHit.imageUrl || hbHit.description)) {
-          steps.push(`✓ [Sadece HB · Stok Kodu]: (${hbSecondaryCodes[0]}) Hepsiburada'da bulundu`);
-          hbMatchedVia = 'SELLER_CODE';
-        } else {
-          hbHit = null;
-        }
-      }
-
-      if (!hbHit) {
-        steps.push('– [Sadece HB Modu]: Ürün Hepsiburada kataloğunda bulunamadı');
-        return { source: 'Bulunamadı', confidence: 'NONE', steps, matchedBy: 'NONE' };
-      }
-
-      const candidate = this.toCandidate(hbHit, 'HIGH', steps, hbMatchedVia, undefined, allSecondaryCodes[0]);
       if (primaryEan) {
         candidate.barcode = normalizeBarcode(primaryEan);
       }
@@ -1069,74 +1339,6 @@ export class EnrichmentService {
         hints,
         steps,
       });
-    }
-
-    // Sadece Web & Global Barkod Arama modu (Barkod + Excel Ürün Adı öncelikli)
-    if (hints?.onlyWeb) {
-      const webTargets = eanCodes.length > 0 ? eanCodes : hints?.hintName?.trim() ? [''] : [];
-      for (const ean of webTargets) {
-        const webHit = await this.searchWebByBarcode(
-          ean,
-          hints?.hintName ? repairTurkishMojibake(hints.hintName) : undefined,
-          true,
-        );
-        if (webHit && (webHit.title || webHit.description)) {
-          const hostLabel = (() => {
-            try {
-              return webHit.sourceUrl ? new URL(webHit.sourceUrl).hostname.replace(/^www\./i, '') : 'Web';
-            } catch {
-              return 'Web';
-            }
-          })();
-          steps.push(
-            ean
-              ? `✓ [Sadece Web]: Barkod (${ean}) + ürün adı ile web sitesinden çekildi (${hostLabel})`
-              : `✓ [Sadece Web]: Ürün adı ile web sitesinden çekildi (${hostLabel})`,
-          );
-          const resolvedBarcode = ean ? normalizeBarcode(webHit.barcode || ean) : webHit.barcode ? normalizeBarcode(webHit.barcode) : undefined;
-          const candidate: EnrichmentCandidate = {
-            ...webHit,
-            barcode: resolvedBarcode,
-            matchedVia: ean ? 'BARCODE' : 'SELLER_CODE',
-            source: `İnternet Web Araması (${hostLabel})`,
-            confidence: webHit.imageUrl || webHit.attributes ? 'MEDIUM' : 'LOW',
-            steps,
-            matchedBy: 'BARCODE_EXTERNAL_API',
-          };
-          return this.finalizeAndEnrichCandidate(candidate, {
-            primaryEan,
-            sellerCode: allSecondaryCodes[0],
-            hints,
-            steps,
-          });
-        }
-      }
-
-      for (const ean of eanCodes) {
-        const ext = await this.lookupExternalBarcode(ean);
-        if (ext && (ext.title || ext.description || ext.brand)) {
-          steps.push(`⚠ [Sadece Web]: Harici global barkod veritabanında bulundu`);
-          const candidate: EnrichmentCandidate = {
-            ...ext,
-            barcode: normalizeBarcode(ext.barcode || ean),
-            matchedVia: 'BARCODE',
-            source: `Harici barkod veritabanı (${ean})`,
-            confidence: 'LOW',
-            isForeignSource: true,
-            steps,
-            matchedBy: 'BARCODE_EXTERNAL_API',
-          };
-          return this.finalizeAndEnrichCandidate(candidate, {
-            primaryEan,
-            sellerCode: allSecondaryCodes[0],
-            hints,
-            steps,
-          });
-        }
-      }
-
-      steps.push('– [Sadece Web Modu]: Web ve global barkod veritabanlarında sonuç bulunamadı');
-      return { source: 'Bulunamadı', confidence: 'NONE', steps, matchedBy: 'NONE' };
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1178,127 +1380,6 @@ export class EnrichmentService {
       });
     }
 
-    // Sadece Hepsiburada modu (HB Merchant API + HB Web + Satıcı Kodu)
-    if (hints?.onlyHepsiburada) {
-      let hbHit: MarketplaceProductData | null = null;
-      let hbMatchedVia: 'BARCODE' | 'SELLER_CODE' = 'BARCODE';
-
-      if (eanCodes.length > 0) {
-        hbHit =
-          (typeof this.hb.lookupInMerchantApi === 'function'
-            ? await this.hb.lookupInMerchantApi(eanCodes)
-            : null) ??
-          (typeof this.hb.lookupByBarcodeOrSellerCode === 'function'
-            ? await this.hb.lookupByBarcodeOrSellerCode(eanCodes)
-            : null);
-        if (hbHit && (hbHit.name || hbHit.imageUrl || hbHit.description)) {
-          steps.push(`✓ [Sadece HB · Barkod]: EAN (${eanCodes[0]}) Hepsiburada kataloğunda bulundu`);
-          hbMatchedVia = 'BARCODE';
-        } else {
-          hbHit = null;
-        }
-      }
-
-      if (!hbHit && hbSecondaryCodes.length > 0) {
-        hbHit =
-          typeof this.hb.lookupHbBySellerCode === 'function'
-            ? await this.hb.lookupHbBySellerCode(hbSecondaryCodes, hints?.hintName)
-            : typeof this.hb.lookupByBarcodeOrSellerCode === 'function'
-              ? await this.hb.lookupByBarcodeOrSellerCode(hbSecondaryCodes)
-              : null;
-        if (hbHit && (hbHit.name || hbHit.imageUrl || hbHit.description)) {
-          steps.push(`✓ [Sadece HB · Stok Kodu]: (${hbSecondaryCodes[0]}) Hepsiburada'da bulundu`);
-          hbMatchedVia = 'SELLER_CODE';
-        } else {
-          hbHit = null;
-        }
-      }
-
-      if (!hbHit) {
-        steps.push('– [Sadece HB Modu]: Ürün Hepsiburada kataloğunda bulunamadı');
-        return { source: 'Bulunamadı', confidence: 'NONE', steps, matchedBy: 'NONE' };
-      }
-
-      const candidate = this.toCandidate(hbHit, 'HIGH', steps, hbMatchedVia, undefined, allSecondaryCodes[0]);
-      if (primaryEan) {
-        candidate.barcode = normalizeBarcode(primaryEan);
-      }
-      return this.finalizeAndEnrichCandidate(candidate, {
-        primaryEan,
-        sellerCode: allSecondaryCodes[0],
-        hints,
-        steps,
-      });
-    }
-
-    // Sadece Web & Global Barkod Arama modu (Barkod + Excel Ürün Adı öncelikli)
-    if (hints?.onlyWeb) {
-      const webTargets = eanCodes.length > 0 ? eanCodes : hints?.hintName?.trim() ? [''] : [];
-      for (const ean of webTargets) {
-        const webHit = await this.searchWebByBarcode(
-          ean,
-          hints?.hintName ? repairTurkishMojibake(hints.hintName) : undefined,
-          true,
-        );
-        if (webHit && (webHit.title || webHit.description)) {
-          const hostLabel = (() => {
-            try {
-              return webHit.sourceUrl ? new URL(webHit.sourceUrl).hostname.replace(/^www\./i, '') : 'Web';
-            } catch {
-              return 'Web';
-            }
-          })();
-          steps.push(
-            ean
-              ? `✓ [Sadece Web]: Barkod (${ean}) + ürün adı ile web sitesinden çekildi (${hostLabel})`
-              : `✓ [Sadece Web]: Ürün adı ile web sitesinden çekildi (${hostLabel})`,
-          );
-          const resolvedBarcode = ean ? normalizeBarcode(webHit.barcode || ean) : webHit.barcode ? normalizeBarcode(webHit.barcode) : undefined;
-          const candidate: EnrichmentCandidate = {
-            ...webHit,
-            barcode: resolvedBarcode,
-            matchedVia: ean ? 'BARCODE' : 'SELLER_CODE',
-            source: `İnternet Web Araması (${hostLabel})`,
-            confidence: webHit.imageUrl || webHit.attributes ? 'MEDIUM' : 'LOW',
-            steps,
-            matchedBy: 'BARCODE_EXTERNAL_API',
-          };
-          return this.finalizeAndEnrichCandidate(candidate, {
-            primaryEan,
-            sellerCode: allSecondaryCodes[0],
-            hints,
-            steps,
-          });
-        }
-      }
-
-      for (const ean of eanCodes) {
-        const ext = await this.lookupExternalBarcode(ean);
-        if (ext && (ext.title || ext.description || ext.brand)) {
-          steps.push(`⚠ [Sadece Web]: Harici global barkod veritabanında bulundu`);
-          const candidate: EnrichmentCandidate = {
-            ...ext,
-            barcode: normalizeBarcode(ext.barcode || ean),
-            matchedVia: 'BARCODE',
-            source: `Harici barkod veritabanı (${ean})`,
-            confidence: 'LOW',
-            isForeignSource: true,
-            steps,
-            matchedBy: 'BARCODE_EXTERNAL_API',
-          };
-          return this.finalizeAndEnrichCandidate(candidate, {
-            primaryEan,
-            sellerCode: allSecondaryCodes[0],
-            hints,
-            steps,
-          });
-        }
-      }
-
-      steps.push('– [Sadece Web Modu]: Web ve global barkod veritabanlarında sonuç bulunamadı');
-      return { source: 'Bulunamadı', confidence: 'NONE', steps, matchedBy: 'NONE' };
-    }
-
     // ─────────────────────────────────────────────────────────────────────────
     // 3. ADIM: (HB Satıcı Stok Kodu Bulunamazsa) -> Trendyol -> Barkod / Stok Kodu
     // ─────────────────────────────────────────────────────────────────────────
@@ -1330,6 +1411,9 @@ export class EnrichmentService {
         steps.push(`– 3. Adım [Trendyol API]: Ürün Trendyol kataloğunda bulunamadı`);
       } else {
         const candidate = this.toCandidate(tyResult, 'HIGH', steps, tyMatchedVia, undefined, allSecondaryCodes[0]);
+        if (primaryEan) {
+          candidate.barcode = normalizeBarcode(primaryEan);
+        }
         return this.finalizeAndEnrichCandidate(candidate, {
           primaryEan,
           sellerCode: allSecondaryCodes[0],
@@ -1341,9 +1425,14 @@ export class EnrichmentService {
 
     // ─────────────────────────────────────────────────────────────────────────
     // 4. ADIM: (HB ve Trendyol'da Bulunamazsa) -> Amazon Pazaryeri Araması
-    //          (Amazon.com.tr Barkod EAN ve Ürün Başlığı / İpucu ile arama)
+    //          (Amazon SP-API veya Amazon.com.tr Barkod EAN / Ürün Başlığı ile arama)
     // ─────────────────────────────────────────────────────────────────────────
-    if (!amazonSearchAttempted && typeof this.hb.searchAmazonByBarcodeWeb === 'function') {
+    if (
+      !amazonSearchAttempted &&
+      (this.amazonSpApi?.isConfigured() ||
+        typeof this.hb.searchAmazonByBarcodeWeb === 'function' ||
+        typeof this.hb.fetchAmazonByAsin === 'function')
+    ) {
       const amazonMatch = await this.tryAmazonEnrichment({
         eanCodes,
         asinCodes: [],
@@ -1377,9 +1466,41 @@ export class EnrichmentService {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // 5. ADIM: Genel İnternet / Web Araması (DuckDuckGo -> Gerçek Web Sitesi Okuma)
-    //          ve Harici Global EAN/GTIN Veritabanı (Katalog Zekası fallback'inden ÖNCE!)
+    // 5. ADIM: Open Icecat + Genel İnternet / Web Araması (Serper / DuckDuckGo -> Gerçek Web Sitesi Okuma)
+    //          ve Harici Global EAN/GTIN Veritabanı
     // ─────────────────────────────────────────────────────────────────────────
+    const icecatConfigured = Boolean(process.env.ICECAT_USERNAME?.trim());
+    if (eanCodes.length > 0) {
+      if (!icecatConfigured) {
+        steps.push('– 5. Adım [Open Icecat]: Hesap tanımlı değil, atlandı');
+      } else {
+        for (const ean of eanCodes) {
+          const icecatHit = await this.lookupIcecatByBarcode(ean);
+          if (icecatHit && (icecatHit.title || icecatHit.description || icecatHit.imageUrl)) {
+            steps.push(`✓ 5. Adım [Open Icecat]: EAN (${ean}) uluslararası ürün kataloğundan çekildi`);
+            const candidate: EnrichmentCandidate = {
+              ...icecatHit,
+              barcode: normalizeBarcode(icecatHit.barcode || ean),
+              matchedVia: 'BARCODE',
+              source: 'Icecat Open Catalog',
+              confidence: 'HIGH',
+              steps,
+              matchedBy: 'BARCODE_EXTERNAL_API',
+            };
+            return this.finalizeAndEnrichCandidate(candidate, {
+              primaryEan,
+              sellerCode: allSecondaryCodes[0],
+              hints,
+              steps,
+              skipVisualNameSearch: Boolean(icecatHit.imageUrl),
+            });
+          }
+        }
+        steps.push(`– 5. Adım [Open Icecat]: EAN (${eanCodes[0]}) Icecat kataloğunda bulunamadı`);
+      }
+    }
+
+    const webEngine = process.env.SERPER_API_KEY?.trim() ? 'Serper.dev Google TR' : 'DuckDuckGo Web';
     for (const ean of eanCodes) {
       const webHit = await this.searchWebByBarcode(ean, hints?.hintName ? repairTurkishMojibake(hints.hintName) : undefined);
       if (webHit && (webHit.title || webHit.description)) {
@@ -1390,7 +1511,7 @@ export class EnrichmentService {
             return 'Web';
           }
         })();
-        steps.push(`✓ 5. Adım [İnternet Araması]: EAN (${ean}) web sitesinden çekildi (${hostLabel})`);
+        steps.push(`✓ 5. Adım [${webEngine}]: EAN (${ean}) web sitesinden çekildi (${hostLabel})`);
         const candidate: EnrichmentCandidate = {
           ...webHit,
           barcode: normalizeBarcode(webHit.barcode || ean),
@@ -1408,11 +1529,14 @@ export class EnrichmentService {
         });
       }
     }
+    if (eanCodes.length > 0) {
+      steps.push(`– 5. Adım [${webEngine}]: EAN (${eanCodes[0]}) için uygun e-ticaret sayfası bulunamadı`);
+    }
 
     for (const ean of eanCodes) {
       const ext = await this.lookupExternalBarcode(ean);
       if (ext && (ext.title || ext.description || ext.brand)) {
-        steps.push(`⚠ Harici global barkod veritabanında bulundu (otomatik Türkçeye çevriliyor)`);
+        steps.push(`⚠ 5. Adım [Global Barkod DB]: EAN (${ean}) harici veritabanında bulundu (otomatik Türkçeye çevriliyor)`);
         const candidate: EnrichmentCandidate = {
           ...ext,
           barcode: normalizeBarcode(ext.barcode || ean),
@@ -1433,7 +1557,44 @@ export class EnrichmentService {
     }
 
     if (eanCodes.length > 0) {
-      steps.push(`– 5. Adım [İnternet & Global Barkod]: EAN (${eanCodes[0]}) için harici web sonucu bulunamadı`);
+      steps.push(`– 5. Adım [Global Barkod DB]: EAN (${eanCodes[0]}) global barkod veritabanında bulunamadı`);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // 5.5. ADIM: Dahili Pixa Veri Kaynağı (Pazaryerleri ve İnternet Aramasından SONRA,
+    //            Ürün Adı Araması ve Katalog Zekasından ÖNCE)
+    //            Yalnızca KESİN Barkod / EAN / SKU eşleşmesi; fiyat alınmaz.
+    // ─────────────────────────────────────────────────────────────────────────
+    if (this.pixaCatalog && (eanCodes.length > 0 || allSecondaryCodes.length > 0)) {
+      const pixaHit = await this.pixaCatalog
+        .lookupByCodes({ barcodes: eanCodes, skus: allSecondaryCodes })
+        .catch(() => null);
+      if (pixaHit) {
+        steps.push(
+          `✓ 5.5. Adım [Pixa Dahili Kataloğu]: Kesin ${pixaHit.matchedVia === 'BARCODE' ? 'barkod' : 'SKU'} eşleşmesi bulundu (doğruluğu kontrol edilmeli)`,
+        );
+        const candidate: EnrichmentCandidate = {
+          title: pixaHit.name,
+          brand: pixaHit.brand || undefined,
+          description: pixaHit.description || undefined,
+          imageUrl: pixaHit.imageUrl || undefined,
+          barcode: pixaHit.barcode || (primaryEan ? normalizeBarcode(primaryEan) : undefined),
+          hbSku: allSecondaryCodes[0] || pixaHit.sku || undefined,
+          matchedVia: pixaHit.matchedVia === 'BARCODE' ? 'BARCODE' : 'SELLER_CODE',
+          source: 'Pixa Dahili Kataloğu',
+          confidence: pixaHit.imageUrl ? 'HIGH' : 'MEDIUM',
+          steps,
+          matchedBy: pixaHit.matchedVia === 'BARCODE' ? 'BARCODE_INTERNAL_REF' : 'SELLER_CODE_INTERNAL_REF',
+        };
+        return this.finalizeAndEnrichCandidate(candidate, {
+          primaryEan,
+          sellerCode: allSecondaryCodes[0],
+          hints,
+          steps,
+          skipVisualNameSearch: Boolean(pixaHit.imageUrl),
+        });
+      }
+      steps.push('– 5.5. Adım [Pixa Dahili Kataloğu]: Kesin barkod/SKU eşleşmesi bulunamadı');
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1481,6 +1642,7 @@ export class EnrichmentService {
             undefined,
             allSecondaryCodes[0],
           );
+          candidate.matchedByName = true;
           if (primaryEan) candidate.barcode = normalizeBarcode(primaryEan);
           return this.finalizeAndEnrichCandidate(candidate, {
             primaryEan,
@@ -1700,6 +1862,9 @@ export class EnrichmentService {
         filledFields.push(`Kategori (${candidate.categoryPath.join(' › ')})`);
       }
     }
+    if (candidate.source?.includes('Pixa Dahili Kataloğu') && filledFields.length > 0) {
+      patch.pixaReviewPending = true;
+    }
 
     const updated = await this.prisma.product.update({
       where: { id: p.id },
@@ -1796,7 +1961,11 @@ export class EnrichmentService {
    * 1) Gerçek görseli olan kartlar sunucu tarafında kesinlikle atlanır (SKIPPED_HAS_IMAGE).
    * 2) Pazaryerinden gerçek görselli sonuç dönmezse (veya yalnızca Katalog Zekası fallback dönerse) karta dokunulmaz.
    */
-  async rescanMissingCatalogProducts(ctx: AuditContext, productIds: string[]) {
+  async rescanMissingCatalogProducts(
+    ctx: AuditContext,
+    productIds: string[],
+    opts?: { onlyPixa?: boolean },
+  ) {
     const uniqueIds = [...new Set((productIds ?? []).filter(Boolean))].slice(0, 25);
     const details: {
       id: string;
@@ -1847,14 +2016,17 @@ export class EnrichmentService {
             hintName: p.name,
             brand: !isPlaceholderBrandName(p.brand.name) ? p.brand.name : undefined,
             supplierChannel: p.variants[0]?.sourceChannel ?? undefined,
+            onlyPixa: Boolean(opts?.onlyPixa),
           });
 
+          const isPixaHit = Boolean(candidate.source?.includes('Pixa Dahili Kataloğu'));
           const isSyntheticIntel =
             candidate.matchedBy === 'NONE' ||
             candidate.source.includes('Türkçe Katalog Zekası') ||
-            !this.hasRealProductImage(candidate);
+            (!this.hasRealProductImage(candidate) &&
+              !(isPixaHit && p.intelReviewPending && Boolean(candidate.description || candidate.brand)));
 
-          // 2. GÜVENLİK KİLİDİ: Gerçek pazaryeri/web görseli gelmediyse karta dokunma
+          // 2. GÜVENLİK KİLİDİ: Gerçek pazaryeri/Pixa/web görseli (veya Zeka kartı için Pixa verisi) gelmediyse karta dokunma
           if (isSyntheticIntel) {
             notFoundCount += 1;
             details.push({ id: p.id, name: p.name, status: 'NOT_FOUND', source: candidate.source });
@@ -1866,6 +2038,7 @@ export class EnrichmentService {
             enrichmentStatus: 'APPLIED',
             enrichmentData: candidate as unknown as Prisma.InputJsonValue,
             intelReviewPending: false,
+            ...(isPixaHit ? { pixaReviewPending: true } : {}),
             needsEnrichment: false,
             version: { increment: 1 },
           };
@@ -1901,7 +2074,7 @@ export class EnrichmentService {
           if (
             candidate.title &&
             (p.intelReviewPending || p.needsEnrichment) &&
-            candidate.title.length >= p.name.length
+            (candidate.title.length >= p.name.length || isPixaHit)
           ) {
             patch.name = candidate.title;
             filledFields.push('Ürün Adı');

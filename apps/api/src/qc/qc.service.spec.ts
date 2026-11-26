@@ -1,6 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import { AuthUser } from '../auth/decorators';
-import { QcService } from './qc.service';
+import { isWarrantyNumberRequired, QcService, validateQcNotes } from './qc.service';
 
 describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → rafa yerleştirme)', () => {
   const ctx = { userId: 'u-mgr' };
@@ -172,6 +172,7 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
     const completed = await svc.completeQc(qcStaff, ctx, 'unit-1', {
       grade: 'D2',
       notes: 'Kasa köşesinde hafif çizik',
+      warrantyNumber: 'GRN-PC-1001',
     });
     expect(completed.unit.status).toBe('QC_DONE_AWAITING_RELEASE');
     expect(completed.labelPayload).toEqual({
@@ -204,13 +205,14 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
       barcodeCode: '6942103155000',
       qcGrade: 'B',
       qcNotes: 'Temizlik sonrası derece B',
-      variant: { product: { id: 'p1', name: 'Test PC' }, barcodes: [] },
+      variant: { product: { id: 'p1', name: 'Test PC', categoryId: 'cat-pc' }, barcodes: [] },
     });
 
     const svc = new QcService(prisma, audit as any);
     const res = await svc.correctQc(qcManager, ctx, 'unit-1', {
       grade: 'B',
       notes: 'Temizlik sonrası derece B',
+      warrantyNumber: 'GRN-PC-9901',
       correctionReason: 'Yeniden kontrol',
     });
 
@@ -268,22 +270,42 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
       { id: 'unit-1', erpSerial: '1000000001', status: 'SELLABLE_PENDING_PUTAWAY', locationId: 'loc-mk', qcGrade: 'B' },
     ]);
 
-    const warnRes = await svc.putawayUnits(whManager, ctx, {
-      unitIds: ['unit-1'],
-      targetLocationId: 'loc-sgl',
-    });
-    expect((warnRes as any).requiresConfirmation).toBe(true);
+    await expect(
+      svc.putawayUnits(whManager, ctx, {
+        unitIds: ['unit-1'],
+        targetLocationId: 'loc-sgl',
+      }),
+    ).rejects.toThrow(BadRequestException);
 
+    // Dereceler uyuştuğunda yerleştirmeye izin verilmelidir
+    tx.unit.findMany.mockResolvedValue([
+      { id: 'unit-1', erpSerial: '1000000001', status: 'SELLABLE_PENDING_PUTAWAY', locationId: 'loc-mk', qcGrade: 'A' },
+    ]);
     const putRes = await svc.putawayUnits(whManager, ctx, {
       unitIds: ['unit-1'],
       targetLocationId: 'loc-sgl',
-      forceGradeMismatch: true,
     });
     expect(putRes.nextStatus).toBe('SELLABLE');
     expect(tx.unit.update).toHaveBeenCalledWith({
       where: { id: 'unit-1' },
       data: { status: 'SELLABLE', locationId: 'loc-sgl' },
     });
+  });
+
+  it('QC yorum zorunluluğu + max 30 kelime sınırı ve garanti numarası gereken ürün grupları doğru kontrol edilir', () => {
+    expect(() => validateQcNotes('')).toThrow(BadRequestException);
+    expect(() => validateQcNotes('   ')).toThrow(BadRequestException);
+    const thirtyOneWords = Array.from({ length: 31 }, (_, i) => `kelime${i + 1}`).join(' ');
+    expect(() => validateQcNotes(thirtyOneWords)).toThrow(BadRequestException);
+    const thirtyWords = Array.from({ length: 30 }, (_, i) => `kelime${i + 1}`).join(' ');
+    expect(validateQcNotes(thirtyWords)).toBe(thirtyWords);
+
+    expect(isWarrantyNumberRequired('Roborock Q8 Max Akıllı Robot Süpürge', ['Ev Aletleri'])).toBe(true);
+    expect(isWarrantyNumberRequired('Delonghi Magnifica Evo Espresso Makinesi', [])).toBe(true);
+    expect(isWarrantyNumberRequired('Arzum Kahve Makinesi Siyah', ['Mutfak Ürünleri'])).toBe(true);
+    expect(isWarrantyNumberRequired('Philips Blender Seti', ['Küçük Ev Aletleri', 'Mutfak'])).toBe(true);
+    expect(isWarrantyNumberRequired('Lenovo ThinkPad E16 Laptop Bilgisayar', [])).toBe(true);
+    expect(isWarrantyNumberRequired('Anker Soundcore R50i Kulaklık Siyah', ['Elektronik', 'Kulaklık'])).toBe(false);
   });
 
   it('getUnitQcCard: Cihaz muayene kartında 5 adımlı personel ve teslimat zincirini eksiksiz döner', async () => {
@@ -666,6 +688,138 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
         }),
       );
       expect(res.status).toBe('QC_PENDING');
+    });
+  });
+
+  describe('QC Ürün / EAN / SKU Değişimi (reassignUnitVariant)', () => {
+    it('Zorunlu yorum 5 karakterden kısaysa BadRequestException fırlatır', async () => {
+      const { prisma, audit } = makePrismaMock();
+      const svc = new QcService(prisma, audit as any);
+      await expect(
+        svc.reassignUnitVariant(qcStaff, ctx, 'u-1', {
+          targetVariantId: 'var-black',
+          reason: 'kısa',
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('Kalite kontrol aşamasında olmayan cihazda BadRequestException fırlatır', async () => {
+      const { prisma, tx, audit } = makePrismaMock();
+      tx.unit.findUnique.mockResolvedValue({
+        id: 'u-1',
+        erpSerial: '1000000077',
+        status: 'SELLABLE',
+        variantId: 'var-white',
+        barcodeCode: '6942103155001',
+        variant: {
+          sku: 'HW-WHT',
+          product: { id: 'p-w', name: 'Huawei FreeBuds Beyaz', model: 'FreeBuds', categoryId: 'cat-1' },
+          barcodes: [{ code: '6942103155001', isPrimary: true }],
+        },
+      });
+      const svc = new QcService(prisma, audit as any);
+      await expect(
+        svc.reassignUnitVariant(qcStaff, ctx, 'u-1', {
+          targetVariantId: 'var-black',
+          reason: 'Kutu beyaz ama içi siyah kulaklık',
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('QC_IN_PROGRESS sırasında ERP seriyi koruyarak varyant + EAN + originalBarcodeCode değerini günceller ve yorumu kaydeder', async () => {
+      const { prisma, tx, audit } = makePrismaMock();
+      tx.variant = {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'var-black',
+          sku: 'HW-BLK',
+          product: { id: 'p-b', name: 'Huawei FreeBuds Siyah', model: 'FreeBuds', categoryId: 'cat-1', imageUrl: null },
+          barcodes: [{ code: '6942103155999', isPrimary: true }],
+          equivalenceGroup: null,
+        }),
+      };
+      tx.category = { findMany: jest.fn().mockResolvedValue([]) };
+      tx.unit.findUnique.mockResolvedValue({
+        id: 'u-1',
+        erpSerial: '1000000077',
+        status: 'QC_IN_PROGRESS',
+        locationId: 'loc-qc',
+        purchaseBatchId: 'batch-1',
+        variantId: 'var-white',
+        barcodeCode: '6942103155001',
+        originalBarcodeCode: '6942103155001',
+        qcGrade: null,
+        variant: {
+          sku: 'HW-WHT',
+          product: { id: 'p-w', name: 'Huawei FreeBuds Beyaz', model: 'FreeBuds', categoryId: 'cat-1' },
+          barcodes: [{ code: '6942103155001', isPrimary: true }],
+        },
+      });
+      tx.unit.update.mockResolvedValue({
+        id: 'u-1',
+        erpSerial: '1000000077',
+        status: 'QC_IN_PROGRESS',
+        variantId: 'var-black',
+        barcodeCode: '6942103155999',
+        originalBarcodeCode: '6942103155999',
+        qcGrade: null,
+        qcStartedAt: new Date(),
+        location: null,
+        variant: {
+          id: 'var-black',
+          sku: 'HW-BLK',
+          product: { id: 'p-b', name: 'Huawei FreeBuds Siyah', model: 'FreeBuds', categoryId: 'cat-1' },
+          barcodes: [{ code: '6942103155999', isPrimary: true }],
+          equivalenceGroup: null,
+        },
+        inspections: [],
+        qcTransferItems: [],
+        qcReleaseItems: [],
+      });
+
+      const svc = new QcService(prisma, audit as any);
+      const res = await svc.reassignUnitVariant(qcStaff, ctx, 'u-1', {
+        targetVariantId: 'var-black',
+        reason: 'Beyaz kutudan siyah kulaklık çıktı, siyah kutuya alınıp ERP etiketi yapıştırıldı',
+      });
+
+      expect(tx.unit.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'u-1' },
+          data: {
+            variantId: 'var-black',
+            barcodeCode: '6942103155999',
+            originalBarcodeCode: '6942103155999',
+          },
+        }),
+      );
+      expect(tx.stockMovement.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            unitId: 'u-1',
+            type: 'ADJUSTMENT',
+            refType: 'QC_VARIANT_REASSIGN',
+          }),
+        }),
+      );
+      expect(tx.processEvent.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            eventType: 'QC_VARIANT_REASSIGN',
+            unitId: 'u-1',
+          }),
+        }),
+      );
+      expect(audit.log).toHaveBeenCalledWith(
+        ctx,
+        'QC_VARIANT_REASSIGN',
+        'Unit',
+        'u-1',
+        expect.objectContaining({ barcodeCode: '6942103155001', sku: 'HW-WHT' }),
+        expect.objectContaining({ barcodeCode: '6942103155999', sku: 'HW-BLK' }),
+        tx,
+      );
+      expect(res.labelPayload.barcodeCode).toBe('6942103155999');
+      expect(res.unit.variant.product.name).toBe('Huawei FreeBuds Siyah');
     });
   });
 });

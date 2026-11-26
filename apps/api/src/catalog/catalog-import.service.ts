@@ -205,6 +205,7 @@ export interface ColumnMapping {
 
 export interface ExtraBarcodeEntry {
   code: string;
+  originalCode?: string;
   codeType: BarcodeType;
 }
 
@@ -212,6 +213,7 @@ export interface CommitImportRow {
   name: string;
   variantName?: string;
   code: string;
+  originalCode?: string;
   codeType: BarcodeType;
   extraBarcodes?: ExtraBarcodeEntry[];
   qty?: number;
@@ -241,6 +243,7 @@ export interface CommitImportRow {
   altCanonicalName?: string;
   enrichmentSource?: string;
   intelReviewPending?: boolean;
+  pixaReviewPending?: boolean;
   linkToEquivalenceGroupId?: string;
   linkToEquivalenceVariantId?: string;
   rowNumber?: number;
@@ -911,6 +914,7 @@ export class CatalogImportService {
       extraBarcodes?: ExtraBarcodeEntry[];
       qty: number | null;
       costPrice?: number;
+      mergedCostNotes?: number[];
       sku?: string;
       sku2?: string;
       supplierCode?: string;
@@ -1024,9 +1028,21 @@ export class CatalogImportService {
       const key = `${code}::${(variantName || '').toLowerCase()}::${name.toLowerCase()}`;
       const existing = !invalidReason ? byKey.get(key) : undefined;
       if (existing && qty !== null && existing.qty !== null) {
-        existing.qty += qty;
+        const prevQty = existing.qty;
+        const nextQty = prevQty + qty;
+        if (costPrice !== undefined) {
+          if (existing.costPrice === undefined) {
+            existing.costPrice = costPrice;
+          } else if (existing.costPrice !== costPrice && nextQty > 0) {
+            const prevPrice = existing.costPrice;
+            const weighted = Number(((prevPrice * prevQty + costPrice * qty) / nextQty).toFixed(2));
+            existing.costPrice = weighted;
+            existing.mergedCostNotes = existing.mergedCostNotes ?? [prevPrice];
+            existing.mergedCostNotes.push(costPrice);
+          }
+        }
+        existing.qty = nextQty;
         existing.rowNumbers.push(r.rowNumber);
-        if (existing.costPrice === undefined && costPrice !== undefined) existing.costPrice = costPrice;
       } else {
         const agg: Aggregated = {
           rowNumbers: [r.rowNumber],
@@ -1382,6 +1398,11 @@ export class CatalogImportService {
       }
       if (item.rowNumbers.length > 1) {
         warnings.push(`Aynı ürün/kodlu ${item.rowNumbers.length} satır birleştirildi`);
+      }
+      if (item.mergedCostNotes?.length && item.costPrice !== undefined) {
+        warnings.push(
+          `Aynı barkod belgede farklı birim maliyetlerle geldi (${item.mergedCostNotes.join(' ₺, ')} ₺); ağırlıklı ortalama (${item.costPrice} ₺) uygulandı.`,
+        );
       }
       if ((namesByCode.get(item.code)?.size ?? 0) > 1) {
         warnings.push('Bu kod dosya içinde farklı ürün adlarıyla da geçiyor (ortak barkod)');
@@ -1768,6 +1789,9 @@ export class CatalogImportService {
             const isIntelFilled = Boolean(
               row.intelReviewPending || row.enrichmentSource?.includes('Türkçe Katalog Zekası'),
             );
+            const isPixaFilled = Boolean(
+              row.pixaReviewPending || row.enrichmentSource?.includes('Pixa Dahili Kataloğu'),
+            );
 
             const product = await tx.product.create({
               data: {
@@ -1783,6 +1807,7 @@ export class CatalogImportService {
                 status: rowStatus,
                 serialPolicy: row.serialPolicy ?? dto.defaultSerialPolicy ?? 'REQUIRED',
                 intelReviewPending: isIntelFilled,
+                pixaReviewPending: isPixaFilled,
                 needsEnrichment: isCatalogOnly ? false : rowStatus === 'ACTIVE' ? false : !hasExplicitMeta,
                 enrichmentStatus: row.sourceUrl || row.description ? 'APPLIED' : isCatalogOnly || hasExplicitMeta ? 'NONE' : 'PENDING',
               },
@@ -1819,6 +1844,29 @@ export class CatalogImportService {
                 supplierName: dto.supplierName?.trim() || null,
               },
             });
+
+            // Excel içe aktarım sırasında barkod pazaryerinden güncellendiyse eski barkodu da ürün detayında görünmesi için ek barkod olarak sakla
+            const rawOrig = row.originalCode?.trim();
+            if (rawOrig) {
+              const normOrig = normalizeBarcode(rawOrig) || rawOrig;
+              const origType = detectBarcodeType(normOrig);
+              const origKey = `${origType}::${normOrig}`;
+              if (normOrig.length >= 3 && normOrig.toUpperCase() !== code.toUpperCase() && !createdBcKeys.has(origKey)) {
+                createdBcKeys.add(origKey);
+                await tx.productBarcode.create({
+                  data: {
+                    variantId: variant.id,
+                    codeType: origType,
+                    code: normOrig,
+                    isPrimary: false,
+                    verified: false,
+                    supplierChannel: preferredChannel,
+                    supplierName: dto.supplierName?.trim() || null,
+                    note: 'Excel içe aktarımdaki eski barkod (pazaryeri barkoduyla güncellendi)',
+                  },
+                });
+              }
+            }
 
             // Excel "Tüm Barkodlar" sütunundan gelen ek barkodları da eksiksiz kaydet
             for (const eb of row.extraBarcodes ?? []) {
@@ -1910,8 +1958,28 @@ export class CatalogImportService {
           if (effectiveCreateBatch) {
             const lineKey = `${variantId}::${code}`;
             const cur = batchLineMap.get(lineKey);
-            if (cur) cur.expectedQty += effectiveQty;
-            else batchLineMap.set(lineKey, { variantId, barcodeCode: code, codeType: effectiveCodeType, expectedQty: effectiveQty, expectedUnitPrice: lineUnitPrice });
+            if (cur) {
+              const prevQty = cur.expectedQty;
+              const nextQty = prevQty + effectiveQty;
+              if (lineUnitPrice !== null && lineUnitPrice !== undefined) {
+                if (!cur.expectedUnitPrice) {
+                  cur.expectedUnitPrice = lineUnitPrice;
+                } else if (nextQty > 0) {
+                  const weighted =
+                    (Number(cur.expectedUnitPrice) * prevQty + Number(lineUnitPrice) * effectiveQty) / nextQty;
+                  cur.expectedUnitPrice = new Prisma.Decimal(weighted.toFixed(2));
+                }
+              }
+              cur.expectedQty = nextQty;
+            } else {
+              batchLineMap.set(lineKey, {
+                variantId,
+                barcodeCode: code,
+                codeType: effectiveCodeType,
+                expectedQty: effectiveQty,
+                expectedUnitPrice: lineUnitPrice,
+              });
+            }
           }
         }
 

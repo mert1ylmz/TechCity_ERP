@@ -4,29 +4,16 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import type { Me } from '../App';
 import { CategoryPath } from '../components/CategoryPath';
-import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
+import {
+  DirectPrinterSettingsModal,
+  LabelPrintModal,
+  PrintableLabel,
+  printLabelsDirectly,
+} from '../components/LabelPrintModal';
+import { DirectPrinterConfig, getDirectPrinterConfig } from '../utils/directPrint';
+import { playScanBeep as playBeep, unlockScanAudio } from '../utils/scanSound';
 import { useUiFeedback } from '../context/UiFeedbackContext';
 import { BARCODE_TYPE_TR, BATCH_ITEM_RESOLUTION_TR, PersonRef, UNIT_RECEIPT_KIND_TR, UNIT_STATUS_TR } from '../types';
-
-function playBeep(ok: boolean) {
-  try {
-    const AudioCtx =
-      window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = ok ? 'sine' : 'square';
-    osc.frequency.value = ok ? 1200 : 320;
-    gain.gain.value = 0.08;
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + (ok ? 0.08 : 0.18));
-  } catch {
-    // sessiz geç
-  }
-}
 
 interface TripSummary {
   id: string;
@@ -81,6 +68,8 @@ interface TripDetail {
     id: string;
     at: string;
     barcode: string;
+    productName?: string | null;
+    imageUrl?: string | null;
   }[];
   batch: {
     id: string;
@@ -98,6 +87,8 @@ interface TripDetail {
       resolutionNote?: string | null;
       expectedUnitPrice?: number | null;
       replacesItemId?: string | null;
+      itemKind?: 'PLANNED' | 'EXTRA' | 'SUBSTITUTE';
+      extraUnitCount?: number;
       needsProductCard?: boolean;
       substitutions?: {
         id: string;
@@ -186,6 +177,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
   const [instantLog, setInstantLog] = useState<(PreAcceptRes['createdUnits'][number] & { time: string })[]>([]);
   const [printLabels, setPrintLabels] = useState<PrintableLabel[] | null>(null);
   const [tripSearch, setTripSearch] = useState('');
+  const [notFoundSearch, setNotFoundSearch] = useState('');
   const [receiverIds, setReceiverIds] = useState<string[]>([]);
   const [handoverNote, setHandoverNote] = useState('');
   const [editingSeq, setEditingSeq] = useState(false);
@@ -203,7 +195,15 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
   } | null>(null);
   const [printMode, setPrintMode] = useState<'INSTANT' | 'ACCUMULATE'>('INSTANT');
   const [zoomImageUrl, setZoomImageUrl] = useState<{ url: string; title?: string } | null>(null);
+  const [showPrinterModal, setShowPrinterModal] = useState(false);
+  const [directPrinterCfg, setDirectPrinterCfg] = useState<DirectPrinterConfig>(() => getDirectPrinterConfig());
   const scanInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const sync = () => setDirectPrinterCfg(getDirectPrinterConfig());
+    window.addEventListener('techcity:printer-config-changed', sync);
+    return () => window.removeEventListener('techcity:printer-config-changed', sync);
+  }, []);
   const lastScanGuardRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
 
   // Bilinmeyen barkod / alternatif barkod / fazlalık karar modalı
@@ -406,7 +406,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
       }
       setSuccess(`${res.createdCount} adet ürün dış kabul edildi ve 10 haneli ERP seri numarası üretildi.`);
       refreshAll();
-      setPrintLabels(
+      printLabelsDirectly(
         res.createdUnits.map((u) => ({
           unitId: u.id,
           erpSerial: u.erpSerial,
@@ -515,15 +515,18 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
         refreshAll();
         if (printMode === 'INSTANT') {
           setLastCreated([u]);
-          setPrintLabels([
-            {
-              unitId: u.id,
-              erpSerial: u.erpSerial,
-              barcodeCode: u.barcodeCode,
-              productName: u.productName,
-              altCode: u.altCode ?? undefined,
-            },
-          ]);
+          printLabelsDirectly(
+            [
+              {
+                unitId: u.id,
+                erpSerial: u.erpSerial,
+                barcodeCode: u.barcodeCode,
+                productName: u.productName,
+                altCode: u.altCode ?? undefined,
+              },
+            ],
+            () => scanInputRef.current?.focus(),
+          );
         } else {
           setLastCreated((prev) => [u, ...prev.filter((x) => x.id !== u.id)]);
         }
@@ -545,6 +548,18 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
       return;
     }
     lastScanGuardRef.current = { code: norm, at: now };
+    const trimmed = code.trim();
+    const matchedErp =
+      trip.units.find((u) => u.erpSerial.trim() === trimmed) ??
+      lastCreated.find((u) => u.erpSerial.trim() === trimmed) ??
+      instantLog.find((u) => u.erpSerial.trim() === trimmed);
+    if (matchedErp) {
+      playBeep(false);
+      setError(
+        `ERP seri etiketi okutuldu (${trimmed} — ${matchedErp.productName}). Dış kabulde ERP etiketi değil, ürünün kutu barkodunu okutun.`,
+      );
+      return;
+    }
     if (isBlindMode) {
       await runBlindScan(code, false);
       return;
@@ -588,7 +603,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
         `Alternatif barkod (${unknownScanModal.code}) beklenen ürünle eşleştirildi ve 40/40 listesi içinde ERP seri üretildi.${res.aliasSaved ? ' Sonraki okutmalar otomatik tanınacaktır.' : ''}`,
       );
       refreshAll();
-      setPrintLabels(
+      printLabelsDirectly(
         res.createdUnits.map((u) => ({
           unitId: u.id,
           erpSerial: u.erpSerial,
@@ -625,7 +640,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
       setLastCreated(res.createdUnits);
       setSuccess(`Fazlalık ürün (+1) ERP seri üretilerek işlendi (planlanan alım sayacı bozulmadı).`);
       refreshAll();
-      setPrintLabels(
+      printLabelsDirectly(
         res.createdUnits.map((u) => ({
           unitId: u.id,
           erpSerial: u.erpSerial,
@@ -764,7 +779,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
           `İkame ürün onaylandı ve ERP seri üretildi.${res.needsProductCard ? ' Ürün kartı katalogda Taslak olarak açıldı (tamamlanacak).' : ''}`,
         );
         if (created.length > 0) {
-          setPrintLabels(
+          printLabelsDirectly(
             created.map((u) => ({
               unitId: u.id,
               erpSerial: u.erpSerial,
@@ -785,6 +800,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
 
   const handleScanSubmit = (e: FormEvent) => {
     e.preventDefault();
+    unlockScanAudio();
     if (!canScan || !scanCode.trim()) return;
     const code = scanCode.trim();
     setScanCode('');
@@ -793,7 +809,6 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
     scanInputRef.current?.focus();
   };
 
-  // USB Barkod Okuyucu (HID) global dinleyici
   const scanBufferRef = useRef({ text: '', lastTime: 0 });
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -829,7 +844,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
       setLastCreated(res.createdUnits);
       setSuccess(`${res.createdCount} adet kalan ürün dış kabul edildi ve serileştirildi.`);
       refreshAll();
-      setPrintLabels(
+      printLabelsDirectly(
         res.createdUnits.map((u) => ({
           unitId: u.id,
           erpSerial: u.erpSerial,
@@ -871,6 +886,32 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
               </button>
             </div>
           )}
+          <button
+            type="button"
+            className="sm"
+            onClick={() => {
+              unlockScanAudio();
+              void playBeep(true);
+            }}
+            title="Bilgisayar hoparlöründen barkod okutma onay sesini test et (Windows / Mac)"
+          >
+            🔊 Ses Testi
+          </button>
+          <button
+            type="button"
+            className="sm"
+            onClick={() => setShowPrinterModal(true)}
+            style={
+              directPrinterCfg.enabled && directPrinterCfg.printerName
+                ? { background: '#dcfce7', color: '#166534', borderColor: '#86efac', fontWeight: 600 }
+                : undefined
+            }
+            title="USB yazıcıyı (Zjiang POS-9210 / Zebra ZD421) seçerek Google Print ekranı olmadan otomatik basın"
+          >
+            {directPrinterCfg.enabled && directPrinterCfg.printerName
+              ? `🖨️ Direkt USB: ${directPrinterCfg.printerName} (${directPrinterCfg.protocol.toUpperCase()})`
+              : '🖨️ USB Yazıcı Ayarla'}
+          </button>
           <Link to="/gorevlerim">
             <button>Görevlerim</button>
           </Link>
@@ -1213,18 +1254,50 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
 
           {/* Okutma Paneli */}
           {canScan && isBlindMode && (() => {
-            // Kenara ayrılanlar: son 200 bulunamayan okutmayı barkoda göre grupla
+            const erpSerialSet = new Set(
+              [
+                ...trip.units.map((u) => u.erpSerial.trim()),
+                ...lastCreated.map((u) => u.erpSerial.trim()),
+                ...instantLog.map((u) => u.erpSerial.trim()),
+              ].filter(Boolean),
+            );
+            // Kenara ayrılanlar: son 200 bulunamayan okutmayı barkoda göre grupla (ERP seri kodlarını hariç tut)
             const groupedNotFound = Object.values(
-              (trip.notFoundScans ?? []).reduce<Record<string, { barcode: string; count: number; lastAt: string }>>(
+              (trip.notFoundScans ?? []).reduce<
+                Record<string, { barcode: string; count: number; lastAt: string; productName?: string | null; imageUrl?: string | null }>
+              >(
                 (acc, ev) => {
-                  if (!ev.barcode) return acc;
-                  if (!acc[ev.barcode]) acc[ev.barcode] = { barcode: ev.barcode, count: 0, lastAt: ev.at };
-                  acc[ev.barcode].count += 1;
+                  const code = ev.barcode?.trim();
+                  if (!code || erpSerialSet.has(code)) return acc;
+                  if (!acc[code]) {
+                    acc[code] = {
+                      barcode: code,
+                      count: 0,
+                      lastAt: ev.at,
+                      productName: ev.productName ?? null,
+                      imageUrl: ev.imageUrl ?? null,
+                    };
+                  }
+                  if (!acc[code].productName && ev.productName) acc[code].productName = ev.productName;
+                  if (!acc[code].imageUrl && ev.imageUrl) acc[code].imageUrl = ev.imageUrl;
+                  acc[code].count += 1;
                   return acc;
                 },
                 {},
               ),
             );
+            const notFoundQuery = notFoundSearch.trim().toLowerCase();
+            const filteredNotFound = notFoundQuery
+              ? groupedNotFound.filter(
+                  (nf) =>
+                    nf.barcode.toLowerCase().includes(notFoundQuery) ||
+                    (nf.productName ?? '').toLowerCase().includes(notFoundQuery),
+                )
+              : groupedNotFound;
+            const exactNotFoundHit = notFoundQuery
+              ? groupedNotFound.find((nf) => nf.barcode.toLowerCase() === notFoundQuery) ??
+                (filteredNotFound.length === 1 ? filteredNotFound[0] : undefined)
+              : undefined;
             return (
               <div className="responsive-split-grid">
                 <form className="card" style={{ marginBottom: 0 }} onSubmit={handleScanSubmit}>
@@ -1345,54 +1418,199 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                 </form>
 
                 <div className="card flush" style={{ marginBottom: 0 }}>
-                  <div className="card-header">
-                    <h2>Kenara Ayrılanlar / Bulunamayan Okutmalar ({groupedNotFound.length})</h2>
+                  <div className="card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
+                    <h2>
+                      Kenara Ayrılanlar / Bulunamayan Okutmalar ({filteredNotFound.length}
+                      {notFoundQuery ? ` / ${groupedNotFound.length}` : ''})
+                    </h2>
+                  </div>
+                  <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--border)', background: 'var(--surface-subtle)' }}>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      <input
+                        className="mono"
+                        value={notFoundSearch}
+                        onChange={(e) => setNotFoundSearch(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            e.currentTarget.select();
+                          }
+                        }}
+                        placeholder="🔍 Barkod okuyucu ile okutun veya barkod yazın…"
+                        style={{ flex: 1, fontSize: 13, padding: '6px 10px' }}
+                        aria-label="Bulunamayan okutmalarda ara veya okut"
+                      />
+                      {notFoundSearch && (
+                        <button
+                          type="button"
+                          className="sm"
+                          onClick={() => setNotFoundSearch('')}
+                          title="Aramayı temizle"
+                        >
+                          Temizle ×
+                        </button>
+                      )}
+                    </div>
+                    {notFoundQuery && exactNotFoundHit && (
+                      <div
+                        style={{
+                          marginTop: 8,
+                          padding: '8px 10px',
+                          borderRadius: 6,
+                          background: '#eff6ff',
+                          border: '1px solid #93c5fd',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: 8,
+                          fontSize: 12.5,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                          {exactNotFoundHit.imageUrl && (
+                            <img
+                              src={exactNotFoundHit.imageUrl}
+                              alt={exactNotFoundHit.productName ?? exactNotFoundHit.barcode}
+                              onClick={() =>
+                                setZoomImageUrl({
+                                  url: exactNotFoundHit.imageUrl!,
+                                  title: exactNotFoundHit.productName ?? exactNotFoundHit.barcode,
+                                })
+                              }
+                              style={{
+                                width: 38,
+                                height: 38,
+                                objectFit: 'contain',
+                                borderRadius: 6,
+                                border: '1px solid #bfdbfe',
+                                background: '#fff',
+                                cursor: 'zoom-in',
+                                flexShrink: 0,
+                              }}
+                            />
+                          )}
+                          <div>
+                            <strong>Eşleşen Kayıt:</strong>{' '}
+                            <span className="code-pill">{exactNotFoundHit.barcode}</span> ·{' '}
+                            <span>{exactNotFoundHit.count} deneme</span> ·{' '}
+                            <span className="muted">Son: {fmt(exactNotFoundHit.lastAt)}</span>
+                            {exactNotFoundHit.productName && (
+                              <div style={{ marginTop: 2, fontWeight: 600, color: '#1e3a8a' }}>
+                                📦 {exactNotFoundHit.productName}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="sm"
+                            disabled={busy}
+                            onClick={() => runBlindScan(exactNotFoundHit.barcode, false)}
+                          >
+                            🔄 Tekrar Okut
+                          </button>
+                          <button
+                            type="button"
+                            className="sm"
+                            style={{ background: '#f59e0b', color: '#fff', borderColor: '#d97706' }}
+                            disabled={busy}
+                            onClick={() => runBlindScan(exactNotFoundHit.barcode, true)}
+                          >
+                            +1 Fazlalık Olarak Kaydet &amp; Seri Bas
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                   {groupedNotFound.length === 0 ? (
                     <div className="muted" style={{ padding: '16px 20px', fontSize: 13 }}>
                       &quot;Ürün bulunamadı&quot; uyarısı veren barkodlar burada toplanır. Kutu bitince tekrar okutabilir veya Satın Alma onayıyla +1 Fazlalık olarak işleyebilirsiniz.
                     </div>
+                  ) : filteredNotFound.length === 0 ? (
+                    <div className="muted" style={{ padding: '16px 20px', fontSize: 13 }}>
+                      Aranan barkod (<span className="code-pill">{notFoundSearch.trim()}</span>) Kenara Ayrılanlar listesinde bulunamadı.
+                    </div>
                   ) : (
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>Okutulan Barkod</th>
-                          <th>Deneme</th>
-                          <th>Son Saat</th>
-                          <th>İşlem</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {groupedNotFound.map((nf) => (
-                          <tr key={nf.barcode}>
-                            <td><span className="code-pill">{nf.barcode}</span></td>
-                            <td>{nf.count}</td>
-                            <td className="muted" style={{ fontSize: 12 }}>{fmt(nf.lastAt)}</td>
-                            <td>
-                              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                                <button
-                                  type="button"
-                                  className="sm"
-                                  disabled={busy}
-                                  onClick={() => runBlindScan(nf.barcode, false)}
-                                >
-                                  🔄 Tekrar Okut
-                                </button>
-                                <button
-                                  type="button"
-                                  className="sm"
-                                  style={{ background: '#f59e0b', color: '#fff', borderColor: '#d97706' }}
-                                  disabled={busy}
-                                  onClick={() => runBlindScan(nf.barcode, true)}
-                                >
-                                  +1 Fazlalık
-                                </button>
-                              </div>
-                            </td>
+                    <div style={{ maxHeight: 340, overflowY: 'auto', overflowX: 'auto' }}>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Okutulan Barkod</th>
+                            <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Katalogdaki Ürün</th>
+                            <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Deneme</th>
+                            <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Son Saat</th>
+                            <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>İşlem</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody>
+                          {filteredNotFound.map((nf) => {
+                            const isExact = Boolean(notFoundQuery && nf.barcode.toLowerCase() === notFoundQuery);
+                            return (
+                              <tr key={nf.barcode} style={isExact ? { background: '#eff6ff' } : undefined}>
+                                <td><span className="code-pill">{nf.barcode}</span></td>
+                                <td>
+                                  {nf.productName || nf.imageUrl ? (
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                      {nf.imageUrl && (
+                                        <img
+                                          src={nf.imageUrl}
+                                          alt={nf.productName ?? nf.barcode}
+                                          onClick={() =>
+                                            setZoomImageUrl({
+                                              url: nf.imageUrl!,
+                                              title: nf.productName ?? nf.barcode,
+                                            })
+                                          }
+                                          title="Görseli büyütmek için tıklayın"
+                                          style={{
+                                            width: 34,
+                                            height: 34,
+                                            objectFit: 'contain',
+                                            borderRadius: 6,
+                                            border: '1px solid var(--border)',
+                                            background: '#fff',
+                                            cursor: 'zoom-in',
+                                            flexShrink: 0,
+                                          }}
+                                        />
+                                      )}
+                                      <span style={{ fontSize: 12.5, fontWeight: 600 }}>{nf.productName ?? '—'}</span>
+                                    </div>
+                                  ) : (
+                                    <span className="muted" style={{ fontSize: 12 }}>—</span>
+                                  )}
+                                </td>
+                                <td>{nf.count}</td>
+                                <td className="muted" style={{ fontSize: 12 }}>{fmt(nf.lastAt)}</td>
+                                <td>
+                                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                    <button
+                                      type="button"
+                                      className="sm"
+                                      disabled={busy}
+                                      onClick={() => runBlindScan(nf.barcode, false)}
+                                    >
+                                      🔄 Tekrar Okut
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="sm"
+                                      style={{ background: '#f59e0b', color: '#fff', borderColor: '#d97706' }}
+                                      disabled={busy}
+                                      onClick={() => runBlindScan(nf.barcode, true)}
+                                    >
+                                      +1 Fazlalık
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
                   )}
                 </div>
               </div>
@@ -1444,44 +1662,46 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                       Barkod okutun veya aşağıdaki tablodan &quot;+1 Anlık Üret&quot; butonuna basın.
                     </div>
                   ) : (
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>Saat</th>
-                          <th>Ürün</th>
-                          <th>ERP Seri</th>
-                          <th></th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {instantLog.slice(0, 8).map((u) => (
-                          <tr key={u.id}>
-                            <td className="muted" style={{ fontSize: 12 }}>{u.time}</td>
-                            <td style={{ fontSize: 13 }}>
-                              {u.productName}
-                              {u.altCode && (
-                                <span
-                                  className="badge"
-                                  style={{ marginLeft: 6, background: '#ede9fe', color: '#5b21b6', fontWeight: 700, fontSize: 10.5 }}
-                                >
-                                  🔗 {u.altCode}
-                                </span>
-                              )}
-                            </td>
-                            <td><span className="code-pill">{u.erpSerial}</span></td>
-                            <td>
-                              <button
-                                type="button"
-                                className="sm"
-                                onClick={() => setPrintLabels([{ unitId: u.id, erpSerial: u.erpSerial, barcodeCode: u.barcodeCode, productName: u.productName, altCode: u.altCode ?? undefined }])}
-                              >
-                                Etiket
-                              </button>
-                            </td>
+                    <div style={{ maxHeight: 340, overflowY: 'auto', overflowX: 'auto' }}>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Saat</th>
+                            <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün</th>
+                            <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>ERP Seri</th>
+                            <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}></th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody>
+                          {instantLog.slice(0, 50).map((u) => (
+                            <tr key={u.id}>
+                              <td className="muted" style={{ fontSize: 12 }}>{u.time}</td>
+                              <td style={{ fontSize: 13 }}>
+                                {u.productName}
+                                {u.altCode && (
+                                  <span
+                                    className="badge"
+                                    style={{ marginLeft: 6, background: '#ede9fe', color: '#5b21b6', fontWeight: 700, fontSize: 10.5 }}
+                                  >
+                                    🔗 {u.altCode}
+                                  </span>
+                                )}
+                              </td>
+                              <td><span className="code-pill">{u.erpSerial}</span></td>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="sm"
+                                  onClick={() => setPrintLabels([{ unitId: u.id, erpSerial: u.erpSerial, barcodeCode: u.barcodeCode, productName: u.productName, altCode: u.altCode ?? undefined }])}
+                                >
+                                  Etiket
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   )}
                 </div>
               ) : (
@@ -1514,40 +1734,42 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                       Sepet boş. Barkod okutun veya aşağıdaki tablodan &quot;+1 Sepete&quot; kullanın.
                     </div>
                   ) : (
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>Ürün</th>
-                          <th>Barkod</th>
-                          <th>Adet</th>
-                          <th></th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {cart.map((c) => (
-                          <tr key={c.batchItemId}>
-                            <td style={{ fontSize: 13 }}>{c.productName}</td>
-                            <td><span className="code-pill">{c.barcodeCode}</span></td>
-                            <td>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                                <button type="button" className="sm" onClick={() => updateCartQty(c.batchItemId, -1)}>-</button>
-                                <strong>{c.qty}</strong>
-                                <button type="button" className="sm" onClick={() => updateCartQty(c.batchItemId, 1)}>+</button>
-                              </div>
-                            </td>
-                            <td>
-                              <button
-                                type="button"
-                                className="sm danger"
-                                onClick={() => setCart((prev) => prev.filter((x) => x.batchItemId !== c.batchItemId))}
-                              >
-                                Sil
-                              </button>
-                            </td>
+                    <div style={{ maxHeight: 340, overflowY: 'auto', overflowX: 'auto' }}>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün</th>
+                            <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Barkod</th>
+                            <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Adet</th>
+                            <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}></th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody>
+                          {cart.map((c) => (
+                            <tr key={c.batchItemId}>
+                              <td style={{ fontSize: 13 }}>{c.productName}</td>
+                              <td><span className="code-pill">{c.barcodeCode}</span></td>
+                              <td>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                  <button type="button" className="sm" onClick={() => updateCartQty(c.batchItemId, -1)}>-</button>
+                                  <strong>{c.qty}</strong>
+                                  <button type="button" className="sm" onClick={() => updateCartQty(c.batchItemId, 1)}>+</button>
+                                </div>
+                              </td>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="sm danger"
+                                  onClick={() => setCart((prev) => prev.filter((x) => x.batchItemId !== c.batchItemId))}
+                                >
+                                  Sil
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   )}
                 </div>
               )}
@@ -1579,15 +1801,16 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                   <button type="button" className="sm" onClick={() => setLastCreated([])}>Gizle</button>
                 </div>
               </div>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Ürün</th>
-                    <th>Barkod</th>
-                    <th>10 Haneli ERP Seri No</th>
-                    <th>Etiket</th>
-                  </tr>
-                </thead>
+              <div style={{ maxHeight: 340, overflowY: 'auto', overflowX: 'auto' }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün</th>
+                      <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Barkod</th>
+                      <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>10 Haneli ERP Seri No</th>
+                      <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Etiket</th>
+                    </tr>
+                  </thead>
                 <tbody>
                   {lastCreated.map((u) => (
                     <tr key={u.id}>
@@ -1617,6 +1840,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                   ))}
                 </tbody>
               </table>
+              </div>
             </div>
           )}
 
@@ -1632,23 +1856,25 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                   </span>
                 </h2>
               </div>
-              {canScan && trip.batch.items.some((i) => !i.replacesItemId && i.expectedQty - i.receivedQty - (i.shortageQty ?? 0) > 0) && (
+              {canScan && trip.batch.items.some((i) => !i.replacesItemId && i.itemKind !== 'EXTRA' && i.expectedQty - i.receivedQty - (i.shortageQty ?? 0) > 0) && (
                 <button className="primary" disabled={busy} onClick={handleReceiveRemaining}>
                   Tüm Kalanları Dış Kabul Et
                 </button>
               )}
             </div>
+            <div style={{ maxHeight: 440, overflowY: 'auto', overflowX: 'auto' }}>
             <table>
               <thead>
                 <tr>
-                  <th>Ürün Adı &amp; Kategori</th>
-                  <th>SKU</th>
-                  <th>Barkod</th>
-                  <th>Beklenen</th>
-                  <th>Dış Kabul / Eksik</th>
-                  <th>Kalan</th>
-                  <th>Durum</th>
-                  {canScan && <th>İşlem</th>}
+                  <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Tür</th>
+                  <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün Adı &amp; Kategori</th>
+                  <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>SKU</th>
+                  <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Barkod</th>
+                  <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Beklenen</th>
+                  <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Dış Kabul / Eksik</th>
+                  <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Kalan</th>
+                  <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Durum</th>
+                  {canScan && <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>İşlem</th>}
                 </tr>
               </thead>
               <tbody>
@@ -1660,17 +1886,44 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                     .reduce((sum, s) => sum + s.qty, 0);
                   const effectiveReceived = item.receivedQty + acceptedSubQty;
                   const remaining = Math.max(0, item.expectedQty - effectiveReceived - shortage);
+                  const rowKind = item.itemKind ?? (item.replacesItemId ? 'SUBSTITUTE' : 'PLANNED');
                   return (
                     <tr
                       key={item.id}
                       style={
-                        item.replacesItemId
-                          ? { background: '#eff6ff' }
-                          : shortage > 0
-                            ? { background: '#fff7ed' }
-                            : undefined
+                        rowKind === 'EXTRA'
+                          ? { background: '#fffbeb' }
+                          : item.replacesItemId
+                            ? { background: '#eff6ff' }
+                            : shortage > 0
+                              ? { background: '#fff7ed' }
+                              : undefined
                       }
                     >
+                      <td>
+                        <span
+                          className="badge DRAFT"
+                          style={
+                            rowKind === 'EXTRA'
+                              ? { background: '#fef3c7', color: '#92400e', fontWeight: 700 }
+                              : rowKind === 'SUBSTITUTE'
+                                ? { background: '#dbeafe', color: '#1e40af', fontWeight: 700 }
+                                : { background: '#dcfce7', color: '#166534' }
+                          }
+                        >
+                          {UNIT_RECEIPT_KIND_TR[rowKind] ?? 'Planlanan'}
+                        </span>
+                        {rowKind === 'PLANNED' && (item.extraUnitCount ?? 0) > 0 && (
+                          <div style={{ marginTop: 3 }}>
+                            <span
+                              className="badge DRAFT"
+                              style={{ background: '#fef3c7', color: '#92400e', fontSize: 10.5, fontWeight: 700 }}
+                            >
+                              +{item.extraUnitCount} Fazlalık (+1)
+                            </span>
+                          </div>
+                        )}
+                      </td>
                       <td>
                         <Link to={`/urunler/${item.variant.product.id}`}>{item.variant.product.name}</Link>
                         <CategoryPath categoryPath={item.variant.product.categoryPath} style={{ marginTop: 2 }} />
@@ -1813,6 +2066,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                 })}
               </tbody>
             </table>
+            </div>
           </div>
           )}
 
@@ -1841,34 +2095,42 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                   </button>
                 )}
               </div>
+              <div style={{ maxHeight: isBlindMode ? undefined : 440, overflowY: isBlindMode ? undefined : 'auto', overflowX: 'auto' }}>
               <table>
                 <thead>
                   <tr>
-                    <th>ERP Seri No</th>
-                    <th>Tür</th>
-                    <th>Ürün</th>
-                    <th>Barkod</th>
-                    <th>Durum</th>
-                    <th>Dış Kabul Zamanı</th>
-                    <th>Etiket</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>ERP Seri No</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Tür</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Barkod</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Durum</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Dış Kabul Zamanı</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Etiket</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {(isBlindMode ? trip.units.slice(0, 3) : trip.units.slice(0, 50)).map((u) => (
+                  {(isBlindMode ? trip.units.slice(0, 3) : trip.units.slice(0, 250)).map((u) => {
+                    const rk =
+                      u.receiptKind === 'EXTRA' || u.receiptKind === 'SUBSTITUTE'
+                        ? u.receiptKind
+                        : /fazlalık|\+1/i.test(u.extraNote ?? '')
+                          ? 'EXTRA'
+                          : u.receiptKind || 'PLANNED';
+                    return (
                     <tr key={u.id}>
                       <td><span className="code-pill">{u.erpSerial}</span></td>
                       <td>
                         <span
                           className="badge DRAFT"
                           style={
-                            u.receiptKind === 'EXTRA'
-                              ? { background: '#fef3c7', color: '#92400e' }
-                              : u.receiptKind === 'SUBSTITUTE'
-                                ? { background: '#dbeafe', color: '#1e40af' }
-                                : undefined
+                            rk === 'EXTRA'
+                              ? { background: '#fef3c7', color: '#92400e', fontWeight: 700 }
+                              : rk === 'SUBSTITUTE'
+                                ? { background: '#dbeafe', color: '#1e40af', fontWeight: 700 }
+                                : { background: '#dcfce7', color: '#166534' }
                           }
                         >
-                          {UNIT_RECEIPT_KIND_TR[u.receiptKind ?? 'PLANNED'] ?? 'Planlanan'}
+                          {UNIT_RECEIPT_KIND_TR[rk] ?? rk}
                         </span>
                       </td>
                       <td>
@@ -1939,9 +2201,11 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                         </button>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
+              </div>
             </div>
           )}
         </>
@@ -2275,6 +2539,8 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
           </div>
         </div>
       )}
+
+      {showPrinterModal && <DirectPrinterSettingsModal onClose={() => setShowPrinterModal(false)} />}
 
       {printLabels && <LabelPrintModal labels={printLabels} onClose={() => setPrintLabels(null)} />}
 

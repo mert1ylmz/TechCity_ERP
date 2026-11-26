@@ -5,6 +5,7 @@ import { api, tokens } from '../api';
 import type { Me } from '../App';
 import { buildCategorySelectOptions, CategoryPath } from '../components/CategoryPath';
 import { ImageLightbox } from '../components/ImageLightbox';
+import { SearchableCategorySelect } from '../components/SearchableCategorySelect';
 import { UniversalScanModal } from '../components/UniversalScanModal';
 import { useUiFeedback } from '../context/UiFeedbackContext';
 import { normalizeBarcode, Product, SERIAL_TR, STATUS_TR, SUPPLIER_CHANNEL_TR } from '../types';
@@ -89,7 +90,7 @@ export function ProductList({ me }: { me: Me }) {
     }
   };
 
-  const startRescanFromModal = async () => {
+  const startRescanFromModal = async (onlyPixa = false) => {
     if (!rescanModal || rescanBusy) return;
     const targetItems = rescanModal.items.filter((it) => it.selected);
     if (targetItems.length === 0) return;
@@ -136,7 +137,7 @@ export function ProductList({ me }: { me: Me }) {
             }[];
           }>('/catalog/products/rescan-missing', {
             method: 'POST',
-            body: JSON.stringify({ productIds: slice }),
+            body: JSON.stringify({ productIds: slice, onlyPixa }),
           });
           updated += res.updated;
           notFound += res.notFound;
@@ -864,6 +865,11 @@ export function ProductList({ me }: { me: Me }) {
                           ⚠ Zeka Onayı Bekliyor
                         </span>
                       )}
+                      {p.pixaReviewPending && (
+                        <span className="badge" style={{ background: '#fef3c7', color: '#92400e', border: '1px solid #f59e0b' }}>
+                          ⚠ Pixa Kataloğundan Çekildi
+                        </span>
+                      )}
                       {(p.intakeSummary?.extraCount ?? 0) > 0 && (
                         <span className="badge DRAFT" style={{ background: '#fef3c7', color: '#92400e' }}>
                           Fazlalık (+{p.intakeSummary!.extraCount})
@@ -962,6 +968,7 @@ export function ProductList({ me }: { me: Me }) {
 
             <p className="muted" style={{ fontSize: 13, margin: '6px 0 10px' }}>
               Hazırda gerçek ürün görseli bulunan kartlar bu listede yer almaz ve tarama sırasında kesinlikle güncellenmez.
+              Tarama sırası: <strong>Pazaryerleri → Dahili Pixa Kataloğu → İnternet</strong>.
             </p>
 
             {rescanModal.phase !== 'READY' && rescanProgress && (
@@ -1112,7 +1119,22 @@ export function ProductList({ me }: { me: Me }) {
                               {it.status === 'SCANNING' && <span className="badge DRAFT">🔄 Taranıyor…</span>}
                               {it.status === 'UPDATED' && (
                                 <div>
-                                  <span className="badge ACTIVE">✓ Güncellendi</span>
+                                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+                                    <span className="badge ACTIVE">✓ Güncellendi</span>
+                                    {it.source?.includes('Pixa Dahili Kataloğu') && (
+                                      <span
+                                        className="badge"
+                                        style={{
+                                          background: '#fef3c7',
+                                          color: '#92400e',
+                                          border: '1px solid #f59e0b',
+                                          fontSize: 10.5,
+                                        }}
+                                      >
+                                        ⚠ Pixa kataloğundan çekildi
+                                      </span>
+                                    )}
+                                  </div>
                                   {it.source && (
                                     <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
                                       {it.source}
@@ -1155,9 +1177,17 @@ export function ProductList({ me }: { me: Me }) {
                         </button>
                         <button
                           type="button"
+                          disabled={selectedCount === 0}
+                          onClick={() => startRescanFromModal(true)}
+                          title="Pazaryerleri veya internete çıkmadan yalnızca dahili Pixa deposunda kesin barkod/SKU araması yapar"
+                        >
+                          🗄️ Sadece Pixa Deposunda Ara ({selectedCount})
+                        </button>
+                        <button
+                          type="button"
                           className="primary"
                           disabled={selectedCount === 0}
-                          onClick={startRescanFromModal}
+                          onClick={() => startRescanFromModal(false)}
                         >
                           🔄 Seçilenleri Taramayı Başlat ({selectedCount})
                         </button>
@@ -1702,14 +1732,12 @@ function NewProduct({ onClose }: { onClose: () => void }) {
                   (+ yeni kategori)
                 </a>
               </label>
-              <select value={f.categoryId} onChange={(e) => setF({ ...f, categoryId: e.target.value })} required>
-                <option value="">Seçiniz</option>
-                {buildCategorySelectOptions(cats.data ?? []).map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.label}
-                  </option>
-                ))}
-              </select>
+              <SearchableCategorySelect
+                categories={cats.data ?? []}
+                value={f.categoryId}
+                onChange={(categoryId) => setF({ ...f, categoryId })}
+                inlineLabel="Seçiniz"
+              />
             </div>
             <div className="field">
               <label>Seri Takip Politikası</label>

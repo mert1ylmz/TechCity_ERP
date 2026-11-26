@@ -4,6 +4,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, apiForm, tokens } from '../api';
 import type { Me } from '../App';
 import { DescriptionEditor } from '../components/RichDescription';
+import { PixaSourcePanel } from '../components/PixaSourcePanel';
+import { SearchableCategoryPathInput } from '../components/SearchableCategorySelect';
+import type { CategoryNode } from '../types';
 import { BARCODE_TYPE_TR, detectSupplierChannelClient, normalizeBarcode, STATUS_TR, SUPPLIER_CHANNEL_TR } from '../types';
 import { resolveClientProductFallback } from '../utils/turkishCatalogFallback';
 
@@ -147,6 +150,88 @@ interface CommitResult {
   batch?: { id: string; referenceNo: string; itemCount: number; totalExpectedQty: number };
 }
 
+type PipelineStageStatus = 'hit' | 'miss' | 'warn' | 'idle';
+
+function buildLookupPipelineSummary(
+  steps?: string[],
+  enrichmentSource?: string,
+): Array<{ key: string; label: string; status: PipelineStageStatus }> {
+  const list = steps ?? [];
+  const detect = (matchers: RegExp[], sourceHit?: boolean): PipelineStageStatus => {
+    const matched = list.filter((s) => matchers.some((rx) => rx.test(s)));
+    if (matched.some((s) => s.trim().startsWith('✓'))) return 'hit';
+    if (matched.some((s) => s.trim().startsWith('⚠'))) return 'warn';
+    if (matched.some((s) => s.trim().startsWith('–') || s.trim().startsWith('—'))) return 'miss';
+    if (sourceHit) return 'hit';
+    return 'idle';
+  };
+
+  return [
+    {
+      key: 'hb_ean',
+      label: '1. HB Barkod',
+      status: detect(
+        [/\[HB Barkod\]/i, /\[Sadece HB · Barkod\]/i],
+        Boolean(enrichmentSource?.includes('Hepsiburada') && !enrichmentSource?.includes('Satıcı')),
+      ),
+    },
+    {
+      key: 'hb_sku',
+      label: '2. HB Stok Kodu',
+      status: detect([/\[HB Satıcı Stok Kodu\]/i, /\[Sadece HB · Stok Kodu\]/i]),
+    },
+    {
+      key: 'trendyol',
+      label: '3. Trendyol API',
+      status: detect([/\[Trendyol/i], Boolean(enrichmentSource?.includes('Trendyol'))),
+    },
+    {
+      key: 'amazon',
+      label: '4. Amazon',
+      status: detect([/\[Amazon/i], Boolean(enrichmentSource?.includes('Amazon'))),
+    },
+    {
+      key: 'icecat',
+      label: '5a. Open Icecat',
+      status: detect([/Open Icecat/i, /\[Icecat/i], Boolean(enrichmentSource?.includes('Icecat'))),
+    },
+    {
+      key: 'serper_web',
+      label: '5b. Serper / Web',
+      status: detect(
+        [/Serper\.dev/i, /DuckDuckGo/i, /\[İnternet Araması\]/i, /\[Sadece Web · (?:Serper|DuckDuckGo)/i, /^✓ \[Sadece Web\]:/i],
+        Boolean(enrichmentSource?.includes('İnternet Web Araması')),
+      ),
+    },
+    {
+      key: 'global_ean',
+      label: '5c. Global EAN',
+      status: detect(
+        [/Global Barkod DB/i, /İnternet & Global Barkod/i, /Harici global barkod/i],
+        Boolean(enrichmentSource?.includes('Harici barkod')),
+      ),
+    },
+    {
+      key: 'pixa',
+      label: '5.5. Pixa Deposu',
+      status: detect([/\[Pixa/i, /\[Sadece Pixa/i], Boolean(enrichmentSource?.includes('Pixa'))),
+    },
+    {
+      key: 'hb_name',
+      label: '6. HB İsim',
+      status: detect([/\[Pazaryeri İsim Eşleşmesi\]/i]),
+    },
+    {
+      key: 'intel',
+      label: '7. Katalog Zekası',
+      status: detect(
+        [/\[Türkçe Katalog Zekası\]/i, /\[Katalog Zekası\]/i],
+        Boolean(enrichmentSource?.includes('Katalog Zekası')),
+      ),
+    },
+  ];
+}
+
 export function CatalogImport({ me: propMe }: { me?: Me }) {
   const qc = useQueryClient();
   const meQ = useQuery<Me>({
@@ -154,12 +239,19 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
     queryFn: () => api<Me>('/auth/me'),
     enabled: !propMe,
   });
+  const catsQ = useQuery<CategoryNode[]>({
+    queryKey: ['cats'],
+    queryFn: () => api<CategoryNode[]>('/catalog/categories'),
+  });
   const currentMe = propMe ?? meQ.data;
   const canPurchaseOrder = Boolean(
     currentMe?.permissions?.includes('finance.view_cost') || currentMe?.permissions?.includes('user.manage'),
   );
+  const isAdmin = Boolean(currentMe?.permissions?.includes('user.manage'));
 
   const [importMode, setImportMode] = useState<ImportMode>('CATALOG_ONLY');
+  const [detailedMappingTab, setDetailedMappingTab] = useState(false);
+  const [showPixaSource, setShowPixaSource] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [inspect, setInspect] = useState<InspectResult | null>(null);
   const [mapping, setMapping] = useState({
@@ -193,6 +285,9 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
   });
   const [preview, setPreview] = useState<PreviewResult | null>(null);
   const [rows, setRows] = useState<PreviewRow[]>([]);
+  const [previewStatusFilter, setPreviewStatusFilter] = useState<
+    'ALL' | 'MATCHED' | 'NEW_DRAFT' | 'SHARED_CONFLICT' | 'INVALID' | 'NEW_BRAND'
+  >('ALL');
   const [batchOpts, setBatchOpts] = useState({
     createBatch: false,
     referenceNo: '',
@@ -400,12 +495,27 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
   const downloadStandardTemplate = async () => {
     setError('');
     try {
-      const token = localStorage.getItem('tc_access') || '';
+      let token = tokens.access || '';
       const type = importMode === 'PURCHASE_ORDER' ? 'purchase' : 'catalog';
-      const resp = await fetch(`/api/catalog/import/template?type=${type}`, {
+      let resp = await fetch(`/api/catalog/import/template?type=${type}`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
-      if (!resp.ok) throw new Error('Şablon indirilemedi');
+      if (resp.status === 401 && tokens.refresh) {
+        const r = await fetch('/api/auth/refresh', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken: tokens.refresh }),
+        });
+        if (r.ok) {
+          const d = await r.json();
+          tokens.set(d.accessToken, d.refreshToken);
+          token = d.accessToken;
+          resp = await fetch(`/api/catalog/import/template?type=${type}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+        }
+      }
+      if (!resp.ok) throw new Error(`Şablon indirilemedi (HTTP ${resp.status})`);
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -417,7 +527,7 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
       setError((err as Error).message);
     }
@@ -471,6 +581,7 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
 
     const res = await apiForm<PreviewResult>('/catalog/import/preview', fd);
     setPreview(res);
+    setPreviewStatusFilter('ALL');
     setRows(
       res.rows.map((r) => {
         const hasExcelCatalogMeta = r.enrichmentSource === 'Excel Tam Katalog';
@@ -566,11 +677,26 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
         }));
       }
 
+      // Belge 2 (PURCHASE_ORDER) sabit formatlıdır: sütun eşleştirme ekranı gösterilmez, doğrudan Önizleme'ye geçer
+      if (importMode === 'PURCHASE_ORDER') {
+        if (!nextMapping.nameCol || !nextMapping.qtyCol || !nextMapping.costCol) {
+          setInspect(null);
+          setError(
+            'Belge 2 formatında zorunlu sütunlar (Ürün Adı, Adet, Birim Maliyet) bulunamadı. Lütfen Belge 2 şablonunu kullanın.',
+          );
+          return;
+        }
+        await runPreview(file, nextMapping, {
+          supplierName: nextSupplierName,
+          supplierChannel: nextSupplierChannel,
+          mode: importMode,
+        });
+        return;
+      }
+
       // Standart format veya zorunlu sütunlar otomatik tanındıysa manuel eşleştirme adımını atlayıp direkt Önizleme'ye geç
-      const autoPreviewReady =
-        importMode === 'CATALOG_ONLY'
-          ? Boolean(res.isStandardFormat && nextMapping.nameCol)
-          : Boolean(res.isStandardFormat && nextMapping.nameCol && nextMapping.qtyCol && nextMapping.costCol);
+      // (Ancak Detaylı Katalog / Sütun Eşleştirme sekmesinde her zaman sütun başlıklarını seçme ekranı açılır)
+      const autoPreviewReady = !detailedMappingTab && Boolean(res.isStandardFormat && nextMapping.nameCol);
       if (autoPreviewReady) {
         await runPreview(file, nextMapping, {
           supplierName: nextSupplierName,
@@ -664,6 +790,7 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
                 source: string;
                 confidence?: string;
                 matchedVia?: 'BARCODE' | 'SELLER_CODE';
+                matchedByName?: boolean;
                 hbSku?: string;
                 isForeignSource?: boolean;
                 steps?: string[];
@@ -743,12 +870,20 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
               }
               const hitCode = hit.barcode ? normalizeBarcode(hit.barcode) : '';
               const normRowCode = normalizeBarcode(row.code);
-              const rowHasNumericBarcode = /^\d{8,14}$/.test(normRowCode);
               const sameExceptLeadingZero =
-                hitCode && hitCode.replace(/^0+/, '') === normRowCode.replace(/^0+/, '');
-              // Excel'de zaten sayısal EAN barkodu varsa (özellikle satıcı stok kodundan bulunduğunda) barkodu değiştirme
-              const nextCode =
-                !rowHasNumericBarcode && hitCode && !sameExceptLeadingZero ? hitCode : normRowCode;
+                hitCode && normRowCode && hitCode.replace(/^0+/, '') === normRowCode.replace(/^0+/, '');
+              // Excel'den gelen mevcut barkod/ürün kodu (_son vb. dahil) ASLA ezilmez;
+              // yalnızca satır kodu boşsa doldurulur, farklı barkod dönerse ekstra barkod olarak eklenir.
+              const nextCode = normRowCode || hitCode;
+              const nextExtraBarcodes =
+                normRowCode && hitCode && !sameExceptLeadingZero
+                  ? [
+                      ...(row.extraBarcodes ?? []),
+                      ...((row.extraBarcodes ?? []).some((eb) => normalizeBarcode(eb.code) === hitCode)
+                        ? []
+                        : [{ code: hitCode, codeType: /^\d{8,14}$/.test(hitCode) ? 'EAN' : 'INTERNAL' }]),
+                    ]
+                  : row.extraBarcodes;
               const extraWarnings: string[] = [];
               if (hit.isForeignSource) {
                 extraWarnings.push('Yabancı kaynaktan çekildi ve otomatik Türkçeye çevrildi — kontrol önerilir');
@@ -779,7 +914,8 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
                     ? hit.name
                     : (hit.name || row.name),
                 code: nextCode,
-                codeType: hit.barcode && /^\d{8,14}$/.test(nextCode) ? 'EAN' : row.codeType,
+                extraBarcodes: nextExtraBarcodes,
+                codeType: !normRowCode && hit.barcode && /^\d{8,14}$/.test(nextCode) ? 'EAN' : row.codeType,
                 status: hit.existingMatch ? ('MATCHED' as const) : row.status,
                 action: hit.existingMatch ? ('USE_EXISTING' as const) : row.action,
                 targetVariantId: hit.existingMatch ? hit.existingMatch.variantId : row.targetVariantId,
@@ -852,6 +988,7 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
             source: string;
             confidence?: string;
             matchedVia?: 'BARCODE' | 'SELLER_CODE';
+            matchedByName?: boolean;
             hbSku?: string;
             isForeignSource?: boolean;
             steps?: string[];
@@ -897,12 +1034,23 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
       } else {
         const hitCode = hit.barcode ? normalizeBarcode(hit.barcode) : '';
         const normRowCode = normalizeBarcode(r.code);
-        const rowHasNumericBarcode = /^\d{8,14}$/.test(normRowCode);
-        const nextCode = !rowHasNumericBarcode && hitCode ? hitCode : normRowCode;
+        const sameExceptLeadingZero =
+          hitCode && normRowCode && hitCode.replace(/^0+/, '') === normRowCode.replace(/^0+/, '');
+        const nextCode = normRowCode || hitCode;
+        const nextExtraBarcodes =
+          normRowCode && hitCode && !sameExceptLeadingZero
+            ? [
+                ...(r.extraBarcodes ?? []),
+                ...((r.extraBarcodes ?? []).some((eb) => normalizeBarcode(eb.code) === hitCode)
+                  ? []
+                  : [{ code: hitCode, codeType: /^\d{8,14}$/.test(hitCode) ? 'EAN' : 'INTERNAL' }]),
+              ]
+            : r.extraBarcodes;
         updateRow(idx, {
           name: hit.name || r.name,
           code: nextCode,
-          codeType: hit.barcode && /^\d{8,14}$/.test(nextCode) ? 'EAN' : r.codeType,
+          extraBarcodes: nextExtraBarcodes,
+          codeType: !normRowCode && hit.barcode && /^\d{8,14}$/.test(nextCode) ? 'EAN' : r.codeType,
           model: hit.model ?? r.model,
           attributes: hit.attributes ? { ...(r.attributes ?? {}), ...hit.attributes } : r.attributes,
           description: hit.description ?? r.description,
@@ -948,7 +1096,20 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
       });
 
       const curRow = rows[urlModal.idx];
-      const nextCode = data.barcode && data.barcode.trim() ? normalizeBarcode(data.barcode) : normalizeBarcode(curRow.code);
+      const normRowCode = normalizeBarcode(curRow.code);
+      const fetchedCode = data.barcode && data.barcode.trim() ? normalizeBarcode(data.barcode) : '';
+      const sameExceptLeadingZero =
+        fetchedCode && normRowCode && fetchedCode.replace(/^0+/, '') === normRowCode.replace(/^0+/, '');
+      const nextCode = normRowCode || fetchedCode;
+      const nextExtraBarcodes =
+        normRowCode && fetchedCode && !sameExceptLeadingZero
+          ? [
+              ...(curRow.extraBarcodes ?? []),
+              ...((curRow.extraBarcodes ?? []).some((eb) => normalizeBarcode(eb.code) === fetchedCode)
+                ? []
+                : [{ code: fetchedCode, codeType: /^\d{8,14}$/.test(fetchedCode) ? 'EAN' : 'INTERNAL' }]),
+            ]
+          : curRow.extraBarcodes;
       const curGroupId = curRow.linkToEquivalenceGroupId || curRow.matches?.[0]?.equivalenceGroupId;
       const curVariantId = curRow.linkToEquivalenceVariantId || curRow.targetVariantId;
       const curRowNum = curRow.rowNumbers?.[0];
@@ -985,7 +1146,8 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
               ...row,
               name: data.name || row.name,
               code: nextCode,
-              codeType: data.barcode && /^\d{8,14}$/.test(nextCode) ? 'EAN' : row.codeType,
+              extraBarcodes: nextExtraBarcodes,
+              codeType: !normRowCode && data.barcode && /^\d{8,14}$/.test(nextCode) ? 'EAN' : row.codeType,
               description: data.description,
               imageUrl: data.imageUrl,
               images: data.images,
@@ -1062,6 +1224,7 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
             name: r.name,
             variantName: r.variantName,
             code: r.code,
+            originalCode: r.originalCode && r.originalCode !== r.code ? r.originalCode : undefined,
             codeType: r.codeType,
             extraBarcodes: r.extraBarcodes,
             qty: importMode === 'CATALOG_ONLY' ? 1 : r.qty,
@@ -1091,6 +1254,7 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
             altCanonicalName: r.altCanonicalName,
             enrichmentSource: r.enrichmentSource,
             intelReviewPending: Boolean(r.enrichmentSource?.includes('Türkçe Katalog Zekası')),
+            pixaReviewPending: Boolean(r.enrichmentSource?.includes('Pixa Dahili Kataloğu')),
             linkToEquivalenceGroupId: r.linkToEquivalenceGroupId,
             linkToEquivalenceVariantId: r.linkToEquivalenceVariantId,
             rowNumber: r.rowNumbers[0],
@@ -1181,8 +1345,19 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
     }
   };
 
+  const matchesPreviewFilter = (r: PreviewRow) => {
+    if (previewStatusFilter === 'ALL') return true;
+    if (previewStatusFilter === 'MATCHED') return r.action === 'USE_EXISTING' && r.status !== 'INVALID';
+    if (previewStatusFilter === 'NEW_DRAFT') return r.action === 'CREATE_DRAFT' && r.status !== 'INVALID';
+    if (previewStatusFilter === 'SHARED_CONFLICT') return r.status === 'SHARED_CONFLICT';
+    if (previewStatusFilter === 'INVALID') return r.status === 'INVALID';
+    if (previewStatusFilter === 'NEW_BRAND') return resolveBrandNotice(r).isNewBrand;
+    return true;
+  };
+
   const sortedPreviewRows = rows
     .map((r, originalIdx) => ({ r, originalIdx }))
+    .filter(({ r }) => matchesPreviewFilter(r))
     .sort((a, b) => {
       const ra = a.r;
       const rb = b.r;
@@ -1321,25 +1496,61 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
 
       {error && <div className="error">{error}</div>}
 
-      {/* İki Belgeli Mod Seçici */}
+      {/* İki Belgeli Mod Seçici (+ Detaylı Sütun Eşleştirme + Yöneticiye Özel Pixa Dahili Kaynağı) */}
       <div className="tabs" style={{ marginBottom: 14 }}>
         <button
           type="button"
-          className={`tab-btn ${importMode === 'CATALOG_ONLY' ? 'active' : ''}`}
-          onClick={() => switchMode('CATALOG_ONLY')}
+          className={`tab-btn ${!showPixaSource && !detailedMappingTab && importMode === 'CATALOG_ONLY' ? 'active' : ''}`}
+          onClick={() => {
+            setShowPixaSource(false);
+            setDetailedMappingTab(false);
+            switchMode('CATALOG_ONLY');
+          }}
         >
           📄 Belge 1: Katalog / Ürün Kartı Oluşturma (EAN · SKU · Ad)
         </button>
         {canPurchaseOrder && (
           <button
             type="button"
-            className={`tab-btn ${importMode === 'PURCHASE_ORDER' ? 'active' : ''}`}
-            onClick={() => switchMode('PURCHASE_ORDER')}
+            className={`tab-btn ${!showPixaSource && !detailedMappingTab && importMode === 'PURCHASE_ORDER' ? 'active' : ''}`}
+            onClick={() => {
+              setShowPixaSource(false);
+              setDetailedMappingTab(false);
+              switchMode('PURCHASE_ORDER');
+            }}
           >
             🧾 Belge 2: Satın Alma Sipariş Belgesi (Zorunlu Maliyetli)
           </button>
         )}
+        <button
+          type="button"
+          className={`tab-btn ${!showPixaSource && detailedMappingTab ? 'active' : ''}`}
+          onClick={() => {
+            setShowPixaSource(false);
+            setDetailedMappingTab(true);
+            switchMode('CATALOG_ONLY');
+          }}
+        >
+          📦 Detaylı Katalog (Sütun Eşleştirmeli)
+        </button>
+        {isAdmin && (
+          <button
+            type="button"
+            className={`tab-btn ${showPixaSource ? 'active' : ''}`}
+            onClick={() => {
+              setDetailedMappingTab(false);
+              setShowPixaSource(true);
+            }}
+          >
+            🗄️ Pixa Dahili Veri Kaynağı (Yönetici)
+          </button>
+        )}
       </div>
+
+      {isAdmin && showPixaSource ? (
+        <PixaSourcePanel />
+      ) : (
+        <>
 
       {!canPurchaseOrder && (
         <div className="info-banner" style={{ marginBottom: 14, fontSize: 12.5 }}>
@@ -1708,7 +1919,7 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
               </div>
             </div>
 
-            <details style={{ marginTop: 8, marginBottom: 12 }}>
+            <details open={detailedMappingTab} style={{ marginTop: 8, marginBottom: 12 }}>
               <summary style={{ cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>
                 📦 Detaylı Katalog Sütunları (İnternetsiz Tam Katalog Yükleme — Opsiyonel)
               </summary>
@@ -1777,34 +1988,114 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
         </form>
       )}
 
-      {preview && !result && (
+      {preview && !result && (() => {
+        const liveMatchedCount = rows.filter((r) => r.action === 'USE_EXISTING' && r.status !== 'INVALID').length;
+        const liveNewDraftCount = rows.filter((r) => r.action === 'CREATE_DRAFT' && r.status !== 'INVALID').length;
+        const liveConflictCount = rows.filter((r) => r.status === 'SHARED_CONFLICT').length;
+        const liveInvalidCount = rows.filter((r) => r.status === 'INVALID').length;
+        const liveNewBrandCount = rows.filter((r) => resolveBrandNotice(r).isNewBrand).length;
+        const toggleFilter = (key: typeof previewStatusFilter) =>
+          setPreviewStatusFilter((prev) => (prev === key ? 'ALL' : key));
+        const activeStatStyle = {
+          outline: '2px solid #2563eb',
+          boxShadow: '0 0 0 3px rgba(37,99,235,0.14)',
+        };
+        return (
         <>
           <div className="stats-grid">
-            <div className="stat-box">
+            <div
+              className="stat-box"
+              role="button"
+              tabIndex={0}
+              onClick={() => setPreviewStatusFilter('ALL')}
+              onKeyDown={(e) => e.key === 'Enter' && setPreviewStatusFilter('ALL')}
+              style={{
+                cursor: 'pointer',
+                ...(previewStatusFilter === 'ALL' ? activeStatStyle : {}),
+              }}
+              title="Tüm satırları göster"
+            >
               <div className="stat-label">Toplam Kalem</div>
-              <div className="stat-value">{preview.summary.totalRows}</div>
+              <div className="stat-value">{rows.length}</div>
             </div>
-            <div className="stat-box">
+            <div
+              className="stat-box"
+              role="button"
+              tabIndex={0}
+              onClick={() => toggleFilter('MATCHED')}
+              onKeyDown={(e) => e.key === 'Enter' && toggleFilter('MATCHED')}
+              style={{
+                cursor: 'pointer',
+                ...(previewStatusFilter === 'MATCHED' ? activeStatStyle : {}),
+              }}
+              title="Tıklayarak yalnızca katalogda mevcut olan ürünleri filtrele"
+            >
               <div className="stat-label">Mevcut Eşleşen</div>
-              <div className="stat-value">{preview.summary.matchedCount}</div>
+              <div className="stat-value">{liveMatchedCount}</div>
             </div>
-            <div className="stat-box">
+            <div
+              className="stat-box"
+              role="button"
+              tabIndex={0}
+              onClick={() => toggleFilter('NEW_DRAFT')}
+              onKeyDown={(e) => e.key === 'Enter' && toggleFilter('NEW_DRAFT')}
+              style={{
+                cursor: 'pointer',
+                ...(previewStatusFilter === 'NEW_DRAFT' ? activeStatStyle : {}),
+              }}
+              title="Tıklayarak yalnızca yeni ürün kartı açılacak satırları filtrele"
+            >
               <div className="stat-label">{importMode === 'CATALOG_ONLY' ? 'Yeni Kart Açılacak' : 'Yeni Ürün Kartı'}</div>
-              <div className="stat-value">{preview.summary.newDraftCount}</div>
+              <div className="stat-value">{liveNewDraftCount}</div>
             </div>
-            <div className="stat-box">
+            <div
+              className="stat-box"
+              role="button"
+              tabIndex={0}
+              onClick={() => toggleFilter('SHARED_CONFLICT')}
+              onKeyDown={(e) => e.key === 'Enter' && toggleFilter('SHARED_CONFLICT')}
+              style={{
+                cursor: 'pointer',
+                ...(previewStatusFilter === 'SHARED_CONFLICT' ? activeStatStyle : {}),
+              }}
+              title="Tıklayarak yalnızca ortak barkod uyarılı satırları filtrele"
+            >
               <div className="stat-label">Ortak Barkod</div>
-              <div className="stat-value">{preview.summary.sharedConflictCount}</div>
+              <div className="stat-value">{liveConflictCount}</div>
             </div>
-            <div className="stat-box">
+            <div
+              className="stat-box"
+              role="button"
+              tabIndex={0}
+              onClick={() => toggleFilter('INVALID')}
+              onKeyDown={(e) => e.key === 'Enter' && toggleFilter('INVALID')}
+              style={{
+                cursor: 'pointer',
+                ...(previewStatusFilter === 'INVALID' ? activeStatStyle : {}),
+              }}
+              title="Tıklayarak yalnızca hatalı satırları filtrele"
+            >
               <div className="stat-label">Hatalı Satır</div>
-              <div className="stat-value">{preview.summary.errorCount}</div>
+              <div className="stat-value">{liveInvalidCount}</div>
             </div>
-            {rows.some((r) => resolveBrandNotice(r).isNewBrand) && (
-              <div className="stat-box" style={{ background: '#fef08a', borderColor: '#f59e0b' }}>
+            {liveNewBrandCount > 0 && (
+              <div
+                className="stat-box"
+                role="button"
+                tabIndex={0}
+                onClick={() => toggleFilter('NEW_BRAND')}
+                onKeyDown={(e) => e.key === 'Enter' && toggleFilter('NEW_BRAND')}
+                style={{
+                  background: '#fef08a',
+                  borderColor: '#f59e0b',
+                  cursor: 'pointer',
+                  ...(previewStatusFilter === 'NEW_BRAND' ? activeStatStyle : {}),
+                }}
+                title="Tıklayarak yeni marka uyarısı olan satırları filtrele"
+              >
                 <div className="stat-label" style={{ color: '#991b1b', fontWeight: 700 }}>🏷️ Yeni Marka Uyarısı</div>
                 <div className="stat-value" style={{ color: '#991b1b' }}>
-                  {rows.filter((r) => resolveBrandNotice(r).isNewBrand).length}
+                  {liveNewBrandCount}
                 </div>
               </div>
             )}
@@ -1918,7 +2209,31 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
           <div className="card flush">
             <div className="card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                <h2 style={{ margin: 0 }}>Önizleme Tablosu</h2>
+                <h2 style={{ margin: 0 }}>
+                  Önizleme Tablosu ({sortedPreviewRows.length}/{rows.length})
+                </h2>
+                {previewStatusFilter !== 'ALL' && (
+                  <button
+                    type="button"
+                    className="sm"
+                    onClick={() => setPreviewStatusFilter('ALL')}
+                    style={{ background: '#eff6ff', color: '#1d4ed8', borderColor: '#93c5fd', fontWeight: 600 }}
+                  >
+                    Filtre:{' '}
+                    {previewStatusFilter === 'MATCHED'
+                      ? 'Mevcut Eşleşen'
+                      : previewStatusFilter === 'NEW_DRAFT'
+                        ? importMode === 'CATALOG_ONLY'
+                          ? 'Yeni Kart Açılacak'
+                          : 'Yeni Ürün Kartı'
+                        : previewStatusFilter === 'SHARED_CONFLICT'
+                          ? 'Ortak Barkod'
+                          : previewStatusFilter === 'INVALID'
+                            ? 'Hatalı Satır'
+                            : 'Yeni Marka'}{' '}
+                    ×
+                  </button>
+                )}
                 {inspect && (
                   <button
                     type="button"
@@ -1996,7 +2311,7 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
                           type="button"
                           onClick={() => handleEnrichNewRows('web_only')}
                           disabled={enrichBusy || busy || hbLoading || unresolvedRows.length === 0}
-                          title="Yalnızca eksik/görselsiz satırları internet web araması ve harici global barkod veritabanından çeker"
+                          title="Yalnızca eksik/görselsiz satırları Open Icecat, Serper.dev (Google TR) web araması ve global barkod veritabanından çeker"
                         >
                           🌐 Sadece Web&apos;i Ara ({unresolvedRows.length})
                         </button>
@@ -2518,6 +2833,21 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
                         )}
                       </td>
                       <td style={{ fontSize: 12, position: 'relative', paddingRight: 40, verticalAlign: 'top' }}>
+                        {r.enrichmentSource?.includes('Pixa Dahili Kataloğu') && (
+                          <div style={{ marginBottom: 4 }}>
+                            <span
+                              className="badge"
+                              style={{
+                                background: '#fef3c7',
+                                color: '#92400e',
+                                border: '1px solid #f59e0b',
+                                fontSize: 11,
+                              }}
+                            >
+                              ⚠ Pixa kataloğundan çekildi
+                            </span>
+                          </div>
+                        )}
                         {(r.enrichmentSource || r.error || r.warnings.length > 0) && (() => {
                           const hasError = Boolean(r.error);
                           const warnCount = r.warnings.length + (hasError ? 1 : 0);
@@ -2600,7 +2930,7 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
                                     position: 'absolute',
                                     right: 0,
                                     top: 'calc(100% + 6px)',
-                                    width: 300,
+                                    width: 340,
                                     padding: '10px 12px',
                                     borderRadius: 8,
                                     background: '#0f172a',
@@ -2613,7 +2943,7 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
                                   }}
                                 >
                                   {r.enrichmentSource && (
-                                    <div style={{ fontWeight: 700, color: '#93c5fd', marginBottom: r.error || r.warnings.length ? 6 : 0 }}>
+                                    <div style={{ fontWeight: 700, color: '#93c5fd', marginBottom: r.error || r.warnings.length || r.steps?.length ? 6 : 0 }}>
                                       {r.confidence === 'CONFLICT'
                                         ? `⚠ Çakışma (${r.enrichmentSource})`
                                         : r.isForeignSource
@@ -2622,7 +2952,7 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
                                     </div>
                                   )}
                                   {r.error && (
-                                    <div style={{ color: '#fca5a5', marginBottom: r.warnings.length ? 4 : 0 }}>
+                                    <div style={{ color: '#fca5a5', marginBottom: r.warnings.length || r.steps?.length ? 4 : 0 }}>
                                       ✖ {r.error}
                                     </div>
                                   )}
@@ -2631,6 +2961,33 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
                                       • {w}
                                     </div>
                                   ))}
+                                  {r.steps && r.steps.length > 0 && (
+                                    <div
+                                      style={{
+                                        marginTop: 8,
+                                        paddingTop: 6,
+                                        borderTop: '1px solid rgba(148,163,184,0.25)',
+                                        fontSize: 11,
+                                      }}
+                                    >
+                                      <div style={{ fontWeight: 700, color: '#cbd5e1', marginBottom: 4 }}>
+                                        Arama Adımları ({r.steps.length})
+                                      </div>
+                                      {r.steps.map((s, si) => {
+                                        const trimmed = s.trim();
+                                        const color = trimmed.startsWith('✓')
+                                          ? '#86efac'
+                                          : trimmed.startsWith('⚠')
+                                            ? '#fde68a'
+                                            : '#94a3b8';
+                                        return (
+                                          <div key={si} style={{ color, marginTop: si > 0 ? 2 : 0 }}>
+                                            {s}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
                                 </div>
                               )}
                             </div>
@@ -2704,7 +3061,8 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
             </div>
           </div>
         </>
-      )}
+        );
+      })()}
 
       {urlModal && (
         <div className="modal-backdrop" onClick={() => setUrlModal(null)}>
@@ -2755,13 +3113,111 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
             }}
           >
             <h2>Ürün Detayı &amp; Düzenleme</h2>
-            {editRowModal.row.steps && editRowModal.row.steps.length > 0 && (
-              <div style={{ marginBottom: 12, padding: '8px 10px', borderRadius: 6, background: 'var(--surface-subtle)', border: '1px solid var(--border)', fontSize: 12 }}>
-                {editRowModal.row.steps.map((s, si) => (
-                  <div key={si}>{s}</div>
-                ))}
-              </div>
-            )}
+            {(() => {
+              const pipelineStages = buildLookupPipelineSummary(
+                editRowModal.row.steps,
+                editRowModal.row.enrichmentSource,
+              );
+              const hasSteps = Boolean(editRowModal.row.steps && editRowModal.row.steps.length > 0);
+              return (
+                <div
+                  style={{
+                    marginBottom: 14,
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    background: 'var(--surface-subtle)',
+                    border: '1px solid var(--border)',
+                    fontSize: 12,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                      marginBottom: 8,
+                    }}
+                  >
+                    <strong style={{ fontSize: 12.5 }}>Arama Akışı &amp; Pazaryeri Geçmişi</strong>
+                    {editRowModal.row.enrichmentSource && (
+                      <span
+                        className="badge"
+                        style={{
+                          background: '#e0f2fe',
+                          color: '#0369a1',
+                          fontSize: 11,
+                        }}
+                      >
+                        Kaynak: {editRowModal.row.enrichmentSource}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: 8 }}>
+                    {pipelineStages.map((st) => {
+                      const styles =
+                        st.status === 'hit'
+                          ? { bg: '#dcfce7', fg: '#166534', border: '#86efac', icon: '✓' }
+                          : st.status === 'warn'
+                            ? { bg: '#fef3c7', fg: '#92400e', border: '#fcd34d', icon: '⚠' }
+                            : st.status === 'miss'
+                              ? { bg: '#fee2e2', fg: '#991b1b', border: '#fca5a5', icon: '–' }
+                              : { bg: '#f1f5f9', fg: '#64748b', border: '#cbd5e1', icon: '○' };
+                      return (
+                        <span
+                          key={st.key}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            padding: '2px 7px',
+                            borderRadius: 999,
+                            fontSize: 11,
+                            fontWeight: st.status === 'hit' ? 700 : 500,
+                            background: styles.bg,
+                            color: styles.fg,
+                            border: `1px solid ${styles.border}`,
+                          }}
+                        >
+                          <span>{styles.icon}</span>
+                          <span>{st.label}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                  {hasSteps ? (
+                    <div
+                      style={{
+                        borderTop: '1px solid var(--border)',
+                        paddingTop: 6,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 3,
+                      }}
+                    >
+                      {editRowModal.row.steps!.map((s, si) => {
+                        const trimmed = s.trim();
+                        const color = trimmed.startsWith('✓')
+                          ? '#15803d'
+                          : trimmed.startsWith('⚠')
+                            ? '#b45309'
+                            : '#475569';
+                        return (
+                          <div key={si} style={{ color, fontWeight: trimmed.startsWith('✓') ? 600 : 400 }}>
+                            {s}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      Henüz pazaryeri araması çalıştırılmadı. &ldquo;Pazaryerinden Getir&rdquo; veya &ldquo;Tekrar Ara&rdquo; sonrasında ürünün geçtiği adımlar burada detaylı olarak listelenir.
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
             <div className="row">
               <div className="field" style={{ gridColumn: '1 / -1' }}>
                 <label>Ürün Adı *</label>
@@ -2810,14 +3266,15 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
               </div>
               <div className="field">
                 <label>Kategori Yolu (› ile ayırın)</label>
-                <input
+                <SearchableCategoryPathInput
+                  categories={catsQ.data ?? []}
                   value={
                     editRowModal.row.categoryPath?.length
                       ? editRowModal.row.categoryPath.join(' › ')
                       : editRowModal.row.categoryName ?? ''
                   }
-                  onChange={(e) => {
-                    const segs = e.target.value
+                  onChange={(nextVal) => {
+                    const segs = nextVal
                       .split(/[>›/]/)
                       .map((s) => s.trim())
                       .filter(Boolean);
@@ -3162,6 +3619,8 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </>
   );

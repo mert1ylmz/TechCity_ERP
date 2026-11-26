@@ -85,5 +85,16 @@ describe('qc-rules', () => {
     expect(mismatch.compatible).toBe(false);
     expect(mismatch.expectedGrade).toBe('A');
     expect(mismatch.actualGrade).toBe('B');
+
+    // A/B kalite ürünleri servis veya hurda rafına alınamaz
+    expect(checkShelfGradeCompatibility('A', 'SRV-01', null, 'SERVICE', 'SERVICE').compatible).toBe(false);
+    expect(checkShelfGradeCompatibility('A', 'SRV-01', null, 'OUTLET', 'SERVICE').compatible).toBe(false);
+    expect(checkShelfGradeCompatibility('A', 'EXT-01', null, 'SELLABLE', 'EXTERNAL_SERVICE').compatible).toBe(false);
+    expect(checkShelfGradeCompatibility('B', 'HURDA-01', null, 'SCRAP', 'SCRAP').compatible).toBe(false);
+
+    // E kalite (servis) ürünü Sağlam/Outlet rafına alınamaz, Servis rafına alınabilir
+    expect(checkShelfGradeCompatibility('E1', 'A01', null, 'SELLABLE', 'SELLABLE_SHELF').compatible).toBe(false);
+    expect(checkShelfGradeCompatibility('E1', 'OUT-01', null, 'OUTLET', 'SELLABLE_SHELF').compatible).toBe(false);
+    expect(checkShelfGradeCompatibility('E1', 'SRV-01', null, 'SERVICE', 'SERVICE').compatible).toBe(true);
   });
 });

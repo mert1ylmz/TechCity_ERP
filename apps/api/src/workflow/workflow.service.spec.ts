@@ -219,6 +219,7 @@ describe('WorkflowService Dış Kabul Fazlalık / Alternatif Barkod / İkame / �
         create: jest.fn().mockImplementation(({ data }: any) => Promise.resolve({ id: 'sub-1', ...data })),
       },
       unit: {
+        findFirst: jest.fn().mockResolvedValue(null),
         count: jest.fn().mockResolvedValue(0),
         createManyAndReturn: jest.fn().mockResolvedValue([
           { id: 'unit-1', erpSerial: '1000000041', barcodeCode: '999888777', status: 'PRE_ACCEPTED', createdAt: new Date() },
@@ -590,6 +591,7 @@ describe('WorkflowService — Kör Dış Kabul, Maliyet Yetkisi & Doğrudan İç
         create: jest.fn(),
       },
       unit: {
+        findFirst: jest.fn().mockResolvedValue(null),
         createManyAndReturn: jest
           .fn()
           .mockResolvedValueOnce([
@@ -682,6 +684,7 @@ describe('WorkflowService — Kör Dış Kabul, Maliyet Yetkisi & Doğrudan İç
         upsert: jest.fn().mockResolvedValue({ id: 'loc-t' }),
       },
       unit: {
+        findFirst: jest.fn().mockResolvedValue(null),
         createManyAndReturn: jest.fn().mockResolvedValue([
           { id: 'u-1', erpSerial: '2000000001', barcodeCode: '869111', variantId: 'var-1', purchaseBatchItemId: 'item-1', status: 'PRE_ACCEPTED', createdAt: new Date() },
           { id: 'u-2', erpSerial: '2000000002', barcodeCode: '869111', variantId: 'var-1', purchaseBatchItemId: 'item-1', status: 'PRE_ACCEPTED', createdAt: new Date() },
@@ -721,6 +724,151 @@ describe('WorkflowService — Kör Dış Kabul, Maliyet Yetkisi & Doğrudan İç
           status: 'HANDED_OVER',
           receiverIds: ['u-depo'],
         }),
+      }),
+    );
+  });
+
+  it('blindScan: üretilmiş bir ERP seri numarası tekrar okutulursa BadRequestException fırlatır ve fazlalık (EXTRA) oluşturmaz', async () => {
+    const createManySpy = jest.fn();
+    const tx: any = {
+      preAcceptTrip: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'trip-1',
+          batchId: 'batch-1',
+          status: 'PRE_ACCEPTING',
+          assignedToId: 'u-dis',
+          assigneeIds: ['u-dis'],
+        }),
+      },
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      $executeRaw: jest.fn(),
+      unit: {
+        findFirst: jest.fn().mockResolvedValueOnce({
+          id: 'u-1',
+          erpSerial: '1000000070',
+          variant: { product: { name: 'Anker Soundcore R50i Siyah' } },
+        }),
+        createManyAndReturn: createManySpy,
+      },
+    };
+    const prisma: any = { $transaction: jest.fn((fn: any) => fn(tx)) };
+    const svc = new WorkflowService(prisma, { log: jest.fn() } as any);
+    const disUser: AuthUser = { id: 'u-dis', email: 'd@t.local', fullName: 'Dış', permissions: ['preaccept.write'] };
+
+    await expect(svc.blindScan(disUser, ctx, 'trip-1', { barcode: '1000000070', confirmExtra: true })).rejects.toThrow(
+      'ERP seri etiketi okutuldu',
+    );
+    expect(createManySpy).not.toHaveBeenCalled();
+  });
+
+  it('resolveExtraUnit (INCLUDE_IN_WAYBILL): geçici Kayıtsız Fazlalık kartı yerine gerçek ACTIVE ürün kartını bulup bağlar ve +1 Fazlalık notu düşer', async () => {
+    const batchItemCreate = jest.fn().mockResolvedValue({ id: 'pbi-extra-1' });
+    const unitUpdate = jest.fn().mockResolvedValue({});
+    const productUpdate = jest.fn().mockResolvedValue({});
+    const tx: any = {
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      purchaseBatch: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'batch-1',
+          referenceNo: 'ALM-2026-011',
+          waybillNo: null,
+          supplierChannel: 'OTHER',
+          supplierName: 'Tedarikçi',
+        }),
+      },
+      unit: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'unit-extra-1',
+          erpSerial: '1000000088',
+          barcodeCode: '8690001112223',
+          originalBarcodeCode: '8690001112223',
+          variantId: 'var-temp',
+          goodsReceivedAt: null,
+          variant: {
+            id: 'var-temp',
+            sku: 'EXT-8690001112223',
+            productId: 'prod-temp',
+            product: { id: 'prod-temp', name: 'Kayıtsız Fazlalık Ürün · 8690001112223', status: 'DRAFT' },
+          },
+        }),
+        update: unitUpdate,
+      },
+      productBarcode: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            variantId: 'var-temp',
+            variant: {
+              id: 'var-temp',
+              sku: 'EXT-8690001112223',
+              status: 'DRAFT',
+              product: { id: 'prod-temp', name: 'Kayıtsız Fazlalık Ürün · 8690001112223', status: 'DRAFT' },
+              equivalenceGroup: null,
+            },
+          },
+          {
+            variantId: 'var-real',
+            variant: {
+              id: 'var-real',
+              sku: 'ANK-R50I-SYH',
+              status: 'ACTIVE',
+              product: {
+                id: 'prod-real',
+                name: 'Anker Soundcore R50i Siyah',
+                status: 'ACTIVE',
+                brandId: 'br-anker',
+                categoryId: 'cat-tws',
+                model: 'R50i',
+                imageUrl: 'https://cdn.example.com/r50i.jpg',
+                description: 'Detaylı açıklama',
+              },
+              equivalenceGroup: null,
+            },
+          },
+        ]),
+      },
+      variant: { findMany: jest.fn().mockResolvedValue([]) },
+      product: { update: productUpdate },
+      purchaseBatchItem: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: batchItemCreate,
+      },
+      processEvent: { create: jest.fn().mockResolvedValue({ id: BigInt(1) }) },
+    };
+
+    const prisma: any = { $transaction: jest.fn((fn: any) => fn(tx)) };
+    const svc = new WorkflowService(prisma, { log: jest.fn() } as any);
+    const buyer: AuthUser = { id: 'u-buy', email: 'buy@t.local', fullName: 'Satın Alma', permissions: ['batch.assign'] };
+
+    const res = await svc.resolveExtraUnit(buyer, ctx, 'batch-1', 'unit-extra-1', {
+      action: 'INCLUDE_IN_WAYBILL',
+      costPrice: 899,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(batchItemCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          variantId: 'var-real',
+          needsProductCard: false,
+          resolutionNote: '+1 Fazlalık (İrsaliyeye Eklendi)',
+        }),
+      }),
+    );
+    expect(productUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'prod-temp' },
+        data: expect.objectContaining({ name: 'Anker Soundcore R50i Siyah', needsEnrichment: false }),
+      }),
+    );
+    // unit_identity_guard tetikleyicisine dokunulmamalı (variantId güncellenmemeli) ve receiptKind EXTRA korunmalı
+    expect(unitUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ receiptKind: 'EXTRA', purchaseBatchItemId: 'pbi-extra-1' }),
+      }),
+    );
+    expect(unitUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.not.objectContaining({ variantId: expect.anything() }),
       }),
     );
   });

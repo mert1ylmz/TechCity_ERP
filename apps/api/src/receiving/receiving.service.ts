@@ -13,7 +13,7 @@ export class ReceivingService {
   async listUnits(q: ListUnitsQueryDto) {
     const search = q.search?.trim();
     const where: Prisma.UnitWhereInput = {
-      ...(q.status && { status: q.status }),
+      status: q.status ? q.status : { not: 'CANCELLED' },
       ...(q.purchaseBatchId && { purchaseBatchId: q.purchaseBatchId }),
       ...(q.locationId && { locationId: q.locationId }),
       ...(!q.locationId && q.warehouseId && { location: { warehouseId: q.warehouseId } }),
@@ -73,7 +73,7 @@ export class ReceivingService {
       include: {
         variant: {
           include: {
-            product: { select: { name: true } },
+            product: { select: { name: true, model: true, brand: { select: { name: true } } } },
             barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
             equivalenceGroup: { select: { altCode: true, status: true } },
           },
@@ -83,13 +83,20 @@ export class ReceivingService {
     });
     if (units.length === 0) throw new NotFoundException('Etiket basılacak cihaz bulunamadı');
 
-    return units.map((u) => ({
-      barcodeCode: u.originalBarcodeCode ?? u.barcodeCode ?? u.variant.barcodes[0]?.code ?? u.variant.sku,
-      productName: u.variant.product.name,
-      erpSerial: u.erpSerial.trim(),
-      grade: u.qcGrade ?? undefined,
-      altCode: u.variant.equivalenceGroup?.status === 'ACTIVE' ? u.variant.equivalenceGroup.altCode : undefined,
-    }));
+    return units.map((u) => {
+      const attrs = (u.variant.attributes ?? {}) as Record<string, unknown>;
+      const colorRaw = attrs['Renk'] ?? attrs['Color'] ?? attrs['renk'] ?? attrs['color'];
+      return {
+        barcodeCode: u.originalBarcodeCode ?? u.barcodeCode ?? u.variant.barcodes[0]?.code ?? u.variant.sku,
+        productName: u.variant.product.name,
+        brandName: u.variant.product.brand?.name ?? undefined,
+        model: u.variant.product.model ?? undefined,
+        color: typeof colorRaw === 'string' && colorRaw.trim() ? colorRaw.trim() : undefined,
+        erpSerial: u.erpSerial.trim(),
+        grade: u.qcGrade ?? undefined,
+        altCode: u.variant.equivalenceGroup?.status === 'ACTIVE' ? u.variant.equivalenceGroup.altCode : undefined,
+      };
+    });
   }
 
   async getSerialSequence() {

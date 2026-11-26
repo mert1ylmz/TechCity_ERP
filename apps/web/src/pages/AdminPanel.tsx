@@ -1105,9 +1105,20 @@ function AuditLogsTab() {
             {logsQ.data?.items.map((log) => {
               const meta = getActionMeta(log.action, log.entityType, log.newValue);
               const hasDiff = Boolean(log.oldValue || log.newValue);
+              const isCritical =
+                meta.badge === 'ARCHIVED' ||
+                /^(DELETE_|PURGE_|CANCEL_|EQUIVALENCE_DELETE|LOGIN_FAILED)/.test(log.action) ||
+                log.action.includes('REJECT');
 
               return (
-                <tr key={log.id}>
+                <tr
+                  key={log.id}
+                  style={
+                    isCritical
+                      ? { background: 'rgba(220, 38, 38, 0.08)', boxShadow: 'inset 3px 0 0 #dc2626' }
+                      : undefined
+                  }
+                >
                   <td>
                     <div style={{ fontWeight: 600, fontSize: 12.5 }}>
                       {new Date(log.at).toLocaleDateString('tr-TR')}

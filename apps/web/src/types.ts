@@ -91,7 +91,7 @@ export const BATCH_ITEM_RESOLUTION_TR: Record<string, string> = {
 
 export const UNIT_RECEIPT_KIND_TR: Record<string, string> = {
   PLANNED: 'Planlanan',
-  EXTRA: 'Fazlalık (+)',
+  EXTRA: 'Fazlalık (+1)',
   SUBSTITUTE: 'İkame (Muadil)',
 };
 
@@ -357,6 +357,9 @@ export interface Product {
   intelReviewPending?: boolean;
   intelReviewedAt?: string | null;
   intelReviewedByName?: string | null;
+  pixaReviewPending?: boolean;
+  pixaReviewedAt?: string | null;
+  pixaReviewedByName?: string | null;
   enrichmentStatus: string;
   version: number;
   createdAt: string;

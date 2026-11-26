@@ -3,27 +3,8 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
+import { playScanBeep as playBeep } from '../utils/scanSound';
 import { PersonRef, UNIT_RECEIPT_KIND_TR, UNIT_STATUS_TR } from '../types';
-
-function playBeep(ok: boolean) {
-  try {
-    const AudioCtx =
-      window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = ok ? 'sine' : 'square';
-    osc.frequency.value = ok ? 1200 : 320;
-    gain.gain.value = 0.08;
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + (ok ? 0.08 : 0.18));
-  } catch {
-    // sessiz geç
-  }
-}
 
 interface GoodsTripSummary {
   id: string;

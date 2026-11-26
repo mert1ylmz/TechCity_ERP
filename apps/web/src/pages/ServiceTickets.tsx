@@ -21,12 +21,14 @@ interface ServiceTicketRow {
   brandName?: string;
   modelName?: string;
   barcodeCode?: string;
+  warrantyNumber?: string | null;
   createdAt: string;
   closedAt: string | null;
   unit: {
     id: string;
     erpSerial: string;
     barcodeCode: string | null;
+    warrantyNumber?: string | null;
     qcGrade?: string | null;
     variant: {
       sku: string;
@@ -40,6 +42,7 @@ interface ServiceShelfUnit {
   id: string;
   erpSerial: string;
   manufacturerSerial: string | null;
+  warrantyNumber?: string | null;
   barcodeCode: string;
   qcGrade: string | null;
   conditionTag: string | null;
@@ -724,7 +727,14 @@ export function ServiceTickets() {
                       <td><strong>{u.brand}</strong></td>
                       <td><strong>{u.model}</strong></td>
                       <td><span className="code-pill">{u.erpSerial}</span></td>
-                      <td className="muted">{u.manufacturerSerial || '—'}</td>
+                      <td className="muted">
+                        <div>{u.manufacturerSerial || '—'}</div>
+                        {u.warrantyNumber && (
+                          <div style={{ fontSize: 11, color: '#1d4ed8', fontWeight: 700, marginTop: 2 }}>
+                            🛡️ Garanti: {u.warrantyNumber}
+                          </div>
+                        )}
+                      </td>
                       <td><span className="code-pill">{u.barcodeCode}</span></td>
                       <td style={{ fontSize: 13, color: '#b91c1c', fontWeight: 500 }}>
                         {u.serviceTicket?.issueDescription || u.qcNotes || 'Arıza bildirimi'}
@@ -913,6 +923,11 @@ export function ServiceTickets() {
                       <td><span className="code-pill">{t.unit.erpSerial.trim()}</span></td>
                       <td>
                         <strong>{t.unit.variant.product.name}</strong>
+                        {(t.warrantyNumber ?? t.unit.warrantyNumber) && (
+                          <div style={{ fontSize: 11.5, color: '#1d4ed8', fontWeight: 700, marginTop: 2 }}>
+                            🛡️ Garanti No: {t.warrantyNumber ?? t.unit.warrantyNumber}
+                          </div>
+                        )}
                       </td>
                       <td><span className="code-pill">{bc}</span></td>
                       <td><strong>{t.externalVendor || 'Yetkili Servis'}</strong></td>
@@ -1084,6 +1099,11 @@ export function ServiceTickets() {
                       <td><span className="code-pill">{t.unit.erpSerial.trim()}</span></td>
                       <td>
                         <Link to={`/urunler/${t.unit.variant.product.id}`}>{t.unit.variant.product.name}</Link>
+                        {(t.warrantyNumber ?? t.unit.warrantyNumber) && (
+                          <div style={{ fontSize: 11.5, color: '#1d4ed8', fontWeight: 700, marginTop: 2 }}>
+                            🛡️ Garanti No: {t.warrantyNumber ?? t.unit.warrantyNumber}
+                          </div>
+                        )}
                       </td>
                       <td><span className="code-pill">{bc}</span></td>
                       <td style={{ fontSize: 13 }}>{t.issueDescription}</td>

@@ -1,0 +1,1 @@
+ALTER TABLE "Unit" ADD COLUMN IF NOT EXISTS "warrantyNumber" VARCHAR(120);

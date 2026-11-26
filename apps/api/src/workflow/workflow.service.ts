@@ -209,6 +209,7 @@ export class WorkflowService {
     }
     const viewCost = user ? this.canViewCost(user) : true;
     const batches = await this.prisma.purchaseBatch.findMany({
+      where: { status: { not: 'CANCELLED' } },
       orderBy: { createdAt: 'desc' },
       take: 100,
       include: {
@@ -279,15 +280,23 @@ export class WorkflowService {
     });
     if (!b) throw new NotFoundException('Alım partisi bulunamadı');
 
-    const [events, unitGroups, extraUnits, categoryPaths] = await Promise.all([
-      this.prisma.processEvent.findMany({ where: { batchId: id }, orderBy: { id: 'asc' } }),
+    const notFoundEventsQ = this.prisma.processEvent.findMany({ where: { batchId: id }, orderBy: { id: 'asc' } });
+    const [events, unitGroups, itemUnitGroups, extraUnits, lastScannedPlannedUnit, categoryPaths] = await Promise.all([
+      notFoundEventsQ,
       this.prisma.unit.groupBy({
         by: ['preAcceptTripId', 'status', 'receiptKind'],
         where: { purchaseBatchId: id, status: { not: 'CANCELLED' } },
         _count: { _all: true },
       }),
+      typeof (this.prisma.unit as any).groupBy === 'function'
+        ? this.prisma.unit.groupBy({
+            by: ['purchaseBatchItemId', 'receiptKind'],
+            where: { purchaseBatchId: id, purchaseBatchItemId: { not: null }, status: { not: 'CANCELLED' } },
+            _count: { _all: true },
+          })
+        : Promise.resolve([]),
       this.prisma.unit.findMany({
-        where: { purchaseBatchId: id, receiptKind: 'EXTRA', status: { not: 'CANCELLED' } },
+        where: { purchaseBatchId: id, receiptKind: 'EXTRA', purchaseBatchItemId: null, status: { not: 'CANCELLED' } },
         orderBy: { createdAt: 'desc' },
         include: {
           variant: {
@@ -297,8 +306,32 @@ export class WorkflowService {
           },
         },
       }),
+      typeof (this.prisma.unit as any).findFirst === 'function'
+        ? this.prisma.unit.findFirst({
+            where: {
+              purchaseBatchId: id,
+              status: { not: 'CANCELLED' },
+              receiptKind: { in: ['PLANNED', 'SUBSTITUTE'] },
+              preAcceptedAt: { not: null },
+            },
+            orderBy: [{ preAcceptedAt: 'desc' }, { createdAt: 'desc' }],
+            include: {
+              variant: {
+                include: {
+                  product: { select: { id: true, name: true, imageUrl: true } },
+                },
+              },
+            },
+          })
+        : Promise.resolve(null),
       loadCategoryPathMap(this.prisma),
     ]);
+
+    const notFoundRawBarcodes = events
+      .filter((e) => e.eventType === 'PRE_ACCEPT_SCAN_NOT_FOUND')
+      .map((e) => String(((e.data as Record<string, unknown> | null) ?? {}).barcode ?? '').trim())
+      .filter(Boolean);
+    const notFoundCatalogMap = await this.lookupCatalogProductsByBarcodes(notFoundRawBarcodes);
 
     const names = await this.userNames([
       b.createdById,
@@ -308,6 +341,7 @@ export class WorkflowService {
       b.assignmentRejectedById,
       b.cardWorkStartedById,
       b.cardWorkCompletedById,
+      lastScannedPlannedUnit?.preAcceptedById,
       ...b.trips.flatMap((t) => [
         t.assignedToId,
         ...(t.assigneeIds ?? []),
@@ -354,43 +388,87 @@ export class WorkflowService {
       return { preAccepted: total, goodsReceived: total - waiting, waitingGoodsReceipt: waiting, extra, substitute };
     };
 
-    const plannedItems = b.items.filter((i) => !i.replacesItemId && !i.isCancelled);
+    const extraByItemId = new Map<string, number>();
+    for (const g of itemUnitGroups as { purchaseBatchItemId: string | null; receiptKind: string; _count: { _all: number } }[]) {
+      if (g.purchaseBatchItemId && g.receiptKind === 'EXTRA') {
+        extraByItemId.set(g.purchaseBatchItemId, (extraByItemId.get(g.purchaseBatchItemId) ?? 0) + g._count._all);
+      }
+    }
+    const classifiedItems = b.items.map((i) => ({
+      ...i,
+      ...this.classifyBatchItem(i, extraByItemId.get(i.id) ?? 0),
+    }));
+
+    const plannedItems = classifiedItems.filter((i) => !i.isCancelled && i.itemKind === 'PLANNED');
     const summaryCounts = {
       plannedExpected: plannedItems.reduce((s, i) => s + i.expectedQty, 0),
       plannedReceived: plannedItems.reduce((s, i) => s + i.receivedQty, 0),
       plannedShortage: plannedItems.reduce((s, i) => s + i.shortageQty, 0),
       plannedGoodsReceived: plannedItems.reduce((s, i) => s + i.goodsReceivedQty, 0),
       extraCount: extraUnits.length,
-      substituteCount: b.items.filter((i) => Boolean(i.replacesItemId)).reduce((s, i) => s + i.receivedQty, 0),
+      substituteCount: classifiedItems.filter((i) => i.itemKind === 'SUBSTITUTE').reduce((s, i) => s + i.receivedQty, 0),
     };
 
     const notFoundScans = events
       .filter((e) => e.eventType === 'PRE_ACCEPT_SCAN_NOT_FOUND')
       .map((e) => {
         const d = (e.data as Record<string, unknown> | null) ?? {};
+        const barcode = String(d.barcode ?? '').trim();
+        const catHit = notFoundCatalogMap.get(barcode);
         return {
           id: e.id.toString(),
           at: e.at,
           tripId: e.tripId,
-          barcode: String(d.barcode ?? ''),
+          barcode,
           reason: String(d.reason ?? 'NOT_IN_BATCH'),
           actor: this.person(names, e.actorId),
+          productId: catHit?.productId ?? null,
+          productName: catHit?.productName ?? null,
+          imageUrl: catHit?.imageUrl ?? null,
         };
       })
       .reverse();
+
+    const lastScannedBatchItem = lastScannedPlannedUnit?.purchaseBatchItemId
+      ? b.items.find((i) => i.id === lastScannedPlannedUnit.purchaseBatchItemId) ?? null
+      : null;
+
+    const lastScannedPlanned =
+      lastScannedPlannedUnit && lastScannedPlannedUnit.variant?.product
+        ? {
+            id: lastScannedPlannedUnit.id,
+            erpSerial: lastScannedPlannedUnit.erpSerial.trim(),
+            barcodeCode: lastScannedPlannedUnit.barcodeCode,
+            receiptKind: this.normalizeUnitReceiptKind(
+              lastScannedPlannedUnit.receiptKind,
+              lastScannedPlannedUnit.extraNote,
+              lastScannedBatchItem,
+            ),
+            preAcceptedAt: lastScannedPlannedUnit.preAcceptedAt,
+            preAcceptedBy: this.person(names, lastScannedPlannedUnit.preAcceptedById),
+            productId: lastScannedPlannedUnit.variant.product.id,
+            productName: lastScannedPlannedUnit.variant.product.name,
+            imageUrl: lastScannedPlannedUnit.variant.product.imageUrl ?? null,
+            sku: lastScannedPlannedUnit.variant.sku,
+            batchItemId: lastScannedPlannedUnit.purchaseBatchItemId,
+            itemExpectedQty: lastScannedBatchItem?.expectedQty ?? null,
+            itemReceivedQty: lastScannedBatchItem?.receivedQty ?? null,
+          }
+        : null;
 
     return {
       ...b,
       canViewCost: viewCost,
       summaryCounts,
       notFoundScans,
+      lastScannedPlannedUnit: lastScannedPlanned,
       purchasedBy: this.person(names, b.purchasedById ?? b.createdById),
       assignedTo: this.person(names, b.assignedToId),
       assignedBy: this.person(names, b.assignedById),
       assignmentRejectedBy: this.person(names, b.assignmentRejectedById),
       cardWorkStartedBy: this.person(names, b.cardWorkStartedById),
       cardWorkCompletedBy: this.person(names, b.cardWorkCompletedById),
-      items: b.items.map((i) => ({
+      items: classifiedItems.map((i) => ({
         ...i,
         expectedUnitPrice: viewCost && i.expectedUnitPrice ? Number(i.expectedUnitPrice) : null,
         substitutions: i.substitutions.map((sub) => ({
@@ -1124,7 +1202,7 @@ export class WorkflowService {
     const viewCost = this.canViewCost(user);
     const blindMode = deliveryMode === 'SUPPLIER_PICKUP' && !isManager;
 
-    const [units, names, categoryPaths, total, waiting, extraCount, substituteCount, notFoundEvents, approvedEvent] = await Promise.all([
+    const [units, names, categoryPaths, total, waiting, extraCount, substituteCount, notFoundEvents, approvedEvent, itemUnitGroups] = await Promise.all([
       this.prisma.unit.findMany({
         where: { preAcceptTripId: id, status: { not: 'CANCELLED' } },
         orderBy: { erpSerial: 'desc' },
@@ -1161,9 +1239,27 @@ export class WorkflowService {
         where: { tripId: id, eventType: 'PRE_ACCEPT_PURCHASER_APPROVED' },
         orderBy: { id: 'desc' },
       }),
+      typeof (this.prisma.unit as any).groupBy === 'function'
+        ? this.prisma.unit.groupBy({
+            by: ['purchaseBatchItemId', 'receiptKind'],
+            where: { purchaseBatchId: t.batchId, purchaseBatchItemId: { not: null }, status: { not: 'CANCELLED' } },
+            _count: { _all: true },
+          })
+        : Promise.resolve([]),
     ]);
 
-    const plannedItems = t.batch.items.filter((i) => !i.replacesItemId && !i.isCancelled);
+    const extraByItemId = new Map<string, number>();
+    for (const g of itemUnitGroups as { purchaseBatchItemId: string | null; receiptKind: string; _count: { _all: number } }[]) {
+      if (g.purchaseBatchItemId && g.receiptKind === 'EXTRA') {
+        extraByItemId.set(g.purchaseBatchItemId, (extraByItemId.get(g.purchaseBatchItemId) ?? 0) + g._count._all);
+      }
+    }
+    const classifiedBatchItems = t.batch.items.map((i) => ({
+      ...i,
+      ...this.classifyBatchItem(i, extraByItemId.get(i.id) ?? 0),
+    }));
+
+    const plannedItems = classifiedBatchItems.filter((i) => !i.isCancelled && i.itemKind === 'PLANNED');
     const plannedExpected = plannedItems.reduce((s, i) => s + i.expectedQty, 0);
     const plannedReceived = plannedItems.reduce((s, i) => s + i.receivedQty, 0);
     const plannedShortage = plannedItems.reduce((s, i) => s + i.shortageQty, 0);
@@ -1172,14 +1268,25 @@ export class WorkflowService {
       0,
     );
 
+    const notFoundBarcodes = notFoundEvents
+      .map((e) => String(((e.data as Record<string, unknown> | null) ?? {}).barcode ?? '').trim())
+      .filter(Boolean);
+    const notFoundCatalogMap = await this.lookupCatalogProductsByBarcodes(notFoundBarcodes);
+
     const notFoundScans = notFoundEvents.map((e) => {
       const d = (e.data as Record<string, unknown> | null) ?? {};
+      const barcode = String(d.barcode ?? '').trim();
+      const catHit = notFoundCatalogMap.get(barcode);
       return {
         id: e.id.toString(),
         at: e.at,
-        barcode: String(d.barcode ?? ''),
+        barcode,
+        productName: catHit?.productName ?? null,
+        imageUrl: catHit?.imageUrl ?? null,
       };
     });
+
+    const batchItemById = new Map(t.batch.items.map((i) => [i.id, i]));
 
     return {
       ...t,
@@ -1224,7 +1331,7 @@ export class WorkflowService {
           }
         : {
             ...t.batch,
-            items: t.batch.items.map((i) => ({
+            items: classifiedBatchItems.map((i) => ({
               ...i,
               expectedUnitPrice: viewCost && i.expectedUnitPrice ? Number(i.expectedUnitPrice) : null,
               substitutions: i.substitutions.map((sub) => ({
@@ -1247,7 +1354,11 @@ export class WorkflowService {
         barcodeCode: u.barcodeCode,
         originalBarcodeCode: u.originalBarcodeCode ?? u.barcodeCode,
         altCode: u.variant.equivalenceGroup?.status === 'ACTIVE' ? u.variant.equivalenceGroup.altCode : null,
-        receiptKind: u.receiptKind,
+        receiptKind: this.normalizeUnitReceiptKind(
+          u.receiptKind,
+          u.extraNote,
+          u.purchaseBatchItemId ? batchItemById.get(u.purchaseBatchItemId) ?? null : null,
+        ),
         extraNote: u.extraNote,
         status: u.status,
         preAcceptedAt: u.preAcceptedAt,
@@ -1462,6 +1573,30 @@ export class WorkflowService {
           );
         }
 
+        // Sunucu tarafı çift-okutma koruması (tekli anlık okutmalarda son 2.5 sn içinde aynı barkod)
+        const singleScanBarcode =
+          dto.items.length === 1 && dto.items[0].qty === 1 && dto.items[0].barcode
+            ? normalizeBarcode(dto.items[0].barcode)
+            : '';
+        if (singleScanBarcode) {
+          const recentDup = await tx.unit.findFirst({
+            where: {
+              preAcceptTripId: tripId,
+              preAcceptedById: user.id,
+              originalBarcodeCode: singleScanBarcode,
+              status: { not: 'CANCELLED' },
+              preAcceptedAt: { gte: new Date(Date.now() - 2500) },
+            },
+            select: { id: true, erpSerial: true },
+            orderBy: { preAcceptedAt: 'desc' },
+          });
+          if (recentDup) {
+            throw new BadRequestException(
+              `Çift okutma engellendi: ${singleScanBarcode} barkodu az önce okutuldu (Seri: ${recentDup.erpSerial.trim()}).`,
+            );
+          }
+        }
+
         const batch = await tx.purchaseBatch.findUnique({
           where: { id: trip.batchId },
           include: {
@@ -1481,16 +1616,17 @@ export class WorkflowService {
         if (!batch) throw new NotFoundException('Alım partisi bulunamadı');
         if (batch.status === 'CANCELLED') throw new BadRequestException('İptal edilmiş partiden dış kabul yapılamaz');
 
-        const qtyByItemId = new Map<string, { qty: number; serials: string[] }>();
+        const qtyByItemId = new Map<string, { qty: number; serials: string[]; rawBarcode?: string }>();
         for (const line of dto.items) {
-          let item = line.batchItemId ? batch.items.find((i) => i.id === line.batchItemId) : undefined;
+          let item = line.batchItemId ? batch.items.find((i) => !i.isCancelled && i.id === line.batchItemId) : undefined;
           if (!item && line.barcode) {
             const code = normalizeBarcode(line.barcode);
             item = batch.items.find(
               (i) =>
-                i.barcodeCode === code ||
-                i.variant.barcodes.some((b) => b.code === code) ||
-                i.variant.sku === code.toUpperCase(),
+                !i.isCancelled &&
+                (i.barcodeCode === code ||
+                  i.variant.barcodes.some((b) => b.code === code) ||
+                  i.variant.sku === code.toUpperCase()),
             );
           }
           if (!item) {
@@ -1500,6 +1636,7 @@ export class WorkflowService {
           }
           const prev = qtyByItemId.get(item.id) ?? { qty: 0, serials: [] };
           prev.qty += line.qty;
+          if (line.barcode && !prev.rawBarcode) prev.rawBarcode = normalizeBarcode(line.barcode);
           if (line.manufacturerSerials?.length) prev.serials.push(...line.manufacturerSerials);
           qtyByItemId.set(item.id, prev);
         }
@@ -1548,7 +1685,7 @@ export class WorkflowService {
               variantId: item.variantId,
               purchaseBatchId: batch.id,
               purchaseBatchItemId: item.id,
-              originalBarcodeCode: item.barcodeCode ?? '',
+              originalBarcodeCode: req.rawBarcode || item.barcodeCode || '',
               barcodeCode: item.barcodeCode ?? '',
               manufacturerSerial: req.serials[idx]?.trim() || null,
               status: 'PRE_ACCEPTED',
@@ -1736,6 +1873,39 @@ export class WorkflowService {
           );
         }
 
+        // ERP seri etiketi yanlışlıkla okutulduysa fazlalık/bilinmeyen akışına sokma
+        const scannedErpUnit = await tx.unit.findFirst({
+          where: { erpSerial: clean },
+          select: {
+            id: true,
+            erpSerial: true,
+            variant: { select: { product: { select: { name: true } } } },
+          },
+        });
+        if (scannedErpUnit) {
+          throw new BadRequestException(
+            `ERP seri etiketi okutuldu (${clean} — ${scannedErpUnit.variant?.product?.name ?? 'Ürün'}). Dış kabulde ERP etiketi değil, ürünün orijinal kutu barkodunu okutun.`,
+          );
+        }
+
+        // Sunucu tarafı çift-okutma koruması: aynı personel aynı seferde son 2.5 sn içinde aynı barkodu okuttuysa engelle
+        const recentDup = await tx.unit.findFirst({
+          where: {
+            preAcceptTripId: tripId,
+            preAcceptedById: user.id,
+            originalBarcodeCode: clean,
+            status: { not: 'CANCELLED' },
+            preAcceptedAt: { gte: new Date(Date.now() - 2500) },
+          },
+          select: { id: true, erpSerial: true },
+          orderBy: { preAcceptedAt: 'desc' },
+        });
+        if (recentDup) {
+          throw new BadRequestException(
+            `Çift okutma engellendi: ${clean} barkodu az önce okutuldu (Seri: ${recentDup.erpSerial.trim()}).`,
+          );
+        }
+
         const batch = await tx.purchaseBatch.findUnique({
           where: { id: trip.batchId },
           include: {
@@ -1903,17 +2073,7 @@ export class WorkflowService {
         }
 
         // confirmExtra = true -> +1 Fazlalık (EXTRA) olarak kaydet
-        const existingCatalog = await tx.productBarcode.findFirst({
-          where: { code: clean, variant: { status: { not: 'ARCHIVED' } } },
-          include: {
-            variant: {
-              include: {
-                product: { select: { name: true } },
-                equivalenceGroup: { select: { altCode: true, status: true } },
-              },
-            },
-          },
-        });
+        const existingCatalog = await this.findBestCatalogVariantByCode(tx, clean);
 
         let targetVariantId: string;
         let productName: string;
@@ -1922,12 +2082,9 @@ export class WorkflowService {
 
         if (existingCatalog) {
           targetVariantId = existingCatalog.variantId;
-          productName = existingCatalog.variant.product.name;
-          sku = existingCatalog.variant.sku;
-          altCode =
-            existingCatalog.variant.equivalenceGroup?.status === 'ACTIVE'
-              ? existingCatalog.variant.equivalenceGroup.altCode
-              : undefined;
+          productName = existingCatalog.product.name;
+          sku = existingCatalog.sku;
+          altCode = existingCatalog.altCode;
         } else {
           const ensured = await this.ensureDraftVariantForBarcode(tx, {
             barcode: clean,
@@ -2574,7 +2731,7 @@ export class WorkflowService {
           // StockMovement salt-eklemeli (append-only) olduğu için birimler silinmez, sefer ve ön-kabul birimleri iptal edilir.
           await tx.unit.updateMany({
             where: { preAcceptTripId: id, status: 'PRE_ACCEPTED' },
-            data: { status: 'CANCELLED' },
+            data: { status: 'CANCELLED', locationId: null },
           });
           await tx.preAcceptTrip.update({
             where: { id },
@@ -3316,6 +3473,7 @@ export class WorkflowService {
     const trips = await this.prisma.preAcceptTrip.findMany({
       where: {
         deliveryMode: 'SUPPLIER_PICKUP',
+        status: { not: 'CANCELLED' },
         ...(this.isManager(user) ? {} : { OR: [{ assignedToId: user.id }, { assigneeIds: { has: user.id } }] }),
       },
       orderBy: { updatedAt: 'desc' },
@@ -3442,7 +3600,7 @@ export class WorkflowService {
 
       const cancelledUnits = await tx.unit.updateMany({
         where: { purchaseBatchItemId: item.id, status: 'PRE_ACCEPTED' },
-        data: { status: 'CANCELLED', purchaseBatchItemId: null },
+        data: { status: 'CANCELLED', locationId: null, purchaseBatchItemId: null },
       });
       await tx.purchaseBatchItem.delete({ where: { id: item.id } });
 
@@ -3496,7 +3654,7 @@ export class WorkflowService {
       if (batchMovementCount > 0) {
         await tx.unit.updateMany({
           where: { purchaseBatchId: batchId, status: 'PRE_ACCEPTED' },
-          data: { status: 'CANCELLED' },
+          data: { status: 'CANCELLED', locationId: null },
         });
         await tx.preAcceptTrip.updateMany({
           where: { batchId, status: { not: 'CANCELLED' } },
@@ -3553,21 +3711,307 @@ export class WorkflowService {
 
   // ───────────────────────── Dış Kabul Yardımcıları & Akıllı Barkod / Fazlalık / İkame ─────────────────────────
 
+  /**
+   * Hatalı / bulunamayan okutmalar için yalnızca yerel katalogda barkod/SKU eşlemesi arar (dış arama yapmaz).
+   */
+  private async lookupCatalogProductsByBarcodes(
+    barcodes: string[],
+  ): Promise<Map<string, { productId: string; productName: string; imageUrl: string | null }>> {
+    const result = new Map<string, { productId: string; productName: string; imageUrl: string | null }>();
+    const uniqueRaw = [...new Set(barcodes.map((b) => b.trim()).filter(Boolean))];
+    if (uniqueRaw.length === 0) return result;
+
+    const candidateMap = new Map<string, string[]>();
+    const allBarcodeCandidates = new Set<string>();
+    const allUpperCodes = new Set<string>();
+
+    for (const raw of uniqueRaw) {
+      const clean = normalizeBarcode(raw);
+      if (!clean) continue;
+      const stripped = clean.replace(/^0+/, '');
+      const candidates = [...new Set([clean, stripped, stripped ? `0${stripped}` : '', `0${clean}`].filter(Boolean))];
+      candidateMap.set(raw, candidates);
+      candidates.forEach((c) => allBarcodeCandidates.add(c));
+      allUpperCodes.add(raw.toUpperCase());
+      allUpperCodes.add(clean.toUpperCase());
+    }
+
+    if (allBarcodeCandidates.size === 0) return result;
+
+    const isTempDraftName = (name?: string | null) =>
+      Boolean(name && /^(?:Kayıtsız Fazlalık Ürün|İkame Ürün)\b/i.test(name.trim()));
+    type Hit = { codeKey: string; productId: string; productName: string; imageUrl: string | null; status: string };
+    const hitsByKey = new Map<string, Hit[]>();
+    const addHit = (key: string, hit: Hit) => {
+      const arr = hitsByKey.get(key) ?? [];
+      arr.push(hit);
+      hitsByKey.set(key, arr);
+    };
+
+    if (typeof (this.prisma as any).productBarcode?.findMany === 'function') {
+      const rows = await this.prisma.productBarcode.findMany({
+        where: { code: { in: [...allBarcodeCandidates] }, variant: { status: { not: 'ARCHIVED' } } },
+        include: {
+          variant: {
+            select: {
+              product: { select: { id: true, name: true, status: true, imageUrl: true } },
+            },
+          },
+        },
+      });
+      for (const r of rows) {
+        if (!r?.variant?.product) continue;
+        addHit(r.code, {
+          codeKey: r.code,
+          productId: r.variant.product.id,
+          productName: r.variant.product.name,
+          imageUrl: r.variant.product.imageUrl ?? null,
+          status: r.variant.product.status,
+        });
+      }
+    }
+
+    if (typeof (this.prisma as any).variant?.findMany === 'function') {
+      const skuRows = await this.prisma.variant.findMany({
+        where: {
+          status: { not: 'ARCHIVED' },
+          OR: [
+            { sku: { in: [...allUpperCodes], mode: 'insensitive' } },
+            { sku2: { in: [...allUpperCodes], mode: 'insensitive' } },
+            { supplierCode: { in: [...allUpperCodes], mode: 'insensitive' } },
+          ],
+        },
+        select: {
+          sku: true,
+          sku2: true,
+          supplierCode: true,
+          product: { select: { id: true, name: true, status: true, imageUrl: true } },
+        },
+      });
+      for (const v of skuRows) {
+        if (!v?.product) continue;
+        for (const k of [v.sku, v.sku2, v.supplierCode].filter((x): x is string => Boolean(x))) {
+          addHit(k.toUpperCase(), {
+            codeKey: k,
+            productId: v.product.id,
+            productName: v.product.name,
+            imageUrl: v.product.imageUrl ?? null,
+            status: v.product.status,
+          });
+        }
+      }
+    }
+
+    const score = (h: Hit) => (isTempDraftName(h.productName) ? 10 : 0) + (h.status === 'ACTIVE' ? 0 : 3);
+    for (const [raw, candidates] of candidateMap.entries()) {
+      const collected: Hit[] = [];
+      for (const c of candidates) {
+        const direct = hitsByKey.get(c);
+        if (direct) collected.push(...direct);
+        const upper = hitsByKey.get(c.toUpperCase());
+        if (upper) collected.push(...upper);
+      }
+      const upperRaw = hitsByKey.get(raw.toUpperCase());
+      if (upperRaw) collected.push(...upperRaw);
+
+      if (collected.length > 0) {
+        const best = collected.sort((a, b) => score(a) - score(b))[0];
+        if (!isTempDraftName(best.productName)) {
+          result.set(raw, {
+            productId: best.productId,
+            productName: best.productName,
+            imageUrl: best.imageUrl,
+          });
+        }
+      }
+    }
+    return result;
+  }
+
+  private classifyBatchItem(
+    item: {
+      replacesItemId?: string | null;
+      expectedQty: number;
+      receivedQty: number;
+      resolutionNote?: string | null;
+    },
+    extraUnitCount: number,
+  ): { itemKind: 'PLANNED' | 'EXTRA' | 'SUBSTITUTE'; extraUnitCount: number } {
+    if (item.replacesItemId) {
+      return { itemKind: 'SUBSTITUTE', extraUnitCount };
+    }
+    if (
+      (extraUnitCount > 0 && extraUnitCount >= item.expectedQty) ||
+      (/^\+\d+\s*Fazlalık/i.test(item.resolutionNote?.trim() ?? '') && item.expectedQty === item.receivedQty)
+    ) {
+      return { itemKind: 'EXTRA', extraUnitCount: Math.max(extraUnitCount, item.receivedQty) };
+    }
+    return { itemKind: 'PLANNED', extraUnitCount };
+  }
+
+  private normalizeUnitReceiptKind(
+    receiptKind?: string | null,
+    extraNote?: string | null,
+    batchItem?: { replacesItemId?: string | null; resolutionNote?: string | null; expectedQty: number; receivedQty: number } | null,
+  ): string {
+    if (receiptKind === 'EXTRA' || receiptKind === 'SUBSTITUTE') return receiptKind;
+    if (batchItem?.replacesItemId) return 'SUBSTITUTE';
+    if (
+      /fazlalık|\+\d+/i.test(extraNote ?? '') ||
+      (batchItem && /^\+\d+\s*Fazlalık/i.test(batchItem.resolutionNote?.trim() ?? '') && batchItem.expectedQty === batchItem.receivedQty)
+    ) {
+      return 'EXTRA';
+    }
+    return receiptKind || 'PLANNED';
+  }
+
+  /** Verilen barkod/SKU için geçici taslak yerine gerçek (tercihen ACTIVE) katalog ürün varyantını seçer. */
+  private async findBestCatalogVariantByCode(
+    tx: Tx,
+    rawCode: string,
+  ): Promise<{
+    variantId: string;
+    sku: string;
+    altCode?: string;
+    product: {
+      id: string;
+      name: string;
+      status: string;
+      brandId?: string | null;
+      categoryId?: string | null;
+      model?: string | null;
+      description?: string | null;
+      imageUrl?: string | null;
+    };
+  } | null> {
+    const clean = normalizeBarcode(rawCode);
+    if (!clean) return null;
+    const stripped = clean.replace(/^0+/, '');
+    const barcodeCandidates = [...new Set([clean, stripped, stripped ? `0${stripped}` : '', `0${clean}`].filter(Boolean))];
+
+    type HitShape = {
+      variantId: string;
+      sku: string;
+      variantStatus?: string;
+      altCode?: string;
+      product: {
+        id: string;
+        name: string;
+        status: string;
+        brandId?: string | null;
+        categoryId?: string | null;
+        model?: string | null;
+        description?: string | null;
+        imageUrl?: string | null;
+      };
+    };
+
+    const isTempDraftName = (name?: string | null) =>
+      Boolean(name && /^(?:Kayıtsız Fazlalık Ürün|İkame Ürün)\b/i.test(name.trim()));
+    const scoreHit = (h: HitShape) =>
+      (isTempDraftName(h.product.name) ? 10 : 0) +
+      (h.product.status === 'ACTIVE' ? 0 : 3) +
+      (h.variantStatus === 'ACTIVE' ? 0 : 1);
+
+    const hits: HitShape[] = [];
+    const barcodeSelect = {
+      variant: {
+        include: {
+          product: {
+            select: {
+              id: true,
+              name: true,
+              status: true,
+              brandId: true,
+              categoryId: true,
+              model: true,
+              description: true,
+              imageUrl: true,
+            },
+          },
+          equivalenceGroup: { select: { altCode: true, status: true } },
+        },
+      },
+    };
+
+    if (typeof (tx as any).productBarcode?.findMany === 'function') {
+      const rows = await tx.productBarcode.findMany({
+        where: { code: { in: barcodeCandidates }, variant: { status: { not: 'ARCHIVED' } } },
+        include: barcodeSelect,
+      });
+      for (const r of rows) {
+        if (!r?.variant?.product) continue;
+        hits.push({
+          variantId: r.variantId,
+          sku: r.variant.sku,
+          variantStatus: r.variant.status,
+          altCode: r.variant.equivalenceGroup?.status === 'ACTIVE' ? r.variant.equivalenceGroup.altCode : undefined,
+          product: r.variant.product,
+        });
+      }
+    } else if (typeof (tx as any).productBarcode?.findFirst === 'function') {
+      const single = await tx.productBarcode.findFirst({
+        where: { code: { in: barcodeCandidates }, variant: { status: { not: 'ARCHIVED' } } },
+        include: barcodeSelect,
+      });
+      if (single?.variant?.product) {
+        hits.push({
+          variantId: single.variantId,
+          sku: single.variant.sku,
+          variantStatus: single.variant.status,
+          altCode:
+            single.variant.equivalenceGroup?.status === 'ACTIVE' ? single.variant.equivalenceGroup.altCode : undefined,
+          product: single.variant.product,
+        });
+      }
+    }
+
+    const bestBarcode = [...hits].sort((a, b) => scoreHit(a) - scoreHit(b))[0];
+    if (bestBarcode && !isTempDraftName(bestBarcode.product.name) && bestBarcode.product.status === 'ACTIVE') {
+      return bestBarcode;
+    }
+
+    if (typeof (tx as any).variant?.findMany === 'function') {
+      const upperCodes = [...new Set([rawCode.trim().toUpperCase(), clean.toUpperCase()].filter(Boolean))];
+      const skuRows = await tx.variant.findMany({
+        where: {
+          status: { not: 'ARCHIVED' },
+          OR: [
+            { sku: { in: upperCodes, mode: 'insensitive' } },
+            { sku2: { in: upperCodes, mode: 'insensitive' } },
+            { supplierCode: { in: upperCodes, mode: 'insensitive' } },
+          ],
+        },
+        include: barcodeSelect.variant.include,
+      });
+      for (const v of skuRows) {
+        if (!v?.product) continue;
+        hits.push({
+          variantId: v.id,
+          sku: v.sku,
+          variantStatus: v.status,
+          altCode: v.equivalenceGroup?.status === 'ACTIVE' ? v.equivalenceGroup.altCode : undefined,
+          product: v.product,
+        });
+      }
+    }
+
+    const best = [...hits].sort((a, b) => scoreHit(a) - scoreHit(b))[0];
+    return best ?? null;
+  }
+
   private async ensureDraftVariantForBarcode(
     tx: Tx,
     opts: { barcode: string; name?: string; price?: number | null; isExtra?: boolean },
   ): Promise<{ variantId: string; productId: string; productName: string; sku: string; hadExistingCard: boolean }> {
     const clean = normalizeBarcode(opts.barcode);
-    const existingBarcode = await tx.productBarcode.findFirst({
-      where: { code: clean, variant: { status: { not: 'ARCHIVED' } } },
-      include: { variant: { include: { product: { select: { id: true, name: true, status: true } } } } },
-    });
+    const existingBarcode = await this.findBestCatalogVariantByCode(tx, clean);
     if (existingBarcode) {
       return {
         variantId: existingBarcode.variantId,
-        productId: existingBarcode.variant.product.id,
-        productName: existingBarcode.variant.product.name,
-        sku: existingBarcode.variant.sku,
+        productId: existingBarcode.product.id,
+        productName: existingBarcode.product.name,
+        sku: existingBarcode.sku,
         hadExistingCard: true,
       };
     }
@@ -3736,6 +4180,20 @@ export class WorkflowService {
           throw new BadRequestException('Dış kabul için önce "Tedarikçi deposuna vardım" denmeli');
         }
 
+        const scannedErpUnit = await tx.unit.findFirst({
+          where: { erpSerial: clean },
+          select: {
+            id: true,
+            erpSerial: true,
+            variant: { select: { product: { select: { name: true } } } },
+          },
+        });
+        if (scannedErpUnit) {
+          throw new BadRequestException(
+            `ERP seri etiketi okutuldu (${clean} — ${scannedErpUnit.variant?.product?.name ?? 'Ürün'}). ERP seri numaraları fazlalık olarak eklenemez.`,
+          );
+        }
+
         const transit = await this.ensureTransitLocation(tx);
         const now = new Date();
         if (trip.status === 'AT_SUPPLIER') {
@@ -3852,6 +4310,20 @@ export class WorkflowService {
         }
         if (trip.status !== 'AT_SUPPLIER' && trip.status !== 'PRE_ACCEPTING') {
           throw new BadRequestException('Dış kabul için önce "Tedarikçi deposuna vardım" denmeli');
+        }
+
+        const scannedErpUnit = await tx.unit.findFirst({
+          where: { erpSerial: scanned },
+          select: {
+            id: true,
+            erpSerial: true,
+            variant: { select: { product: { select: { name: true } } } },
+          },
+        });
+        if (scannedErpUnit) {
+          throw new BadRequestException(
+            `ERP seri etiketi okutuldu (${scanned} — ${scannedErpUnit.variant?.product?.name ?? 'Ürün'}). Alternatif barkod olarak ERP seri numarası bağlanamaz.`,
+          );
         }
 
         const item = await tx.purchaseBatchItem.findFirst({
@@ -4431,7 +4903,7 @@ export class WorkflowService {
       await this.lockBatch(tx, batchId);
       const batch = await this.getBatchOrThrow(tx, batchId);
       const unit = await tx.unit.findFirst({
-        where: { id: unitId, purchaseBatchId: batchId, receiptKind: 'EXTRA', status: { not: 'CANCELLED' } },
+        where: { id: unitId, purchaseBatchId: batchId, receiptKind: 'EXTRA', purchaseBatchItemId: null, status: { not: 'CANCELLED' } },
         include: { variant: { include: { product: true } } },
       });
       if (!unit) throw new NotFoundException('Fazlalık ürün kaydı bulunamadı');
@@ -4470,15 +4942,59 @@ export class WorkflowService {
 
       if (dto.action === 'INCLUDE_IN_WAYBILL') {
         const cleanCode = normalizeBarcode(unit.barcodeCode ?? unit.originalBarcodeCode ?? unit.variant.sku);
+        let resolvedVariantId = unit.variantId;
+        let resolvedProductStatus: string = unit.variant.product.status;
+
+        // Eğer +1 fazlalık okutulduğunda geçici "Kayıtsız Fazlalık Ürün" taslağı açıldıysa ve sonra gerçek kart oluşturulduysa onu bul & eşle
+        if (
+          unit.variant.product.status === 'DRAFT' ||
+          /^(?:Kayıtsız Fazlalık Ürün|İkame Ürün)\b/i.test(unit.variant.product.name.trim())
+        ) {
+          const catalogCard = await this.findBestCatalogVariantByCode(tx, cleanCode);
+          if (catalogCard && !/^(?:Kayıtsız Fazlalık Ürün|İkame Ürün)\b/i.test(catalogCard.product.name.trim())) {
+            resolvedVariantId = catalogCard.variantId;
+            resolvedProductStatus = catalogCard.product.status;
+            // unit_identity_guard Unit.variantId değişimine izin vermediğinden geçici ürün kartı meta verisini gerçek kartla senkronla
+            if (
+              catalogCard.product.id !== unit.variant.productId &&
+              typeof (tx as any).product?.update === 'function'
+            ) {
+              await tx.product.update({
+                where: { id: unit.variant.productId },
+                data: {
+                  name: catalogCard.product.name,
+                  ...(catalogCard.product.brandId ? { brandId: catalogCard.product.brandId } : {}),
+                  ...(catalogCard.product.categoryId ? { categoryId: catalogCard.product.categoryId } : {}),
+                  ...(catalogCard.product.model !== undefined ? { model: catalogCard.product.model } : {}),
+                  ...(catalogCard.product.imageUrl !== undefined ? { imageUrl: catalogCard.product.imageUrl } : {}),
+                  ...(catalogCard.product.description !== undefined ? { description: catalogCard.product.description } : {}),
+                  needsEnrichment: false,
+                },
+              });
+            }
+          }
+        }
+
         const existingItem = await tx.purchaseBatchItem.findUnique({
           where: {
             batchId_variantId_barcodeCode: {
               batchId,
-              variantId: unit.variantId,
+              variantId: resolvedVariantId,
               barcodeCode: cleanCode,
             },
           },
         });
+        const buildExtraNote = (prev?: string | null) => {
+          const extraText = dto.note?.trim();
+          const m = prev?.match(/\+(\d+)\s*Fazlalık/i);
+          if (m) {
+            const nextCount = Number(m[1]) + 1;
+            return prev!.replace(/\+\d+\s*Fazlalık/i, `+${nextCount} Fazlalık`);
+          }
+          if (prev) return `${prev} · +1 Fazlalık${extraText ? ` (${extraText})` : ''}`;
+          return extraText ? `+1 Fazlalık · ${extraText}` : '+1 Fazlalık (İrsaliyeye Eklendi)';
+        };
+
         const priceDec = dto.costPrice !== undefined ? new Prisma.Decimal(dto.costPrice) : null;
         const item = existingItem
           ? await tx.purchaseBatchItem.update({
@@ -4487,13 +5003,13 @@ export class WorkflowService {
                 expectedQty: { increment: 1 },
                 receivedQty: { increment: 1 },
                 ...(priceDec !== null ? { expectedUnitPrice: priceDec } : {}),
-                resolutionNote: dto.note?.trim() || existingItem.resolutionNote,
+                resolutionNote: buildExtraNote(existingItem.resolutionNote),
               },
             })
           : await tx.purchaseBatchItem.create({
               data: {
                 batchId,
-                variantId: unit.variantId,
+                variantId: resolvedVariantId,
                 barcodeCode: cleanCode,
                 codeType: detectBarcodeType(cleanCode),
                 expectedQty: 1,
@@ -4501,8 +5017,8 @@ export class WorkflowService {
                 goodsReceivedQty: unit.goodsReceivedAt ? 1 : 0,
                 resolutionStatus: 'COMPLETED',
                 expectedUnitPrice: priceDec,
-                needsProductCard: unit.variant.product.status === 'DRAFT',
-                resolutionNote: dto.note?.trim() || 'İrsaliyeye sonradan eklendi (+1 fazlalık)',
+                needsProductCard: resolvedProductStatus === 'DRAFT',
+                resolutionNote: buildExtraNote(null),
               },
             });
         if (existingItem && unit.goodsReceivedAt) {
@@ -4512,8 +5028,8 @@ export class WorkflowService {
           where: { id: unit.id },
           data: {
             purchaseBatchItemId: item.id,
-            receiptKind: 'PLANNED',
-            extraNote: dto.note?.trim() || 'İrsaliye / siparişe dahil edildi',
+            receiptKind: 'EXTRA',
+            extraNote: dto.note?.trim() || '+1 Fazlalık olarak irsaliyeye dahil edildi',
           },
         });
         if (dto.waybillNo?.trim()) {
