@@ -629,17 +629,13 @@ export function MyTasks({ me: propMe }: { me?: Me }) {
                   </button>
                 )}
 
-                {needsAccept && (
+                {needsAccept && t.type !== 'GOODS_RECEIPT' && (
                   <button
                     className="primary"
                     disabled={busyId === t.id}
                     onClick={() => acceptQuick(t)}
                   >
-                    {busyId === t.id
-                      ? 'İşleniyor…'
-                      : t.type === 'GOODS_RECEIPT'
-                        ? 'Teslimatı Aldım'
-                        : 'Görevi Kabul Et'}
+                    {busyId === t.id ? 'İşleniyor…' : 'Görevi Kabul Et'}
                   </button>
                 )}
                 {t.metadata?.canReject && (

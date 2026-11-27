@@ -624,10 +624,24 @@ describe('WorkflowService — Kör Dış Kabul, Maliyet Yetkisi & Doğrudan İç
     expect((found as any).createdUnit.erpSerial).toBe('1000000001');
     expect(tx.purchaseBatchItem.update).toHaveBeenCalledTimes(1);
 
-    // 2. Yanlış / tanımsız barkod -> NOT_FOUND, unit oluşturulmaz, uyarı loglanır
+    // 2. Yanlış / tanımsız barkod -> ilk denemede NOT_FOUND + savedToNotFound: false (hemen kenara eklenmez)
     const notFound = await svc.blindScan(disUser, ctx, 'trip-1', { barcode: '999000111' });
     expect(notFound.outcome).toBe('NOT_FOUND');
+    expect((notFound as any).savedToNotFound).toBe(false);
     expect(tx.unit.createManyAndReturn).toHaveBeenCalledTimes(1);
+    expect(tx.processEvent.create).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ eventType: 'PRE_ACCEPT_SCAN_NOT_FOUND' }),
+      }),
+    );
+
+    // 2b. Kullanıcı barkodun doğru olduğunu onaylarsa (confirmNotFound: true) -> kenara ayrılanlara kaydedilir
+    const confirmedNotFound = await svc.blindScan(disUser, ctx, 'trip-1', {
+      barcode: '999000111',
+      confirmNotFound: true,
+    });
+    expect(confirmedNotFound.outcome).toBe('NOT_FOUND');
+    expect((confirmedNotFound as any).savedToNotFound).toBe(true);
     expect(tx.processEvent.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({ eventType: 'PRE_ACCEPT_SCAN_NOT_FOUND' }),
@@ -869,6 +883,108 @@ describe('WorkflowService — Kör Dış Kabul, Maliyet Yetkisi & Doğrudan İç
     expect(unitUpdate).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.not.objectContaining({ variantId: expect.anything() }),
+      }),
+    );
+  });
+
+  it('preAccept ilk ürün okutmasında EN_ROUTE seferin arrivedAtSupplierAt zamanını damgalar', async () => {
+    const preAcceptTripUpdate = jest.fn().mockResolvedValue({});
+    const tx: any = {
+      preAcceptTrip: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'trip-1',
+          batchId: 'batch-1',
+          status: 'EN_ROUTE',
+          assignedToId: 'user-omer',
+          assigneeIds: ['user-omer'],
+          handedOverToId: null,
+          receiverIds: [],
+          arrivedAtSupplierAt: null,
+          preAcceptStartedAt: null,
+        }),
+        update: preAcceptTripUpdate,
+      },
+      $queryRaw: jest.fn().mockResolvedValue([]),
+      $executeRaw: jest.fn().mockResolvedValue(1),
+      $executeRawUnsafe: jest.fn(),
+      $queryRawUnsafe: jest.fn().mockResolvedValue([{ seq: 1 }]),
+      warehouse: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'wh-t' }),
+        upsert: jest.fn().mockResolvedValue({ id: 'wh-t' }),
+      },
+      unit: {
+        count: jest.fn().mockResolvedValue(0),
+        findFirst: jest.fn().mockResolvedValue(null),
+        createManyAndReturn: jest.fn().mockResolvedValue([
+          {
+            id: 'unit-1',
+            erpSerial: 'TC000001',
+            barcodeCode: '8690001234567',
+            status: 'PRE_ACCEPTED',
+            createdAt: new Date(),
+          },
+        ]),
+      },
+      location: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'loc-transit', code: 'TRANSIT', type: 'TRANSIT' }),
+        upsert: jest.fn().mockResolvedValue({ id: 'loc-transit', code: 'TRANSIT', type: 'TRANSIT' }),
+      },
+      purchaseBatch: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'batch-1',
+          status: 'OPEN',
+          stage: 'PRE_ACCEPT',
+          items: [
+            {
+              id: 'pbi-1',
+              variantId: 'var-1',
+              barcodeCode: '8690001234567',
+              expectedQty: 5,
+              receivedQty: 0,
+              shortageQty: 0,
+              isCancelled: false,
+              replacesItemId: null,
+              variant: {
+                id: 'var-1',
+                sku: 'SKU-1',
+                product: { id: 'prod-1', name: 'Test Ürün', imageUrl: null },
+                barcodes: [{ code: '8690001234567' }],
+                equivalenceGroup: null,
+              },
+            },
+          ],
+        }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      purchaseBatchItem: {
+        update: jest.fn().mockResolvedValue({}),
+      },
+      stockMovement: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      processEvent: { create: jest.fn().mockResolvedValue({ id: BigInt(1) }) },
+    };
+
+    const prisma: any = { $transaction: jest.fn((fn: any) => fn(tx)) };
+    const svc = new WorkflowService(prisma, { log: jest.fn() } as any);
+    const staff: AuthUser = {
+      id: 'user-omer',
+      email: 'omer@t.local',
+      fullName: 'Ömer',
+      permissions: ['preaccept.write'],
+    };
+
+    const res = await svc.preAccept(staff, { userId: staff.id }, 'trip-1', {
+      items: [{ batchItemId: 'pbi-1', qty: 1, barcode: '8690001234567' }],
+    });
+
+    expect(res.createdCount).toBe(1);
+    expect(preAcceptTripUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'trip-1' },
+        data: expect.objectContaining({
+          status: 'PRE_ACCEPTING',
+          arrivedAtSupplierAt: expect.any(Date),
+          preAcceptStartedAt: expect.any(Date),
+        }),
       }),
     );
   });

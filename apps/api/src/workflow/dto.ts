@@ -160,6 +160,10 @@ export class CreateDirectReceiptDto {
 export class BlindScanDto {
   @IsString() @MinLength(2) @MaxLength(120) barcode: string;
   @IsOptional() @IsBoolean() confirmExtra?: boolean;
+  @IsOptional() @IsBoolean() confirmNotFound?: boolean;
+  @IsOptional() @IsString() @MaxLength(120) correctedFromBarcode?: string;
+  @IsOptional() @IsString() @MaxLength(60) wrongBarcodeType?: string;
+  @IsOptional() @IsString() @MaxLength(500) correctionReason?: string;
 }
 
 export class UpdateBatchWaybillDto {
@@ -189,5 +193,19 @@ export class ApproveBatchSubstitutionDto {
 
 export class BindBatchItemBarcodeDto {
   @IsString() @MinLength(2) @MaxLength(120) barcode: string;
+  @IsOptional() @IsString() @MaxLength(500) note?: string;
+}
+
+export class AddManualBatchItemDto {
+  @IsString() @MinLength(2) @MaxLength(120) barcode: string;
+  @IsOptional() @IsUUID() tripId?: string;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) qty?: number;
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(0) costPrice?: number;
+  @IsOptional() @IsString() @MaxLength(500) note?: string;
+}
+
+export class AssignOverageSubstituteDto {
+  @IsUUID() targetItemId: string;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) qty?: number;
   @IsOptional() @IsString() @MaxLength(500) note?: string;
 }

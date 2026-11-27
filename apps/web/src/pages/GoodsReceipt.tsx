@@ -47,9 +47,12 @@ interface TripDetail {
     altCode?: string;
     receiptKind?: string;
     extraNote?: string | null;
+    isBarcodeCorrected?: boolean;
+    barcodeCorrectionNote?: string | null;
     status: string;
     preAcceptedAt: string | null;
     goodsReceivedAt: string | null;
+    goodsReceivedByName?: string | null;
     productId?: string;
     productName: string;
     sku: string;
@@ -95,12 +98,28 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [printLabels, setPrintLabels] = useState<PrintableLabel[] | null>(null);
+  const [selectedReceiverIds, setSelectedReceiverIds] = useState<string[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
   const lastScanGuardRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
+
+  const meQ = useQuery({
+    queryKey: ['me'],
+    queryFn: () => api<{ permissions: string[] }>('/auth/me'),
+  });
+  const canManageWarehouse = Boolean(
+    meQ.data?.permissions.includes('warehouse.manage') || meQ.data?.permissions.includes('user.manage'),
+  );
+
+  const receiversQ = useQuery({
+    queryKey: ['staff-goods-receipt-receivers'],
+    queryFn: () => api<{ id: string; fullName: string; roles: string[] }[]>('/workflow/staff?permission=goods_receipt.receivers'),
+    enabled: canManageWarehouse,
+  });
 
   const listQ = useQuery({
     queryKey: ['goods-receipt-trips'],
     queryFn: () => api<GoodsTripSummary[]>('/workflow/trips/goods-receipt'),
+    refetchInterval: 3000,
   });
 
   const activeId = tripId ?? '';
@@ -108,6 +127,11 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
     queryKey: ['trip', activeId],
     queryFn: () => api<TripDetail>(`/workflow/trips/${activeId}`),
     enabled: Boolean(activeId),
+    refetchInterval: (query) => {
+      const st = query.state.data?.status;
+      if (!activeId || st === 'COMPLETED' || st === 'CANCELLED') return false;
+      return 2000;
+    },
   });
 
   useEffect(() => {
@@ -125,8 +149,26 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
     setCompletionNote('');
   }, [activeId]);
 
+  useEffect(() => {
+    const ids = tripQ.data?.receivers?.map((r) => r.id) ?? (tripQ.data?.handedOverTo ? [tripQ.data.handedOverTo.id] : []);
+    setSelectedReceiverIds(ids);
+  }, [tripQ.data?.id, tripQ.data?.receivers, tripQ.data?.handedOverTo]);
+
+  useEffect(() => {
+    if (!activeId) return;
+    const es = new EventSource(`/api/workflow/trips/${activeId}/events`);
+    es.onmessage = () => {
+      qc.invalidateQueries({ queryKey: ['trip', activeId] });
+      qc.invalidateQueries({ queryKey: ['goods-receipt-trips'] });
+    };
+    return () => {
+      es.close();
+    };
+  }, [activeId, qc]);
+
   const trip = tripQ.data;
-  const canScan = trip?.status === 'RECEIVING';
+  const canScan = trip?.status === 'HANDED_OVER' || trip?.status === 'RECEIVING';
+  const isSystemAdmin = Boolean(meQ.data?.permissions.includes('user.manage'));
 
   const refreshAll = () => {
     qc.invalidateQueries({ queryKey: ['goods-receipt-trips'] });
@@ -139,15 +181,28 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
 
   const acceptDelivery = async () => {
     if (!trip) return;
+    let exceptionNote: string | undefined;
+    if (waitingUnits.length > 0) {
+      if (!isSystemAdmin) {
+        setError('Tüm ürünler tam okutulmadan Teslimatı Aldım onayı verilemez.');
+        return;
+      }
+      const note = window.prompt(
+        `Henüz okutulmamış ${waitingUnits.length} ürün var. İstisnai Sistem Yöneticisi onayı için açıklama girin:`,
+        '',
+      );
+      if (note === null || !note.trim()) return;
+      exceptionNote = note.trim();
+    }
     setBusy(true);
     setError('');
     setSuccess('');
     try {
       await api(`/workflow/trips/${trip.id}/transition`, {
         method: 'POST',
-        body: JSON.stringify({ action: 'RECEIVER_ACCEPT' }),
+        body: JSON.stringify({ action: 'RECEIVER_ACCEPT', ...(exceptionNote ? { note: exceptionNote } : {}) }),
       });
-      setSuccess('Teslimat onaylandı. Şimdi ürünlerin 10 haneli ERP seri numaralarını okutarak İç Kabul Deposuna alabilirsiniz.');
+      setSuccess('Teslimat onaylandı.');
       refreshAll();
       setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 100);
     } catch (err) {
@@ -239,7 +294,7 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
       }
       const kindTag =
         res.unit.receiptKind === 'EXTRA'
-          ? ' [FAZLALIK +]'
+          ? ' [MANUEL OLARAK EKLENDİ]'
           : res.unit.receiptKind === 'SUBSTITUTE'
             ? ' [İKAME / MUADİL]'
             : '';
@@ -467,9 +522,20 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
                     🖨️ Tüm Etiketleri Yazdır ({trip.units.length})
                   </button>
                 )}
-                {trip.status === 'HANDED_OVER' && (
-                  <button className="primary" disabled={busy} onClick={acceptDelivery}>
-                    Teslimatı Aldım (Onayla)
+                {trip.status === 'HANDED_OVER' && canManageWarehouse && (
+                  <button
+                    className="primary"
+                    disabled={busy || (waitingUnits.length > 0 && !isSystemAdmin)}
+                    title={
+                      waitingUnits.length > 0 && !isSystemAdmin
+                        ? 'Tüm ürünler okutulmadan teslimat onaylanamaz'
+                        : undefined
+                    }
+                    onClick={acceptDelivery}
+                  >
+                    {waitingUnits.length > 0 && isSystemAdmin
+                      ? 'Teslimatı Aldım (Yönetici İstisna Onayı)'
+                      : 'Teslimatı Aldım (Onayla)'}
                   </button>
                 )}
               </div>
@@ -498,6 +564,73 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
                   </div>
                 </div>
               </div>
+              {canManageWarehouse && (receiversQ.data?.length ?? 0) > 0 && (
+                <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 6 }}>
+                    İç Kabul Görevlileri (Birden fazla kişi aynı anda kontrol edebilir — Satın Alma atanamaz):
+                  </div>
+                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                    {receiversQ.data?.map((u) => {
+                      const checked = selectedReceiverIds.includes(u.id);
+                      return (
+                        <label
+                          key={u.id}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            fontSize: 12.5,
+                            padding: '4px 8px',
+                            borderRadius: 6,
+                            border: '1px solid var(--border)',
+                            background: checked ? '#eff6ff' : 'var(--surface)',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              setSelectedReceiverIds((prev) =>
+                                e.target.checked ? [...prev, u.id] : prev.filter((id) => id !== u.id),
+                              );
+                            }}
+                          />
+                          <span>{u.fullName}</span>
+                          {u.roles.length > 0 && (
+                            <span className="muted" style={{ fontSize: 11 }}>({u.roles.join(', ')})</span>
+                          )}
+                        </label>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      className="sm primary"
+                      disabled={busy || selectedReceiverIds.length === 0}
+                      onClick={async () => {
+                        setBusy(true);
+                        setError('');
+                        setSuccess('');
+                        try {
+                          await api(`/workflow/trips/${trip.id}/receivers`, {
+                            method: 'POST',
+                            body: JSON.stringify({ receiverIds: selectedReceiverIds }),
+                          });
+                          setSuccess('İç kabul görevlileri güncellendi.');
+                          qc.invalidateQueries({ queryKey: ['trip', activeId] });
+                          qc.invalidateQueries({ queryKey: ['goods-receipt-trips'] });
+                        } catch (err) {
+                          setError((err as Error).message);
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      Görevlileri Kaydet
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
@@ -627,20 +760,29 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
                   Dış kabulde seri verilen ancak henüz İç Kabulde okutulmayan cihazlar
                 </span>
               </div>
+              <div style={{ maxHeight: 360, overflowY: 'auto', overflowX: 'auto' }}>
               <table>
                 <thead>
                   <tr>
-                    <th>ERP Seri No</th>
-                    <th>Tür</th>
-                    <th>Ürün</th>
-                    <th>Barkod</th>
-                    <th>Dış Kabul Zamanı</th>
-                    {canScan && <th>Simülasyon</th>}
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>ERP Seri No</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Tür</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Barkod</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Dış Kabul Zamanı</th>
+                    {canScan && <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Simülasyon</th>}
                   </tr>
                 </thead>
                 <tbody>
-                  {waitingUnits.map((u) => (
-                    <tr key={u.id}>
+                  {waitingUnits.map((u) => {
+                    const rowBg = u.isBarcodeCorrected
+                      ? '#f3e8ff'
+                      : u.receiptKind === 'SUBSTITUTE'
+                        ? '#eff6ff'
+                        : u.receiptKind === 'EXTRA'
+                          ? '#fffbeb'
+                          : undefined;
+                    return (
+                    <tr key={u.id} style={rowBg ? { background: rowBg } : undefined}>
                       <td><span className="code-pill">{u.erpSerial}</span></td>
                       <td>
                         <span
@@ -649,15 +791,33 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
                             u.receiptKind === 'EXTRA'
                               ? { background: '#fef3c7', color: '#92400e' }
                               : u.receiptKind === 'SUBSTITUTE'
-                                ? { background: '#dbeafe', color: '#1e40af' }
+                                ? { background: '#dbeafe', color: '#1e40af', fontWeight: 700 }
                                 : undefined
                           }
                         >
                           {UNIT_RECEIPT_KIND_TR[u.receiptKind ?? 'PLANNED'] ?? 'Planlanan'}
                         </span>
+                        {u.isBarcodeCorrected && (
+                          <div style={{ marginTop: 3 }}>
+                            <span className="badge" style={{ background: '#ede9fe', color: '#6d28d9', fontSize: 10.5, fontWeight: 700 }}>
+                              ⚠️ Yeniden Okutuldu
+                            </span>
+                          </div>
+                        )}
                       </td>
                       <td>
                         {u.productId ? <Link to={`/urunler/${u.productId}`}>{u.productName}</Link> : u.productName}
+                        {u.isBarcodeCorrected && (
+                          <div style={{ fontSize: 11.5, color: '#6d28d9', fontWeight: 600, marginTop: 2 }}>
+                            ⚠️ Dış kabulde yanlış barkod düzeltilip yeniden okutuldu — kontrol ediniz.
+                            {u.barcodeCorrectionNote ? ` (${u.barcodeCorrectionNote})` : ''}
+                          </div>
+                        )}
+                        {u.receiptKind === 'SUBSTITUTE' && (
+                          <div style={{ fontSize: 11.5, color: '#1d4ed8', fontWeight: 600, marginTop: 2 }}>
+                            ⚠️ İkame ürün — kontrol ediniz.
+                          </div>
+                        )}
                         {u.extraNote && <div className="muted" style={{ fontSize: 11.5 }}>{u.extraNote}</div>}
                       </td>
                       <td><span className="code-pill">{u.barcodeCode ?? u.sku}</span></td>
@@ -670,9 +830,11 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
                         </td>
                       )}
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
+              </div>
             </div>
           )}
 
@@ -681,20 +843,30 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
               <div className="card-header">
                 <h2>İç Kabul Deposuna Alınanlar ({receivedUnits.length})</h2>
               </div>
+              <div style={{ maxHeight: 360, overflowY: 'auto', overflowX: 'auto' }}>
               <table>
                 <thead>
                   <tr>
-                    <th>ERP Seri No</th>
-                    <th>Tür</th>
-                    <th>Ürün</th>
-                    <th>Barkod</th>
-                    <th>Durum</th>
-                    <th>İç Kabul Zamanı</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>ERP Seri No</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Tür</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Barkod</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Durum</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Okutan</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>İç Kabul Zamanı</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {receivedUnits.slice(0, 50).map((u) => (
-                    <tr key={u.id}>
+                  {receivedUnits.slice(0, 50).map((u) => {
+                    const rowBg = u.isBarcodeCorrected
+                      ? '#f3e8ff'
+                      : u.receiptKind === 'SUBSTITUTE'
+                        ? '#eff6ff'
+                        : u.receiptKind === 'EXTRA'
+                          ? '#fffbeb'
+                          : undefined;
+                    return (
+                    <tr key={u.id} style={rowBg ? { background: rowBg } : undefined}>
                       <td><span className="code-pill">{u.erpSerial}</span></td>
                       <td>
                         <span
@@ -703,24 +875,44 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
                             u.receiptKind === 'EXTRA'
                               ? { background: '#fef3c7', color: '#92400e' }
                               : u.receiptKind === 'SUBSTITUTE'
-                                ? { background: '#dbeafe', color: '#1e40af' }
+                                ? { background: '#dbeafe', color: '#1e40af', fontWeight: 700 }
                                 : undefined
                           }
                         >
                           {UNIT_RECEIPT_KIND_TR[u.receiptKind ?? 'PLANNED'] ?? 'Planlanan'}
                         </span>
+                        {u.isBarcodeCorrected && (
+                          <div style={{ marginTop: 3 }}>
+                            <span className="badge" style={{ background: '#ede9fe', color: '#6d28d9', fontSize: 10.5, fontWeight: 700 }}>
+                              ⚠️ Yeniden Okutuldu
+                            </span>
+                          </div>
+                        )}
                       </td>
                       <td>
                         {u.productId ? <Link to={`/urunler/${u.productId}`}>{u.productName}</Link> : u.productName}
+                        {u.isBarcodeCorrected && (
+                          <div style={{ fontSize: 11.5, color: '#6d28d9', fontWeight: 600, marginTop: 2 }}>
+                            ⚠️ Dış kabulde yeniden okutulan ürün
+                          </div>
+                        )}
+                        {u.receiptKind === 'SUBSTITUTE' && (
+                          <div style={{ fontSize: 11.5, color: '#1d4ed8', fontWeight: 600, marginTop: 2 }}>
+                            ⚠️ İkame ürün
+                          </div>
+                        )}
                         {u.extraNote && <div className="muted" style={{ fontSize: 11.5 }}>{u.extraNote}</div>}
                       </td>
                       <td><span className="code-pill">{u.barcodeCode ?? u.sku}</span></td>
                       <td><span className="badge ACTIVE">{UNIT_STATUS_TR[u.status] ?? u.status}</span></td>
+                      <td className="muted" style={{ fontSize: 12.5 }}>{u.goodsReceivedByName ?? '—'}</td>
                       <td className="muted" style={{ fontSize: 12.5 }}>{fmt(u.goodsReceivedAt)}</td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
+              </div>
             </div>
           )}
         </>

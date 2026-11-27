@@ -2,9 +2,16 @@ import { FormEvent, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import type { Me } from '../App';
+import {
+  SendToMarketplaceModal,
+  SendToMarketplaceVariantOption,
+} from '../components/SendToMarketplaceModal';
 
 type Channel = 'TRENDYOL' | 'HEPSIBURADA' | 'N11' | 'IDEFIX' | 'AMAZON';
-type TabKey = 'accounts' | 'listings' | 'mappings' | 'orders' | 'returns' | 'reports' | 'jobs' | 'logs';
+type TabKey = 'overview' | 'products' | 'orders' | 'returns' | 'settings';
+type ProductsSubTab = 'warehouse' | 'listings';
+type OrdersSubTab = 'list' | 'invoices' | 'profitability';
+type SettingsSubTab = 'accounts' | 'mappings' | 'advanced';
 type QcGrade = 'A' | 'B' | 'C' | 'D1' | 'D2' | 'D3';
 
 interface ProfitabilityRow {
@@ -237,7 +244,15 @@ interface MarketplaceOrderRow {
 interface CatalogProductSummary {
   id: string;
   name: string;
-  variants: Array<{ id: string; sku: string; name: string; salePrice?: string | number | null }>;
+  status?: string;
+  stock?: { physical: number; sellable: number; expected: number; total: number };
+  variants: Array<{
+    id: string;
+    sku: string;
+    name: string;
+    salePrice?: string | number | null;
+    barcodes?: Array<{ code: string; verified?: boolean }>;
+  }>;
 }
 
 interface EquivalenceGroupSummary {
@@ -304,7 +319,15 @@ export function MarketplacePanel({ me }: { me: Me }) {
   const canManage = me.permissions.includes('marketplace.manage') || me.permissions.includes('user.manage');
   const canFulfill = canManage || me.permissions.includes('marketplace.fulfill');
   const canDecideReturns = canManage || me.permissions.includes('marketplace.returns_decide');
-  const [tab, setTab] = useState<TabKey>('accounts');
+  const [tab, setTab] = useState<TabKey>('overview');
+  const [productsSubTab, setProductsSubTab] = useState<ProductsSubTab>('warehouse');
+  const [ordersSubTab, setOrdersSubTab] = useState<OrdersSubTab>('list');
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('accounts');
+  const [warehouseSearch, setWarehouseSearch] = useState('');
+  const [sendProductTarget, setSendProductTarget] = useState<{
+    productName: string;
+    variants: SendToMarketplaceVariantOption[];
+  } | null>(null);
   const [showGuide, setShowGuide] = useState(false);
   const [listingSearch, setListingSearch] = useState('');
   const [listingAccountFilter, setListingAccountFilter] = useState('');
@@ -411,13 +434,22 @@ export function MarketplacePanel({ me }: { me: Me }) {
   const listingsQ = useQuery({
     queryKey: ['mp-listings'],
     queryFn: () => api<MarketplaceListingRow[]>('/marketplace/listings'),
-    enabled: tab === 'listings',
+    enabled: tab === 'products' || tab === 'overview',
+  });
+
+  const warehouseProductsQ = useQuery({
+    queryKey: ['mp-warehouse-products', warehouseSearch],
+    queryFn: () =>
+      api<{ items?: CatalogProductSummary[] } | CatalogProductSummary[]>(
+        `/catalog/products?page=1${warehouseSearch.trim() ? `&search=${encodeURIComponent(warehouseSearch.trim())}` : ''}`,
+      ),
+    enabled: tab === 'products' && productsSubTab === 'warehouse',
   });
 
   const ordersQ = useQuery({
     queryKey: ['mp-orders'],
     queryFn: () => api<MarketplaceOrderRow[]>('/marketplace/orders'),
-    enabled: tab === 'orders',
+    enabled: tab === 'orders' && ordersSubTab === 'list',
   });
 
   const returnsQ = useQuery({
@@ -444,7 +476,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
       api<SyncJobRow[]>(
         `/marketplace/jobs${jobStatusFilter ? `?status=${encodeURIComponent(jobStatusFilter)}` : ''}`,
       ),
-    enabled: tab === 'jobs',
+    enabled: tab === 'settings' && settingsSubTab === 'advanced',
   });
 
   const logsQ = useQuery({
@@ -453,25 +485,25 @@ export function MarketplacePanel({ me }: { me: Me }) {
       api<ApiLogRow[]>(
         `/marketplace/logs${logChannelFilter ? `?channel=${encodeURIComponent(logChannelFilter)}` : ''}`,
       ),
-    enabled: tab === 'logs',
+    enabled: tab === 'settings' && settingsSubTab === 'advanced',
   });
 
   const profitabilityQ = useQuery({
     queryKey: ['mp-profitability'],
     queryFn: () => api<ProfitabilityRow[]>('/marketplace/reports/profitability'),
-    enabled: tab === 'reports',
+    enabled: tab === 'orders' && ordersSubTab === 'profitability',
   });
 
   const pendingInvoicesQ = useQuery({
     queryKey: ['mp-pending-invoices'],
     queryFn: () => api<PendingInvoiceOrderRow[]>('/marketplace/invoices/pending-shipments'),
-    enabled: tab === 'reports',
+    enabled: tab === 'overview' || (tab === 'orders' && ordersSubTab === 'invoices'),
   });
 
   const invoicesQ = useQuery({
     queryKey: ['mp-invoices'],
     queryFn: () => api<MarketplaceInvoiceRow[]>('/marketplace/invoices'),
-    enabled: tab === 'reports',
+    enabled: tab === 'orders' && ordersSubTab === 'invoices',
   });
 
   const previewProductsQ = useQuery({
@@ -495,13 +527,13 @@ export function MarketplacePanel({ me }: { me: Me }) {
   const erpCategoriesQ = useQuery({
     queryKey: ['mp-erp-categories'],
     queryFn: () => api<ErpCategoryRow[]>('/catalog/categories'),
-    enabled: tab === 'mappings',
+    enabled: tab === 'settings' && settingsSubTab === 'mappings',
   });
 
   const categoryMappingsQ = useQuery({
     queryKey: ['mp-category-mappings'],
     queryFn: () => api<CategoryMappingRow[]>('/marketplace/mappings/categories'),
-    enabled: tab === 'mappings',
+    enabled: tab === 'settings' && settingsSubTab === 'mappings',
   });
 
   const effectiveMapAccountId = mapAccountId || accountsQ.data?.[0]?.id || '';
@@ -514,7 +546,11 @@ export function MarketplacePanel({ me }: { me: Me }) {
           extCatQueryTrigger ? `?search=${encodeURIComponent(extCatQueryTrigger)}` : ''
         }`,
       ),
-    enabled: tab === 'mappings' && Boolean(effectiveMapAccountId) && Boolean(extCatQueryTrigger),
+    enabled:
+      tab === 'settings' &&
+      settingsSubTab === 'mappings' &&
+      Boolean(effectiveMapAccountId) &&
+      Boolean(extCatQueryTrigger),
   });
 
   const extAttrsQ = useQuery({
@@ -525,7 +561,11 @@ export function MarketplacePanel({ me }: { me: Me }) {
           selectedExtCat!.externalCategoryId,
         )}/attributes`,
       ),
-    enabled: tab === 'mappings' && Boolean(effectiveMapAccountId) && Boolean(selectedExtCat),
+    enabled:
+      tab === 'settings' &&
+      settingsSubTab === 'mappings' &&
+      Boolean(effectiveMapAccountId) &&
+      Boolean(selectedExtCat),
   });
 
   const publishValidationQ = useQuery({
@@ -1089,21 +1129,35 @@ export function MarketplacePanel({ me }: { me: Me }) {
 
   const dash = dashboardQ.data;
   const alertJobCount = (dash?.jobs.dlq ?? 0) + (dash?.jobs.failed ?? 0);
+  const pendingInvoiceCount = pendingInvoicesQ.data?.length ?? 0;
+
+  const warehouseRawList = Array.isArray(warehouseProductsQ.data)
+    ? warehouseProductsQ.data
+    : warehouseProductsQ.data?.items ?? [];
+  const sellableWarehouseProducts = warehouseRawList.filter((p) => (p.stock?.sellable ?? 0) > 0);
+  const listingsByVariantId = new Map<string, MarketplaceListingRow[]>();
+  for (const l of listingsQ.data ?? []) {
+    if (l.variant?.id) {
+      const arr = listingsByVariantId.get(l.variant.id) ?? [];
+      arr.push(l);
+      listingsByVariantId.set(l.variant.id, arr);
+    }
+  }
 
   return (
     <>
       <div className="page-header">
         <div>
-          <h1>Pazaryeri Entegrasyonu</h1>
+          <h1>Pazaryeri Yönetimi</h1>
           <p className="page-subtitle">
-            Tek merkezden şifreli mağaza yönetimi, QcGrade tabanlı stok/fiyat kontrolü, kategori eşleştirme, OMS seri rezervasyonu ve iade/DLQ takibi.
+            Depodaki satılabilir ürünlerinizi mağazalara açın; sipariş, kargo, fatura ve iadeleri tek yerden yönetin.
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button type="button" onClick={() => setShowGuide((v) => !v)}>
-            {showGuide ? 'Rehberi Gizle' : 'ℹ️ Nasıl Çalışır?'}
+            {showGuide ? 'Rehberi Gizle' : 'ℹ️ Süreç Nasıl İşler?'}
           </button>
-          {canManage && tab === 'accounts' && (
+          {canManage && tab === 'settings' && settingsSubTab === 'accounts' && (
             <button
               className="primary"
               onClick={() => {
@@ -1131,7 +1185,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
               + Yeni Mağaza Bağla
             </button>
           )}
-          {canManage && tab === 'listings' && (accountsQ.data?.length ?? 0) > 0 && (
+          {canManage && tab === 'products' && productsSubTab === 'listings' && (accountsQ.data?.length ?? 0) > 0 && (
             <button
               className="primary"
               onClick={() => {
@@ -1150,7 +1204,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                 });
               }}
             >
-              + Ürün Listele
+              + Manuel Listeleme Ekle
             </button>
           )}
           {canFulfill && tab === 'returns' && (accountsQ.data?.length ?? 0) > 0 && (
@@ -1183,47 +1237,31 @@ export function MarketplacePanel({ me }: { me: Me }) {
             </div>
             <div className="muted" style={{ fontSize: 11.5 }}>
               {dash.accounts.killSwitchOn > 0
-                ? `${dash.accounts.killSwitchOn} Kill Switch aktif`
-                : 'Tümü normal'}
+                ? `${dash.accounts.killSwitchOn} acil durdurma aktif`
+                : 'Tümü çalışıyor'}
             </div>
           </div>
           <div className="stat-box">
-            <div className="stat-label">Yayındaki Listeleme</div>
+            <div className="stat-label">Satışa Açık Ürün</div>
             <div className="stat-value">
               {dash.listings.enabled} / {dash.listings.total}
             </div>
             <div className="muted" style={{ fontSize: 11.5 }}>
-              {dash.listings.withErrors > 0 ? `${dash.listings.withErrors} hatalı` : 'Opt-in kontrollü'}
+              {dash.listings.withErrors > 0 ? `${dash.listings.withErrors} hatalı ilan` : 'Stok kontrollü'}
             </div>
           </div>
           <div className="stat-box">
-            <div className="stat-label">Bekleyen Sipariş (OMS)</div>
+            <div className="stat-label">Kargo Bekleyen Sipariş</div>
             <div className="stat-value">{dash.orders.pendingFulfillment}</div>
             <div className="muted" style={{ fontSize: 11.5 }}>
               Toplam {dash.orders.total} · {dash.orders.shipped} kargolandı
             </div>
           </div>
           <div className="stat-box">
-            <div className="stat-label">İadeler (Claim)</div>
+            <div className="stat-label">Karar Bekleyen İade</div>
             <div className="stat-value">{dash.returns.pendingDecision}</div>
             <div className="muted" style={{ fontSize: 11.5 }}>
-              Karar bekleyen · Toplam {dash.returns.total}
-            </div>
-          </div>
-          <div className="stat-box">
-            <div className="stat-label">Kuyruk / DLQ</div>
-            <div className="stat-value" style={{ color: alertJobCount > 0 ? 'var(--danger)' : undefined }}>
-              {alertJobCount}
-            </div>
-            <div className="muted" style={{ fontSize: 11.5 }}>
-              24s tamamlanan: {dash.jobs.completed24h}
-            </div>
-          </div>
-          <div className="stat-box">
-            <div className="stat-label">24s API Sağlığı</div>
-            <div className="stat-value">{dash.apiHealth24h.avgLatencyMs} ms</div>
-            <div className="muted" style={{ fontSize: 11.5 }}>
-              {dash.apiHealth24h.totalCalls} çağrı · {dash.apiHealth24h.errorCalls} hata
+              Toplam {dash.returns.total} iade kaydı
             </div>
           </div>
         </div>
@@ -1231,23 +1269,23 @@ export function MarketplacePanel({ me }: { me: Me }) {
 
       {showGuide && (
         <div className="mp-help-box">
-          <div style={{ fontWeight: 600, fontSize: 14 }}>Pazaryeri Entegrasyonu İşlev Rehberi</div>
+          <div style={{ fontWeight: 600, fontSize: 14 }}>3 Adımda Pazaryeri Süreci</div>
           <div className="mp-help-grid">
             <div className="mp-help-item">
-              <strong>1. Mağaza Hesapları</strong>
-              API anahtarları AES-256-GCM şifreli saklanır. "Bağlantıyı Test Et" ile canlı erişimi doğrulayın; "Mağazadan Eşleştir" ile pazaryerindeki mevcut ilanları barkod/SKU üzerinden ERP'ye bağlayın; "Acil Durdur" ile tüm stokları anında 0'a kilitleyin.
+              <strong>1. Kurulum (1 Kez Yapılır)</strong>
+              &quot;Mağazalar &amp; Ayarlar&quot; sekmesinden mağazanızı bağlayıp &quot;Bağlantıyı Test Et&quot; deyin. İsterseniz &quot;Mağazadaki Ürünleri Çek &amp; Eşleştir&quot; ile mevcut ilanlarınızı çekebilirsiniz.
             </div>
             <div className="mp-help-item">
-              <strong>2. Listelemeler (Stok &amp; Fiyat)</strong>
-              Yalnızca opt-in açılan ürünler yayınlanır. Stok yalnızca `SELLABLE_SHELF` üzerindeki izinli `QcGrade` (`A`/`B`) cihazlardan hesaplanır; fiyat alt sınır ve ani düşüş (%20) guardrail'inden geçer.
+              <strong>2. Ürünleri Satışa Açma</strong>
+              &quot;Ürünlerim → Depodaki Satılabilir Ürünler&quot; listesinden raftaki ürünleri seçip &quot;Mağazaya Gönder&quot; deyin. Bundan sonra depoda stok değiştikçe pazaryeri otomatik güncellenir.
             </div>
             <div className="mp-help-item">
-              <strong>3. Kategori &amp; Özellik Eşleştirme</strong>
-              ERP kategorinizi pazaryeri kategorisine bir defa bağlayın; sonraki tüm ürünlerde kategori ve zorunlu özellikler otomatik dolar. "Yayınla (Kontrol)" ile önce `stok = 0` (Soft Launch) çıkış yapabilirsiniz.
+              <strong>3. Sipariş &amp; Kargo &amp; Fatura</strong>
+              Gelen siparişlerde cihaz seri no okutulup kargolanır. Fatura gecikmelerinin kargoyu durdurmaması için e-Fatura/e-Arşiv işlemi kargodan sonra &quot;Fatura Bekleyenler&quot; sekmesinden tamamlanır.
             </div>
             <div className="mp-help-item">
-              <strong>4. Siparişler (OMS) &amp; İadeler</strong>
-              Çekilen siparişler `FOR UPDATE SKIP LOCKED` ile fiziksel `erpSerial` rezerve eder. Toplamada raftaki uyumlu başka cihaz okutulursa Picker Swap yapılır. İadelerde cihaz `RETURN_QUARANTINE` rafına alınıp KK sonrası stoğa döner.
+              <strong>4. İade &amp; Güvenlik</strong>
+              İadeler önce karantina rafına alınıp Kalite Kontrol sonrası stoğa döner. Sorunlu gönderimler &quot;Mağazalar &amp; Ayarlar → Gelişmiş&quot; altından tek tıkla tekrar denenebilir.
             </div>
           </div>
         </div>
@@ -1257,34 +1295,139 @@ export function MarketplacePanel({ me }: { me: Me }) {
       {err && <div className="error">{err}</div>}
 
       <div className="tabs" style={{ marginBottom: 14 }}>
-        <button className={tab === 'accounts' ? 'active' : ''} onClick={() => setTab('accounts')}>
-          Mağaza Hesapları ({accountsQ.data?.length ?? 0})
+        <button className={tab === 'overview' ? 'active' : ''} onClick={() => setTab('overview')}>
+          Özet &amp; Yapılacaklar
         </button>
-        <button className={tab === 'listings' ? 'active' : ''} onClick={() => setTab('listings')}>
-          Listelemeler {dash ? `(${dash.listings.enabled}/${dash.listings.total})` : ''}
-        </button>
-        <button className={tab === 'mappings' ? 'active' : ''} onClick={() => setTab('mappings')}>
-          Kategori &amp; Özellik Eşleştirme
+        <button className={tab === 'products' ? 'active' : ''} onClick={() => setTab('products')}>
+          Ürünlerim {dash ? `(${dash.listings.enabled}/${dash.listings.total})` : ''}
         </button>
         <button className={tab === 'orders' ? 'active' : ''} onClick={() => setTab('orders')}>
-          Siparişler (OMS) {dash ? `(${dash.orders.pendingFulfillment})` : ''}
+          Siparişler &amp; Fatura{' '}
+          {dash && dash.orders.pendingFulfillment > 0 ? `(${dash.orders.pendingFulfillment})` : ''}
         </button>
         <button className={tab === 'returns' ? 'active' : ''} onClick={() => setTab('returns')}>
-          İadeler (Claims) {dash ? `(${dash.returns.pendingDecision})` : ''}
+          İadeler {dash && dash.returns.pendingDecision > 0 ? `(${dash.returns.pendingDecision})` : ''}
         </button>
-        <button className={tab === 'reports' ? 'active' : ''} onClick={() => setTab('reports')}>
-          Faturalar &amp; Raporlar
-        </button>
-        <button className={tab === 'jobs' ? 'active' : ''} onClick={() => setTab('jobs')}>
-          Senkron İşleri &amp; DLQ{' '}
+        <button className={tab === 'settings' ? 'active' : ''} onClick={() => setTab('settings')}>
+          Mağazalar &amp; Ayarlar{' '}
           {alertJobCount > 0 && <span className="badge danger" style={{ marginLeft: 4 }}>{alertJobCount}</span>}
-        </button>
-        <button className={tab === 'logs' ? 'active' : ''} onClick={() => setTab('logs')}>
-          API Logları
         </button>
       </div>
 
-      {tab === 'accounts' && (
+      {tab === 'overview' && (
+        <div style={{ display: 'grid', gap: 16 }}>
+          <div className="card" style={{ padding: 16 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+              <div>
+                <h3 style={{ margin: 0 }}>Süreç Nasıl İşler?</h3>
+                <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
+                  1) Mağazayı bağlayın → 2) Depodaki satılabilir ürünü seçip mağazaya gönderin → 3) Siparişleri kargolayıp faturasını kesin.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => {
+                  setTab('products');
+                  setProductsSubTab('warehouse');
+                }}
+              >
+                🛒 Depodaki Ürünleri Mağazaya Gönder
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <h3 style={{ margin: '0 0 10px', fontSize: 15 }}>Şimdi Ne Yapmalıyım?</h3>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+              <div className="card" style={{ padding: 14, display: 'grid', gap: 8 }}>
+                <div className="muted" style={{ fontSize: 12 }}>1. Kargo Bekleyen Siparişler</div>
+                <div style={{ fontSize: 22, fontWeight: 700 }}>{dash?.orders.pendingFulfillment ?? 0} adet</div>
+                <button
+                  type="button"
+                  className="sm primary"
+                  onClick={() => {
+                    setTab('orders');
+                    setOrdersSubTab('list');
+                  }}
+                >
+                  Siparişlere Git →
+                </button>
+              </div>
+
+              <div className="card" style={{ padding: 14, display: 'grid', gap: 8 }}>
+                <div className="muted" style={{ fontSize: 12 }}>2. Fatura Bekleyen Sevkiyatlar</div>
+                <div style={{ fontSize: 22, fontWeight: 700 }}>{pendingInvoiceCount} adet</div>
+                <button
+                  type="button"
+                  className="sm"
+                  onClick={() => {
+                    setTab('orders');
+                    setOrdersSubTab('invoices');
+                  }}
+                >
+                  Fatura Kesmeye Git →
+                </button>
+              </div>
+
+              <div className="card" style={{ padding: 14, display: 'grid', gap: 8 }}>
+                <div className="muted" style={{ fontSize: 12 }}>3. Karar Bekleyen İadeler</div>
+                <div style={{ fontSize: 22, fontWeight: 700 }}>{dash?.returns.pendingDecision ?? 0} adet</div>
+                <button
+                  type="button"
+                  className="sm"
+                  onClick={() => setTab('returns')}
+                >
+                  İadeleri İncele →
+                </button>
+              </div>
+
+              <div className="card" style={{ padding: 14, display: 'grid', gap: 8 }}>
+                <div className="muted" style={{ fontSize: 12 }}>4. Hatalı Gönderimler</div>
+                <div style={{ fontSize: 22, fontWeight: 700, color: alertJobCount > 0 ? 'var(--danger)' : undefined }}>
+                  {alertJobCount} adet
+                </div>
+                <button
+                  type="button"
+                  className="sm"
+                  onClick={() => {
+                    setTab('settings');
+                    setSettingsSubTab('advanced');
+                  }}
+                >
+                  Gönderim Geçmişine Bak →
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'settings' && (
+        <div className="tabs" style={{ marginBottom: 14 }}>
+          <button
+            className={settingsSubTab === 'accounts' ? 'active' : ''}
+            onClick={() => setSettingsSubTab('accounts')}
+          >
+            Bağlı Mağazalar ({accountsQ.data?.length ?? 0})
+          </button>
+          <button
+            className={settingsSubTab === 'mappings' ? 'active' : ''}
+            onClick={() => setSettingsSubTab('mappings')}
+          >
+            Kategori Eşleştirme
+          </button>
+          <button
+            className={settingsSubTab === 'advanced' ? 'active' : ''}
+            onClick={() => setSettingsSubTab('advanced')}
+          >
+            Gelişmiş: Gönderim Kuyruğu &amp; API Logları{' '}
+            {alertJobCount > 0 && <span className="badge danger" style={{ marginLeft: 4 }}>{alertJobCount}</span>}
+          </button>
+        </div>
+      )}
+
+      {tab === 'settings' && settingsSubTab === 'accounts' && (
         <>
           {accountsQ.isLoading && <div className="card muted">Mağaza hesapları yükleniyor…</div>}
           {!accountsQ.isLoading && (accountsQ.data?.length ?? 0) === 0 && (
@@ -1364,7 +1507,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                         disabled={reconcileMut.isPending}
                         onClick={() => reconcileMut.mutate(acc.id)}
                       >
-                        Mağazadan Eşleştir
+                        Mağazadaki Ürünleri Çek &amp; Eşleştir
                       </button>
                       <button
                         type="button"
@@ -1452,7 +1595,128 @@ export function MarketplacePanel({ me }: { me: Me }) {
         </>
       )}
 
-      {tab === 'listings' && (
+      {tab === 'products' && (
+        <div className="tabs" style={{ marginBottom: 14 }}>
+          <button
+            className={productsSubTab === 'warehouse' ? 'active' : ''}
+            onClick={() => setProductsSubTab('warehouse')}
+          >
+            Depodaki Satılabilir Ürünler ({sellableWarehouseProducts.length})
+          </button>
+          <button
+            className={productsSubTab === 'listings' ? 'active' : ''}
+            onClick={() => setProductsSubTab('listings')}
+          >
+            Pazaryerindeki Listelemeler ({listingsQ.data?.length ?? 0})
+          </button>
+        </div>
+      )}
+
+      {tab === 'products' && productsSubTab === 'warehouse' && (
+        <>
+          <div className="card" style={{ padding: '12px 16px' }}>
+            <div className="mp-search-bar" style={{ marginBottom: 0 }}>
+              <input
+                value={warehouseSearch}
+                onChange={(e) => setWarehouseSearch(e.target.value)}
+                placeholder="Ürün adı, SKU veya barkod ara…"
+                style={{ width: 320, maxWidth: '100%' }}
+              />
+              <span className="muted" style={{ fontSize: 12.5 }}>
+                Satılabilir rafta stoğu bulunan: <strong>{sellableWarehouseProducts.length}</strong> ürün
+              </span>
+            </div>
+          </div>
+          <div className="card flush">
+            <table>
+              <thead>
+                <tr>
+                  <th>Ürün Adı</th>
+                  <th>SKU / Barkod</th>
+                  <th>Raftaki Satılabilir Stok</th>
+                  <th>Satış Fiyatı</th>
+                  <th>Pazaryeri Durumu</th>
+                  {canManage && <th>İşlem</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {sellableWarehouseProducts.map((p) => {
+                  const firstVar = p.variants?.[0];
+                  const firstBarcode =
+                    firstVar?.barcodes?.find((b) => b.verified)?.code ?? firstVar?.barcodes?.[0]?.code;
+                  const linkedListings = p.variants.flatMap((v) => listingsByVariantId.get(v.id) ?? []);
+                  return (
+                    <tr key={p.id}>
+                      <td>
+                        <strong>{p.name}</strong>
+                      </td>
+                      <td style={{ fontSize: 12 }}>
+                        <div>SKU: {firstVar?.sku ?? '—'}</div>
+                        <div className="muted">Barkod: {firstBarcode ?? '—'}</div>
+                      </td>
+                      <td>
+                        <span className="badge success">{p.stock?.sellable ?? 0} adet hazır</span>
+                      </td>
+                      <td>
+                        {firstVar?.salePrice != null ? `${Number(firstVar.salePrice).toFixed(2)} TL` : '—'}
+                      </td>
+                      <td style={{ fontSize: 12 }}>
+                        {linkedListings.length > 0 ? (
+                          linkedListings.map((ll) => (
+                            <span
+                              key={ll.id}
+                              className={`badge ${ll.isEnabled ? 'success' : 'neutral'}`}
+                              style={{ marginRight: 4 }}
+                            >
+                              {ll.account.channel}
+                            </span>
+                          ))
+                        ) : (
+                          <span className="muted">Henüz mağazaya gönderilmedi</span>
+                        )}
+                      </td>
+                      {canManage && (
+                        <td>
+                          <button
+                            type="button"
+                            className="sm primary"
+                            disabled={(p.variants?.length ?? 0) === 0}
+                            onClick={() =>
+                              setSendProductTarget({
+                                productName: p.name,
+                                variants: p.variants.map((v) => ({
+                                  id: v.id,
+                                  sku: v.sku,
+                                  name: v.name,
+                                  salePrice: v.salePrice,
+                                  barcodes: v.barcodes,
+                                })),
+                              })
+                            }
+                          >
+                            🛒 Mağazaya Gönder
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
+                {!warehouseProductsQ.isLoading && sellableWarehouseProducts.length === 0 && (
+                  <tr>
+                    <td colSpan={canManage ? 6 : 5} className="muted" style={{ textAlign: 'center' }}>
+                      {warehouseProductsQ.isLoading
+                        ? 'Depo ürünleri yükleniyor…'
+                        : 'Kriterlere uygun satılabilir raf stoğu olan ürün bulunamadı.'}
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {tab === 'products' && productsSubTab === 'listings' && (
         <>
           <div className="card" style={{ padding: '12px 16px' }}>
             <div className="mp-search-bar" style={{ marginBottom: 0 }}>
@@ -1557,7 +1821,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                   </td>
                   <td>
                     <span className={`badge ${l.isEnabled ? 'success' : 'neutral'}`}>
-                      {l.isEnabled ? 'Yayında (Opt-in)' : l.listingStatus}
+                      {l.isEnabled ? 'Satışa Açık' : 'Kapalı / Taslak'}
                     </span>
                     {l.lastError && (
                       <div style={{ color: 'var(--danger)', fontSize: 11, marginTop: 4 }}>{l.lastError}</div>
@@ -1628,6 +1892,30 @@ export function MarketplacePanel({ me }: { me: Me }) {
       )}
 
       {tab === 'orders' && (
+        <div className="tabs" style={{ marginBottom: 14 }}>
+          <button
+            className={ordersSubTab === 'list' ? 'active' : ''}
+            onClick={() => setOrdersSubTab('list')}
+          >
+            Siparişler &amp; Kargo {dash ? `(${dash.orders.pendingFulfillment})` : ''}
+          </button>
+          <button
+            className={ordersSubTab === 'invoices' ? 'active' : ''}
+            onClick={() => setOrdersSubTab('invoices')}
+          >
+            Fatura Bekleyenler &amp; Faturalar{' '}
+            {pendingInvoiceCount > 0 ? `(${pendingInvoiceCount})` : ''}
+          </button>
+          <button
+            className={ordersSubTab === 'profitability' ? 'active' : ''}
+            onClick={() => setOrdersSubTab('profitability')}
+          >
+            Kârlılık Özeti
+          </button>
+        </div>
+      )}
+
+      {tab === 'orders' && ordersSubTab === 'list' && (
         <>
           <div className="card" style={{ padding: '12px 16px' }}>
             <div className="mp-search-bar" style={{ marginBottom: 0 }}>
@@ -1820,7 +2108,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
         </>
       )}
 
-      {tab === 'mappings' && (
+      {tab === 'settings' && settingsSubTab === 'mappings' && (
         <>
           <div className="card" style={{ padding: 16 }}>
             <h3 style={{ marginTop: 0 }}>ERP Kategorisi → Pazaryeri Kategori &amp; Özellik Eşleştirme</h3>
@@ -2189,7 +2477,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
         </div>
       )}
 
-      {tab === 'jobs' && (
+      {tab === 'settings' && settingsSubTab === 'advanced' && (
         <>
           <div className="card" style={{ padding: '12px 16px' }}>
             <div className="toolbar" style={{ marginBottom: 0 }}>
@@ -2305,63 +2593,65 @@ export function MarketplacePanel({ me }: { me: Me }) {
         </>
       )}
 
-      {tab === 'reports' && (
-        <div style={{ display: 'grid', gap: 16 }}>
-          <div className="card flush">
-            <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
-              <strong>Kanal Bazlı Kârlılık &amp; İade Özeti</strong>
-            </div>
-            <table>
-              <thead>
-                <tr>
-                  <th>Mağaza / Kanal</th>
-                  <th>Sipariş</th>
-                  <th>Kargolanan</th>
-                  <th>İptal / İade</th>
-                  <th>İade Oranı</th>
-                  <th>Brüt Ciro</th>
-                  <th>Ort. Komisyon</th>
-                  <th>Tahmini Net Hakediş</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(profitabilityQ.data ?? []).map((row) => (
-                  <tr key={row.accountId}>
-                    <td>
-                      <strong>{row.storeName}</strong>{' '}
-                      <span className="badge info">{row.channel}</span>
-                    </td>
-                    <td>{row.ordersCount}</td>
-                    <td>{row.shippedCount}</td>
-                    <td>
-                      {row.cancelledCount} / {row.returnsCount}
-                    </td>
-                    <td>%{row.returnRatePct.toFixed(1)}</td>
-                    <td>{row.grossRevenueTry.toFixed(2)} TL</td>
-                    <td>
-                      %{row.avgCommissionPct.toFixed(1)} ({row.estimatedCommissionTry.toFixed(2)} TL)
-                    </td>
-                    <td>
-                      <strong>{row.estimatedNetTry.toFixed(2)} TL</strong>
-                    </td>
-                  </tr>
-                ))}
-                {(profitabilityQ.data ?? []).length === 0 && (
-                  <tr>
-                    <td colSpan={8} style={{ textAlign: 'center', color: 'var(--muted)' }}>
-                      {profitabilityQ.isLoading ? 'Rapor hesaplanıyor…' : 'Henüz sipariş verisi yok.'}
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+      {tab === 'orders' && ordersSubTab === 'profitability' && (
+        <div className="card flush">
+          <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
+            <strong>Kanal Bazlı Kârlılık &amp; İade Özeti</strong>
           </div>
+          <table>
+            <thead>
+              <tr>
+                <th>Mağaza / Kanal</th>
+                <th>Sipariş</th>
+                <th>Kargolanan</th>
+                <th>İptal / İade</th>
+                <th>İade Oranı</th>
+                <th>Brüt Ciro</th>
+                <th>Ort. Komisyon</th>
+                <th>Tahmini Net Hakediş</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(profitabilityQ.data ?? []).map((row) => (
+                <tr key={row.accountId}>
+                  <td>
+                    <strong>{row.storeName}</strong>{' '}
+                    <span className="badge info">{row.channel}</span>
+                  </td>
+                  <td>{row.ordersCount}</td>
+                  <td>{row.shippedCount}</td>
+                  <td>
+                    {row.cancelledCount} / {row.returnsCount}
+                  </td>
+                  <td>%{row.returnRatePct.toFixed(1)}</td>
+                  <td>{row.grossRevenueTry.toFixed(2)} TL</td>
+                  <td>
+                    %{row.avgCommissionPct.toFixed(1)} ({row.estimatedCommissionTry.toFixed(2)} TL)
+                  </td>
+                  <td>
+                    <strong>{row.estimatedNetTry.toFixed(2)} TL</strong>
+                  </td>
+                </tr>
+              ))}
+              {(profitabilityQ.data ?? []).length === 0 && (
+                <tr>
+                  <td colSpan={8} style={{ textAlign: 'center', color: 'var(--muted)' }}>
+                    {profitabilityQ.isLoading ? 'Rapor hesaplanıyor…' : 'Henüz sipariş verisi yok.'}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
 
+      {tab === 'orders' && ordersSubTab === 'invoices' && (
+        <div style={{ display: 'grid', gap: 16 }}>
           <div className="card flush">
             <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
               <strong>Fatura Bekleyen Kargolanmış Sevkiyatlar</strong>
               <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                Kargo çıkışı e-Fatura/GİB servisinden bağımsız tamamlanır; faturalar buradan asenkron bağlanıp pazaryerine iletilir.
+                Kargo çıkışı e-Fatura/GİB servisinden bağımsız tamamlanır; faturalar buradan sonradan kesilip pazaryerine iletilir.
               </div>
             </div>
             <table>
@@ -2516,7 +2806,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
         </div>
       )}
 
-      {tab === 'logs' && (
+      {tab === 'settings' && settingsSubTab === 'advanced' && (
         <>
           <div className="card" style={{ padding: '12px 16px' }}>
             <div className="toolbar" style={{ marginBottom: 0 }}>
@@ -3223,6 +3513,14 @@ export function MarketplacePanel({ me }: { me: Me }) {
             </div>
           </div>
         </div>
+      )}
+
+      {sendProductTarget && (
+        <SendToMarketplaceModal
+          productName={sendProductTarget.productName}
+          variantOptions={sendProductTarget.variants}
+          onClose={() => setSendProductTarget(null)}
+        />
       )}
 
       {previewAccount && (

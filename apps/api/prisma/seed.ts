@@ -18,6 +18,7 @@ async function main() {
     { email: 'katalog@techcity.local', fullName: 'Kemal Katalog', roleName: 'Katalog Sorumlusu' },
     { email: 'onkabul@techcity.local', fullName: 'Ömer Önkabul', roleName: 'Dış Kabul Görevlisi' },
     { email: 'malkabul@techcity.local', fullName: 'Murat Malkabul', roleName: 'Depo Yöneticisi' },
+    { email: 'malkabul2@techcity.local', fullName: 'Mert İçkabul 2', roleName: 'Depo Elemanı' },
     { email: 'kalite@techcity.local', fullName: 'Kazım Kalite', roleName: 'KK Yöneticisi' },
     { email: 'servis@techcity.local', fullName: 'Tarık Servis', roleName: 'Teknik Servis' },
   ];

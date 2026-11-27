@@ -871,8 +871,8 @@ export function ProductList({ me }: { me: Me }) {
                         </span>
                       )}
                       {(p.intakeSummary?.extraCount ?? 0) > 0 && (
-                        <span className="badge DRAFT" style={{ background: '#fef3c7', color: '#92400e' }}>
-                          Fazlalık (+{p.intakeSummary!.extraCount})
+                        <span className="badge DRAFT" style={{ background: '#eff6ff', color: '#1d4ed8' }}>
+                          Manuel olarak eklendi ({p.intakeSummary!.extraCount})
                         </span>
                       )}
                       {(p.intakeSummary?.substituteCount ?? 0) > 0 && (

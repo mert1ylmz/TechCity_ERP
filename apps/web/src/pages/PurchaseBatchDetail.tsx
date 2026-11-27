@@ -49,6 +49,16 @@ interface BatchDetail {
     expectedUnitPrice: number | null;
     replacesItemId: string | null;
     itemKind?: 'PLANNED' | 'EXTRA' | 'SUBSTITUTE';
+    isManualAdded?: boolean;
+    isBarcodeCorrected?: boolean;
+    barcodeCorrectedCount?: number;
+    barcodeCorrections?: {
+      wrongBarcode: string;
+      wrongBarcodeType: string | null;
+      reason: string | null;
+      at: string;
+      actorName: string | null;
+    }[];
     extraUnitCount?: number;
     needsProductCard: boolean;
     isCancelled?: boolean;
@@ -197,15 +207,15 @@ const EVENT_LABELS: Record<string, string> = {
   DOCUMENT_UPLOADED: 'Belge arşive yüklendi',
   BATCH_ITEM_UPDATED: 'Parti kalemi / ürün kartı güncellendi',
   BATCH_ITEM_DELETED: 'Parti kalemi listeden silindi',
-  PRE_ACCEPT_EXTRA: 'Dış kabulde fazlalık ürün (+) eklendi',
+  PRE_ACCEPT_EXTRA: 'Manuel olarak eklendi',
   PRE_ACCEPT_ALT_BARCODE: 'Dış kabulde alternatif barkod eşleştirildi',
   TRIP_ITEM_SHORTAGE: 'Dış kabulde ürün eksik / alınamadı bildirildi',
   TRIP_SUBSTITUTION_REJECTED: 'Tedarikçi muadil ürün teklifi reddedildi',
   TRIP_ITEM_SUBSTITUTED: 'Eksik ürün yerine muadil / ikame ürün alındı',
   PRE_ACCEPT_SCAN_NOT_FOUND: 'Dış kabulde tanımsız / eşleşmeyen barkod okutuldu',
   BATCH_WAYBILL_UPDATED: 'İrsaliye bilgisi güncellendi',
-  EXTRA_INCLUDED_IN_WAYBILL: '+1 fazlalık ürün irsaliyeye dahil edildi',
-  EXTRA_CARD_ASSIGNED: '+1 fazlalık ürün için yeni kart görevi atandı',
+  EXTRA_INCLUDED_IN_WAYBILL: 'Manuel olarak eklendi (irsaliyeye dahil)',
+  EXTRA_CARD_ASSIGNED: 'Manuel eklenen ürün için yeni kart görevi atandı',
   DIRECT_SERIALS_PREPARED: 'Doğrudan iç kabul için ERP seri numaraları hazırlandı',
 };
 
@@ -307,6 +317,31 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
     assigneeId: string;
     waybillNo: string;
     costPrice: string;
+    note: string;
+  } | null>(null);
+  const [manualAddModal, setManualAddModal] = useState<{
+    barcode: string;
+    tripId?: string | null;
+    productName?: string | null;
+    qty: string;
+    costPrice: string;
+    note: string;
+  } | null>(null);
+  const [subFromNotFoundModal, setSubFromNotFoundModal] = useState<{
+    barcode: string;
+    productName: string | null;
+    originalItemId: string;
+    qty: string;
+    offeredPrice: string;
+    note: string;
+  } | null>(null);
+  const [overageSubModal, setOverageSubModal] = useState<{
+    sourceItemId: string;
+    sourceName: string;
+    sourceBarcode: string;
+    overageQty: number;
+    targetItemId: string;
+    qty: string;
     note: string;
   } | null>(null);
 
@@ -500,7 +535,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
         }),
       });
       setExtraResolveModal(null);
-    }, '+1 fazlalık ürün işlemi kaydedildi.');
+    }, 'Manuel olarak eklendi.');
   };
 
   const confirmPurchase = async () => {
@@ -860,7 +895,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
             {` · Planlanan: ${totalPre}/${totalExpected} dış kabul · ${totalGoods}/${totalExpected} iç kabul`}
             {totalShortage > 0 ? ` · ${totalShortage} alınamadı (eksik)` : ''}
             {subCount > 0 ? ` · ${subCount} ikame` : ''}
-            {extraCount > 0 ? ` · +${extraCount} fazlalık` : ''}
+            {extraCount > 0 ? ` · ${extraCount} manuel olarak eklendi` : ''}
             {canViewCost && totalBatchCost > 0
               ? ` · Toplam Maliyet: ${totalBatchCost.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₺`
               : ''}
@@ -1291,7 +1326,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                   </td>
                   <td style={{ fontSize: 12 }}>
                     <div>Yola çıkış: <strong>{fmt(t.departedAt)}</strong></div>
-                    <div>Dış kabul: {fmt(t.preAcceptStartedAt)} → {fmt(t.preAcceptCompletedAt)}</div>
+                    <div>Tedarikçiye Varış / Dış Kabul: {fmt(t.arrivedAtSupplierAt ?? t.preAcceptStartedAt)} → {fmt(t.preAcceptCompletedAt)}</div>
                     <div>Depoya geliş: <strong>{fmt(t.arrivedAtWarehouseAt)}</strong></div>
                   </td>
                   <td style={{ fontSize: 12.5 }}>
@@ -1318,19 +1353,43 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                         <button className="sm">Dış Kabul</button>
                       </Link>
                       {canAssign && t.status === 'PRE_ACCEPT_DONE' && !t.purchaserApprovedAt && (
-                        <button
-                          type="button"
-                          className="sm primary"
-                          disabled={busy}
-                          onClick={() =>
-                            runAction(
-                              () => api(`/workflow/trips/${t.id}/approve-pre-accept`, { method: 'POST' }),
-                              'Dış kabul sayımı onaylandı! Dış kabulcü ürünleri araca yükleyip yola çıkabilir.',
-                            )
-                          }
-                        >
-                          ✓ Dış Kabulu Onayla
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            className="sm primary"
+                            disabled={busy}
+                            onClick={() =>
+                              runAction(
+                                () => api(`/workflow/trips/${t.id}/approve-pre-accept`, { method: 'POST' }),
+                                'Dış kabul sayımı onaylandı! Dış kabulcü ürünleri araca yükleyip yola çıkabilir.',
+                              )
+                            }
+                          >
+                            ✓ Dış Kabulu Onayla
+                          </button>
+                          <button
+                            type="button"
+                            className="sm danger"
+                            disabled={busy}
+                            onClick={async () => {
+                              const note = window.prompt(
+                                'Dış kabulü neden reddediyorsunuz? (Opsiyonel — dış kabulcüye iletilir)',
+                                'Ürün kontrolü / yeniden okutma gerekli',
+                              );
+                              if (note === null) return;
+                              await runAction(
+                                () =>
+                                  api(`/workflow/trips/${t.id}/reject-pre-accept`, {
+                                    method: 'POST',
+                                    body: JSON.stringify({ note }),
+                                  }),
+                                'Dış kabul reddedildi — Dış kabulcü yeniden okutma ekranına döndürüldü.',
+                              );
+                            }}
+                          >
+                            ✗ Dış Kabulu Reddet
+                          </button>
+                        </>
                       )}
                       {t.status === 'PRE_ACCEPT_DONE' && t.purchaserApprovedAt && (
                         <span className="badge ACTIVE" style={{ fontSize: 11 }}>✓ Onaylandı</span>
@@ -1362,10 +1421,10 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
             <div>
               <h2>
                 📡 Canlı Dış Kabul Mutabakatı ({totalPre}/{totalExpected}
-                {extraCount > 0 ? ` + ${extraCount} Fazlalık` : ''})
+                {extraCount > 0 ? ` + ${extraCount} Manuel Olarak Eklendi` : ''})
               </h2>
               <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
-                Dış kabul personeli ürün listesini ve maliyetleri göremez (Kör Mod). Kutu bittiğinde veya fark çıktığında buradan okutulmayan ürünleri, tanımsız barkodları ve +1 fazlalıkları yönetebilirsiniz.
+                Dış kabul personeli ürün listesini ve maliyetleri göremez (Kör Mod). Kutu bittiğinde veya fark çıktığında buradan okutulmayan ürünleri, kenara ayrılanları ve manuel eklenen ürünleri yönetebilirsiniz.
               </div>
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1373,7 +1432,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                 <span className="badge ACTIVE">✓ {totalPre}/{totalExpected} Tamam — Kapatıp Yola Çıkabilir</span>
               ) : (
                 <span className="badge DRAFT" style={{ background: '#fef3c7', color: '#92400e' }}>
-                  Okutulmayan: {unscannedItems.reduce((s, i) => s + i.remaining, 0)} adet · +Fazla: {extraCount}
+                  Okutulmayan: {unscannedItems.reduce((s, i) => s + i.remaining, 0)} adet · Manuel Eklenen: {extraCount}
                 </span>
               )}
             </div>
@@ -1474,7 +1533,13 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                         <td>
                           <strong>{item.variant.product.name}</strong>
                         </td>
-                        <td><span className="code-pill">{item.variant.sku}</span></td>
+                        <td>
+                    {/^IMP-/i.test(item.variant.sku) ? (
+                      <span className="muted">—</span>
+                    ) : (
+                      <span className="code-pill">{item.variant.sku}</span>
+                    )}
+                  </td>
                         <td><span className="code-pill">{item.barcodeCode}</span></td>
                         <td className="muted" style={{ fontSize: 12.5 }}>
                           {item.receivedQty + item.acceptedSubQty} / {item.expectedQty}
@@ -1527,10 +1592,54 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
               </div>
             )}
 
-            {b.notFoundScans && b.notFoundScans.length > 0 && (
+            {b.notFoundScans && b.notFoundScans.length > 0 && (() => {
+              const groupedMap = new Map<string, {
+                id: string;
+                barcode: string;
+                count: number;
+                at: string;
+                reason?: string;
+                actor?: { id: string; name: string } | null;
+                tripId?: string | null;
+                productId?: string | null;
+                productName?: string | null;
+                imageUrl?: string | null;
+              }>();
+              for (const scan of b.notFoundScans) {
+                const key = (scan.barcode || '').trim().toLowerCase();
+                const existing = groupedMap.get(key);
+                if (!existing) {
+                  groupedMap.set(key, {
+                    id: scan.id,
+                    barcode: scan.barcode,
+                    count: 1,
+                    at: scan.at,
+                    reason: scan.reason,
+                    actor: scan.actor,
+                    tripId: scan.tripId,
+                    productId: scan.productId,
+                    productName: scan.productName,
+                    imageUrl: scan.imageUrl,
+                  });
+                } else {
+                  existing.count += 1;
+                  if (scan.at && (!existing.at || scan.at > existing.at)) {
+                    existing.at = scan.at;
+                    existing.reason = scan.reason;
+                    existing.actor = scan.actor;
+                    existing.tripId = scan.tripId ?? existing.tripId;
+                  }
+                  if (!existing.productId && scan.productId) existing.productId = scan.productId;
+                  if (!existing.productName && scan.productName) existing.productName = scan.productName;
+                  if (!existing.imageUrl && scan.imageUrl) existing.imageUrl = scan.imageUrl;
+                  if (!existing.tripId && scan.tripId) existing.tripId = scan.tripId;
+                }
+              }
+              const groupedNotFound = Array.from(groupedMap.values());
+              return (
               <div>
                 <div style={{ fontWeight: 700, fontSize: 13.5, color: '#991b1b', marginBottom: 8 }}>
-                  ⚠️ Dış Kabulde Tanımsız / Kenara Ayrılan Okutmalar ({b.notFoundScans.length})
+                  Kenara Ayrılanlar ({groupedNotFound.length})
                 </div>
                 <div style={{ maxHeight: 320, overflowY: 'auto', overflowX: 'auto', border: '1px solid var(--border)', borderRadius: 6 }}>
                 <table>
@@ -1541,12 +1650,20 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                       <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Neden</th>
                       <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Okutan</th>
                       <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Saat</th>
+                      {canAssign && (
+                        <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>İşlem</th>
+                      )}
                     </tr>
                   </thead>
                   <tbody>
-                    {b.notFoundScans.map((scan) => (
-                      <tr key={scan.id}>
-                        <td><span className="code-pill">{scan.barcode}</span></td>
+                    {groupedNotFound.map((scan) => (
+                      <tr key={scan.barcode}>
+                        <td>
+                          <span className="code-pill">{scan.barcode}</span>
+                          {scan.count > 1 && (
+                            <span className="badge neutral" style={{ marginLeft: 6 }}>×{scan.count}</span>
+                          )}
+                        </td>
                         <td>
                           {scan.productName ? (
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1577,16 +1694,69 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                             <span className="muted" style={{ fontSize: 12 }}>—</span>
                           )}
                         </td>
-                        <td style={{ fontSize: 12.5, color: '#991b1b' }}>{scan.reason || 'Listede eşleşme bulunamadı / kota dolu'}</td>
+                        <td style={{ fontSize: 12.5, color: '#991b1b' }}>
+                          {scan.reason === 'NOT_IN_BATCH'
+                            ? 'Sipariş listesinde bulunamadı'
+                            : scan.reason === 'QUOTA_FULL'
+                              ? 'Sipariş adedi doldu (fazla okutma)'
+                              : scan.reason || 'Listede eşleşme bulunamadı / kota dolu'}
+                        </td>
                         <td className="muted" style={{ fontSize: 12.5 }}>{scan.actor?.name ?? '—'}</td>
                         <td className="muted" style={{ fontSize: 12.5 }}>{fmt(scan.at)}</td>
+                        {canAssign && (
+                          <td>
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="sm primary"
+                                disabled={busy}
+                                onClick={() =>
+                                  setManualAddModal({
+                                    barcode: scan.barcode,
+                                    tripId: scan.tripId ?? null,
+                                    productName: scan.productName ?? null,
+                                    qty: '1',
+                                    costPrice: '',
+                                    note: '',
+                                  })
+                                }
+                              >
+                                + Manuel Ekle
+                              </button>
+                              <button
+                                type="button"
+                                className="sm"
+                                disabled={busy}
+                                onClick={() => {
+                                  const openTargets = b.items.filter(
+                                    (i) =>
+                                      !i.isCancelled &&
+                                      i.itemKind !== 'SUBSTITUTE' &&
+                                      Math.max(0, i.expectedQty - i.receivedQty) > 0,
+                                  );
+                                  setSubFromNotFoundModal({
+                                    barcode: scan.barcode,
+                                    productName: scan.productName ?? null,
+                                    originalItemId: openTargets[0]?.id ?? '',
+                                    qty: '1',
+                                    offeredPrice: '',
+                                    note: '',
+                                  });
+                                }}
+                              >
+                                ⇄ İkame Al
+                              </button>
+                            </div>
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
                 </table>
                 </div>
               </div>
-            )}
+              );
+            })()}
           </div>
         </div>
       )}
@@ -1596,7 +1766,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
         <div className="card-header">
           <h2>
             Alım Listesi Kalemleri ({plannedItems.length} planlanan
-            {extraBatchItems.length > 0 ? ` + ${extraBatchItems.length} fazlalık (+1)` : ''}
+            {extraBatchItems.length > 0 ? ` + ${extraBatchItems.length} manuel olarak eklendi` : ''}
             {substituteBatchItems.length > 0 ? ` + ${substituteBatchItems.length} ikame` : ''})
           </h2>
         </div>
@@ -1619,6 +1789,10 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
           <tbody>
             {b.items.map((item) => {
               const canEditLine = canEditCatalog && item.goodsReceivedQty === 0;
+              const isManualAdded = Boolean(
+                item.isManualAdded || item.resolutionNote?.includes('[MANUEL_EKLENDI]'),
+              );
+              const isBarcodeCorrected = Boolean(item.isBarcodeCorrected);
               const rowKind = item.itemKind ?? (item.replacesItemId ? 'SUBSTITUTE' : 'PLANNED');
               return (
                 <tr
@@ -1626,35 +1800,59 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                   style={
                     item.isCancelled
                       ? { background: '#fef2f2', opacity: 0.65, textDecoration: 'line-through' }
-                      : rowKind === 'EXTRA'
-                        ? { background: '#fffbeb' }
-                        : item.replacesItemId
+                      : isBarcodeCorrected
+                        ? { background: '#f3e8ff' }
+                        : isManualAdded
                           ? { background: '#eff6ff' }
-                          : item.shortageQty > 0
-                            ? { background: '#fff7ed' }
-                            : undefined
+                          : rowKind === 'EXTRA'
+                            ? { background: '#fffbeb' }
+                            : item.replacesItemId
+                              ? { background: '#eff6ff' }
+                              : item.shortageQty > 0
+                                ? { background: '#fff7ed' }
+                                : undefined
                   }
                 >
                   <td>
                     <span
                       className="badge DRAFT"
                       style={
-                        rowKind === 'EXTRA'
-                          ? { background: '#fef3c7', color: '#92400e', fontWeight: 700 }
-                          : rowKind === 'SUBSTITUTE'
-                            ? { background: '#dbeafe', color: '#1e40af', fontWeight: 700 }
-                            : { background: '#dcfce7', color: '#166534' }
+                        isManualAdded
+                          ? { background: '#eff6ff', color: '#1d4ed8', fontWeight: 700 }
+                          : rowKind === 'EXTRA'
+                            ? { background: '#fef3c7', color: '#92400e', fontWeight: 700 }
+                            : rowKind === 'SUBSTITUTE'
+                              ? { background: '#dbeafe', color: '#1e40af', fontWeight: 700 }
+                              : { background: '#dcfce7', color: '#166534' }
                       }
                     >
-                      {UNIT_RECEIPT_KIND_TR[rowKind] ?? 'Planlanan'}
+                      {isManualAdded
+                        ? 'Manuel olarak eklendi'
+                        : (UNIT_RECEIPT_KIND_TR[rowKind] ?? 'Planlanan')}
                     </span>
+                    {isBarcodeCorrected && (
+                      <div style={{ marginTop: 3 }}>
+                        <span
+                          className="badge"
+                          style={{
+                            background: '#ede9fe',
+                            color: '#6d28d9',
+                            border: '1px solid #c4b5fd',
+                            fontSize: 10.5,
+                            fontWeight: 700,
+                          }}
+                        >
+                          🔄 Yeniden Okutuldu{(item.barcodeCorrectedCount ?? 0) > 1 ? ` (${item.barcodeCorrectedCount})` : ''}
+                        </span>
+                      </div>
+                    )}
                     {rowKind === 'PLANNED' && (item.extraUnitCount ?? 0) > 0 && (
                       <div style={{ marginTop: 3 }}>
                         <span
                           className="badge DRAFT"
-                          style={{ background: '#fef3c7', color: '#92400e', fontSize: 10.5, fontWeight: 700 }}
+                          style={{ background: '#eff6ff', color: '#1d4ed8', fontSize: 10.5, fontWeight: 700 }}
                         >
-                          +{item.extraUnitCount} Fazlalık (+1)
+                          Manuel olarak eklendi ({item.extraUnitCount})
                         </span>
                       </div>
                     )}
@@ -1667,14 +1865,14 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                         <span
                           className="badge"
                           style={{
-                            background: '#fef3c7',
-                            color: '#92400e',
-                            border: '1px solid #fcd34d',
+                            background: '#eff6ff',
+                            color: '#1d4ed8',
+                            border: '1px solid #bfdbfe',
                             fontSize: 11,
                             fontWeight: 700,
                           }}
                         >
-                          ➕ {item.resolutionNote}
+                          Manuel olarak eklendi
                         </span>
                       </div>
                     )}
@@ -1694,8 +1892,26 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                         ))}
                       </div>
                     )}
+                    {item.barcodeCorrections && item.barcodeCorrections.length > 0 && (
+                      <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        {item.barcodeCorrections.map((c, idx) => (
+                          <div key={idx} style={{ fontSize: 11.5, color: '#6d28d9' }}>
+                            🔄 Yeniden okutma: Yanlış barkod <span className="code-pill">{c.wrongBarcode}</span>
+                            {c.wrongBarcodeType ? ` (${c.wrongBarcodeType})` : ''}
+                            {c.reason ? ` — Neden: ${c.reason}` : ''}
+                            {c.actorName ? ` · ${c.actorName}` : ''}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </td>
-                  <td><span className="code-pill">{item.variant.sku}</span></td>
+                  <td>
+                    {/^IMP-/i.test(item.variant.sku) ? (
+                      <span className="muted">—</span>
+                    ) : (
+                      <span className="code-pill">{item.variant.sku}</span>
+                    )}
+                  </td>
                   <td>
                     <span className="code-pill">{item.barcodeCode}</span>
                     <div className="muted" style={{ fontSize: 11 }}>{BARCODE_TYPE_TR[item.codeType] ?? item.codeType}</div>
@@ -1732,6 +1948,35 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                           {item.shortageQty > 0 && (
                             <div style={{ fontSize: 11.5, color: '#b91c1c', fontWeight: 600 }}>
                               Alınamadı: {item.shortageQty}
+                            </div>
+                          )}
+                          {canAssign && item.receivedQty > item.expectedQty && (
+                            <div style={{ marginTop: 4 }}>
+                              <button
+                                type="button"
+                                className="sm"
+                                disabled={busy}
+                                onClick={() => {
+                                  const openTargets = b.items.filter(
+                                    (i) =>
+                                      i.id !== item.id &&
+                                      !i.isCancelled &&
+                                      i.itemKind !== 'SUBSTITUTE' &&
+                                      Math.max(0, i.expectedQty - i.receivedQty) > 0,
+                                  );
+                                  setOverageSubModal({
+                                    sourceItemId: item.id,
+                                    sourceName: item.variant.product.name,
+                                    sourceBarcode: item.barcodeCode,
+                                    overageQty: item.receivedQty - item.expectedQty,
+                                    targetItemId: openTargets[0]?.id ?? '',
+                                    qty: '1',
+                                    note: '',
+                                  });
+                                }}
+                              >
+                                ⇄ Fazlayı İkame Ata
+                              </button>
                             </div>
                           )}
                         </>
@@ -1802,14 +2047,14 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
         </div>
       </div>
 
-      {/* Fazlalık Ürünler (40/40 sayacından ayrı) */}
+      {/* Manuel Olarak Eklenen Ürünler */}
       {b.extraUnits && b.extraUnits.length > 0 && (
-        <div className="card flush" style={{ borderLeft: '4px solid #d97706' }}>
+        <div className="card flush" style={{ borderLeft: '4px solid #3b82f6' }}>
           <div className="card-header">
             <div>
-              <h2>Dış Kabulde Gelen Fazlalık Ürünler (+{b.extraUnits.length} · Planlanan {totalExpected} sayacından ayrı)</h2>
+              <h2>Manuel Olarak Eklenen Ürünler ({b.extraUnits.length} adet)</h2>
               <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
-                Bu +1 ürün(ler) için irsaliyeye dahil etme, eksik kaleme bağlama veya yeni kart görevi atama işlemlerini yapabilirsiniz.
+                Bu ürünler için irsaliyeye dahil etme, eksik kaleme bağlama veya yeni kart görevi atama işlemlerini yapabilirsiniz.
               </div>
             </div>
           </div>
@@ -2452,7 +2697,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                 <input
                   value={waybillNote}
                   onChange={(e) => setWaybillNote(e.target.value)}
-                  placeholder="Örn. +1 fazlalık ürün irsaliyeye eklendi"
+                  placeholder="Örn. Manuel eklenen ürün irsaliyeye eklendi"
                 />
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
@@ -2607,7 +2852,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
           }}
         >
           <div className="card" style={{ maxWidth: 520, width: '100%' }}>
-            <h2 style={{ marginTop: 0 }}>+1 Fazlalık Ürünü Çözümle</h2>
+            <h2 style={{ marginTop: 0 }}>Manuel Olarak Eklenen Ürünü Çözümle</h2>
             <p className="muted" style={{ fontSize: 13 }}>
               <span className="code-pill">{extraResolveModal.erpSerial}</span> ·{' '}
               <strong>{extraResolveModal.productName}</strong>
@@ -2712,6 +2957,320 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
           </div>
         </div>
       )}
+
+      {manualAddModal && (
+        <div className="modal-backdrop" onClick={() => setManualAddModal(null)}>
+          <div className="modal" style={{ maxWidth: 460, width: '95%' }} onClick={(e) => e.stopPropagation()}>
+            <h2>Siparişe Manuel Ürün Ekle</h2>
+            <p className="muted" style={{ fontSize: 12.5 }}>
+              Kenara ayrılan bu ürün sipariş kalemi olarak partiye eklenir (Manuel olarak eklendi).
+            </p>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                runAction(async () => {
+                  await api<{ productName: string; addedQty: number }>(
+                    `/workflow/batches/${b.id}/manual-add-item`,
+                    {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        barcode: manualAddModal.barcode,
+                        tripId: manualAddModal.tripId || undefined,
+                        qty: Number(manualAddModal.qty) || 1,
+                        costPrice: manualAddModal.costPrice.trim()
+                          ? Number(manualAddModal.costPrice)
+                          : undefined,
+                        note: manualAddModal.note.trim() || undefined,
+                      }),
+                    },
+                  );
+                  setManualAddModal(null);
+                }, 'Ürün siparişe manuel olarak eklendi.');
+              }}
+            >
+              <div className="field">
+                <label>Barkod</label>
+                <input
+                  className="mono"
+                  readOnly
+                  value={manualAddModal.barcode}
+                  style={{ background: 'var(--surface-subtle)' }}
+                />
+              </div>
+              {manualAddModal.productName && (
+                <div className="field">
+                  <label>Katalogdaki Ürün Kartı</label>
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>{manualAddModal.productName}</div>
+                </div>
+              )}
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div className="field">
+                  <label>Eklenecek Adet *</label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={manualAddModal.qty}
+                    onChange={(e) => setManualAddModal({ ...manualAddModal, qty: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label>Birim Maliyet (TL, Opsiyonel)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    value={manualAddModal.costPrice}
+                    onChange={(e) =>
+                      setManualAddModal({ ...manualAddModal, costPrice: e.target.value })
+                    }
+                    placeholder="Örn: 1250"
+                  />
+                </div>
+              </div>
+              <div className="field">
+                <label>Açıklama / Not</label>
+                <input
+                  value={manualAddModal.note}
+                  onChange={(e) => setManualAddModal({ ...manualAddModal, note: e.target.value })}
+                  placeholder="Siparişe dahil edilme notu…"
+                />
+              </div>
+              <div className="modal-actions">
+                <button type="button" onClick={() => setManualAddModal(null)}>
+                  Vazgeç
+                </button>
+                <button type="submit" className="primary" disabled={busy}>
+                  {busy ? 'Ekleniyor…' : '+ Siparişe Ekle'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {subFromNotFoundModal && (() => {
+        const openTargets = b.items.filter(
+          (i) => !i.isCancelled && i.itemKind !== 'SUBSTITUTE' && Math.max(0, i.expectedQty - i.receivedQty) > 0,
+        );
+        const selectedTarget = openTargets.find((i) => i.id === subFromNotFoundModal.originalItemId) ?? openTargets[0];
+        const maxQty = selectedTarget ? Math.max(1, selectedTarget.expectedQty - selectedTarget.receivedQty) : 1;
+        return (
+          <div className="modal-backdrop" onClick={() => setSubFromNotFoundModal(null)}>
+            <div className="modal" style={{ maxWidth: 500, width: '95%' }} onClick={(e) => e.stopPropagation()}>
+              <h2>Kenara Ayrılan Ürünü İkame Olarak Al</h2>
+              <p className="muted" style={{ fontSize: 12.5 }}>
+                Sipariş listesinde gelmeyen/eksik bir kalem yerine bu kenara ayrılan ürünü ikame olarak seçip partiye dahil edin.
+              </p>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!subFromNotFoundModal.originalItemId) return;
+                  runAction(async () => {
+                    await api(`/workflow/batches/${b.id}/items/${subFromNotFoundModal.originalItemId}/approve-substitution`, {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        offeredBarcode: subFromNotFoundModal.barcode,
+                        offeredName: subFromNotFoundModal.productName || undefined,
+                        qty: Number(subFromNotFoundModal.qty) || 1,
+                        offeredPrice: subFromNotFoundModal.offeredPrice.trim()
+                          ? Number(subFromNotFoundModal.offeredPrice)
+                          : undefined,
+                        note: subFromNotFoundModal.note.trim() || undefined,
+                      }),
+                    });
+                    setSubFromNotFoundModal(null);
+                  }, 'İkame ürün onaylandı ve siparişe eklendi.');
+                }}
+              >
+                <div className="field">
+                  <label>Kenara Ayrılan Ürün Barkodu</label>
+                  <input
+                    className="mono"
+                    readOnly
+                    value={subFromNotFoundModal.barcode}
+                    style={{ background: 'var(--surface-subtle)' }}
+                  />
+                </div>
+                {subFromNotFoundModal.productName && (
+                  <div className="field">
+                    <label>Katalogdaki Ürün</label>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>{subFromNotFoundModal.productName}</div>
+                  </div>
+                )}
+                <div className="field">
+                  <label>Yerine Alınacak Sipariş Kalemi (Bulunamayan / Eksik Ürün) *</label>
+                  {openTargets.length === 0 ? (
+                    <div className="alert error" style={{ fontSize: 12.5 }}>
+                      Bu partide henüz teslim alınmamış (bekleyen/eksik) sipariş kalemi kalmadı.
+                    </div>
+                  ) : (
+                    <select
+                      required
+                      value={subFromNotFoundModal.originalItemId}
+                      onChange={(e) =>
+                        setSubFromNotFoundModal({ ...subFromNotFoundModal, originalItemId: e.target.value })
+                      }
+                    >
+                      {openTargets.map((i) => (
+                        <option key={i.id} value={i.id}>
+                          {i.variant.product.name} ({i.barcodeCode}) — Kalan: {Math.max(0, i.expectedQty - i.receivedQty)} / {i.expectedQty}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <div className="field">
+                    <label>İkame Adedi *</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={maxQty}
+                      required
+                      value={subFromNotFoundModal.qty}
+                      onChange={(e) => setSubFromNotFoundModal({ ...subFromNotFoundModal, qty: e.target.value })}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>İkame Birim Fiyatı (TL, Opsiyonel)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={subFromNotFoundModal.offeredPrice}
+                      onChange={(e) =>
+                        setSubFromNotFoundModal({ ...subFromNotFoundModal, offeredPrice: e.target.value })
+                      }
+                      placeholder="Örn: 1250"
+                    />
+                  </div>
+                </div>
+                <div className="field">
+                  <label>Not (Opsiyonel)</label>
+                  <input
+                    value={subFromNotFoundModal.note}
+                    onChange={(e) => setSubFromNotFoundModal({ ...subFromNotFoundModal, note: e.target.value })}
+                    placeholder="İkame onay açıklaması…"
+                  />
+                </div>
+                <div className="modal-actions">
+                  <button type="button" onClick={() => setSubFromNotFoundModal(null)}>
+                    Vazgeç
+                  </button>
+                  <button
+                    type="submit"
+                    className="primary"
+                    disabled={busy || openTargets.length === 0 || !subFromNotFoundModal.originalItemId}
+                  >
+                    {busy ? 'Kaydediliyor…' : '⇄ İkameyi Onayla'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
+
+      {overageSubModal && (() => {
+        const openTargets = b.items.filter(
+          (i) =>
+            i.id !== overageSubModal.sourceItemId &&
+            !i.isCancelled &&
+            i.itemKind !== 'SUBSTITUTE' &&
+            Math.max(0, i.expectedQty - i.receivedQty) > 0,
+        );
+        const selectedTarget = openTargets.find((i) => i.id === overageSubModal.targetItemId) ?? openTargets[0];
+        const maxQty = Math.min(
+          overageSubModal.overageQty,
+          selectedTarget ? Math.max(1, selectedTarget.expectedQty - selectedTarget.receivedQty) : 1,
+        );
+        return (
+          <div className="modal-backdrop" onClick={() => setOverageSubModal(null)}>
+            <div className="modal" style={{ maxWidth: 500, width: '95%' }} onClick={(e) => e.stopPropagation()}>
+              <h2>Fazla Gelen Ürünü İkame Olarak Ata</h2>
+              <p className="muted" style={{ fontSize: 12.5 }}>
+                <strong>{overageSubModal.sourceName}</strong> ({overageSubModal.sourceBarcode}) kaleminden{' '}
+                <strong>{overageSubModal.overageQty} adet</strong> fazla teslim alındı. Eksik/alınamayan bir kalemin yerine ikame olarak atayabilirsiniz.
+              </p>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!overageSubModal.targetItemId) return;
+                  runAction(async () => {
+                    await api(
+                      `/workflow/batches/${b.id}/items/${overageSubModal.sourceItemId}/assign-overage-substitute`,
+                      {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          targetItemId: overageSubModal.targetItemId,
+                          qty: Number(overageSubModal.qty) || 1,
+                          note: overageSubModal.note.trim() || undefined,
+                        }),
+                      },
+                    );
+                    setOverageSubModal(null);
+                  }, 'Fazla gelen ürün eksik kaleme ikame olarak atandı.');
+                }}
+              >
+                <div className="field">
+                  <label>Yerine Atanacak Eksik / Alınamayan Kalem *</label>
+                  {openTargets.length === 0 ? (
+                    <div className="alert error" style={{ fontSize: 12.5 }}>
+                      Bu partide henüz teslim alınmamış (eksik) başka bir kalem kalmadı.
+                    </div>
+                  ) : (
+                    <select
+                      required
+                      value={overageSubModal.targetItemId}
+                      onChange={(e) =>
+                        setOverageSubModal({ ...overageSubModal, targetItemId: e.target.value })
+                      }
+                    >
+                      {openTargets.map((i) => (
+                        <option key={i.id} value={i.id}>
+                          {i.variant.product.name} ({i.barcodeCode}) — Kalan: {Math.max(0, i.expectedQty - i.receivedQty)} / {i.expectedQty}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                <div className="field">
+                  <label>Atanacak Adet *</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={maxQty}
+                    required
+                    value={overageSubModal.qty}
+                    onChange={(e) => setOverageSubModal({ ...overageSubModal, qty: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label>Not (Opsiyonel)</label>
+                  <input
+                    value={overageSubModal.note}
+                    onChange={(e) => setOverageSubModal({ ...overageSubModal, note: e.target.value })}
+                    placeholder="İkame atama notu…"
+                  />
+                </div>
+                <div className="modal-actions">
+                  <button type="button" onClick={() => setOverageSubModal(null)}>
+                    Vazgeç
+                  </button>
+                  <button
+                    type="submit"
+                    className="primary"
+                    disabled={busy || openTargets.length === 0 || !overageSubModal.targetItemId}
+                  >
+                    {busy ? 'Atanıyor…' : '⇄ İkame Olarak Ata'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
 
       {directPrintLabels && (
         <LabelPrintModal

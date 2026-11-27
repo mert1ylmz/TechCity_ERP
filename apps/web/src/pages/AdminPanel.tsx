@@ -792,7 +792,7 @@ function getActionMeta(action: string, entityType: string, newValue?: any) {
     case 'PRE_ACCEPT':
       return { label: 'Dış Kabulde Ürün Okutuldu', badge: 'neutral', desc: 'Tedarikçi sahasında ürün okutuldu' };
     case 'PRE_ACCEPT_EXTRA':
-      return { label: 'Fazlalık Ürün Kabul Edildi', badge: 'ACTIVE', desc: 'Beklenen liste dışındaki fazlalık ürün araca yüklendi' };
+      return { label: 'Manuel Olarak Eklendi', badge: 'ACTIVE', desc: 'Beklenen liste dışındaki manuel eklenen ürün araca yüklendi' };
     case 'BIND_ALTERNATE_BARCODE':
       return { label: 'Alternatif Barkod Eşlendi', badge: 'neutral', desc: 'Farklı barkod mevcut ürün kartına bağlandı' };
     case 'MARK_SHORTAGE':
@@ -1003,7 +1003,7 @@ function AuditLogsTab() {
               <option value="">Tüm Kategoriler</option>
               <option value="EXCEL">📥 Satın Alma &amp; Excel (Yükleme/İndirme)</option>
               <option value="BATCH">📦 Alım Partisi Süreci &amp; Görevler</option>
-              <option value="TRIP">🚚 Dış Kabul Seferleri &amp; İkame/Fazlalık</option>
+              <option value="TRIP">🚚 Dış Kabul Seferleri &amp; İkame/Manuel Eklenen</option>
               <option value="RECEIVING">📥 İç Kabul &amp; Depo Girişi</option>
               <option value="QC">🔬 Kalite Kontrol, Talep &amp; Muayene</option>
               <option value="WAREHOUSE">🏢 Depo &amp; Rafa Yerleştirme</option>

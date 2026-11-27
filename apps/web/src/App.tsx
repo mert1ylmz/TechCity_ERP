@@ -130,6 +130,9 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
               {has('catalog.read') && <NavLink to="/markalar">Markalar</NavLink>}
               {has('catalog.write') && <NavLink to="/excel-aktarim">Excel İçe Aktarım</NavLink>}
               {(has('batch.assign') || has('catalog.write') || has('goods_receipt.write') || has('user.manage')) && (
+                <NavLink to="/siparis-durumlari">Sipariş Durumları</NavLink>
+              )}
+              {(has('batch.assign') || has('catalog.write') || has('goods_receipt.write') || has('user.manage')) && (
                 <NavLink to="/alim-partileri">Alım Partileri</NavLink>
               )}
             </nav>

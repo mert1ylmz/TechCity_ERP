@@ -303,7 +303,7 @@ export function SendToMarketplaceModal({
         style={{ maxWidth: 640, width: '96%', maxHeight: '90vh', overflowY: 'auto' }}
         onClick={(e) => e.stopPropagation()}
       >
-        <h2>Pazaryerine Gönder (Tek Ekran Akışı)</h2>
+        <h2>Mağazaya Ürün Gönder</h2>
         <p className="muted" style={{ fontSize: 12.5, marginTop: -4 }}>
           {isGroupMode ? (
             <>
@@ -357,7 +357,7 @@ export function SendToMarketplaceModal({
         </div>
 
         <div className="field">
-          <label>Yayınlama Modu</label>
+          <label>Yayınlama Şekli</label>
           <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 500 }}>
               <input
@@ -366,7 +366,7 @@ export function SendToMarketplaceModal({
                 checked={publishMode === 'CATALOG_MATCH'}
                 onChange={() => setPublishMode('CATALOG_MATCH')}
               />
-              Mod A — Mevcut Katalog Kartına Teklif Bağla
+              Pazaryerinde Zaten Var (Mevcut Ürüne Teklif Ver)
             </label>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 500 }}>
               <input
@@ -375,7 +375,7 @@ export function SendToMarketplaceModal({
                 checked={publishMode === 'NEW_CATALOG'}
                 onChange={() => setPublishMode('NEW_CATALOG')}
               />
-              Mod B — Sıfırdan Yeni Ürün Kartı Aç
+              Pazaryerinde Yok (Yeni Ürün Kartı Aç)
             </label>
           </div>
         </div>
@@ -484,7 +484,7 @@ export function SendToMarketplaceModal({
               checked={softLaunchZeroStock}
               onChange={(e) => setSoftLaunchZeroStock(e.target.checked)}
             />
-            Soft Launch (İlk yayını Stok = 0 olarak gönder, canlı kontrol sonrası stoğu aç)
+            Önce Stoksuz (0) Test Yayını Yap (canlı sayfayı kontrol ettikten sonra stoğu aç)
           </label>
         </div>
 

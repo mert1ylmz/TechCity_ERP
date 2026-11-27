@@ -13,7 +13,7 @@ import {
 import { DirectPrinterConfig, getDirectPrinterConfig } from '../utils/directPrint';
 import { playScanBeep as playBeep, unlockScanAudio } from '../utils/scanSound';
 import { useUiFeedback } from '../context/UiFeedbackContext';
-import { BARCODE_TYPE_TR, BATCH_ITEM_RESOLUTION_TR, PersonRef, UNIT_RECEIPT_KIND_TR, UNIT_STATUS_TR } from '../types';
+import { BARCODE_TYPE_TR, BATCH_ITEM_RESOLUTION_TR, PersonRef, UNIT_STATUS_TR } from '../types';
 
 interface TripSummary {
   id: string;
@@ -68,8 +68,18 @@ interface TripDetail {
     id: string;
     at: string;
     barcode: string;
+    productId?: string | null;
     productName?: string | null;
     imageUrl?: string | null;
+    purchasingApproved?: 'MANUAL_ADD' | 'SUBSTITUTE' | null;
+    purchasingApprovedAt?: string | null;
+    approvedUnit?: {
+      id: string;
+      erpSerial: string;
+      barcodeCode: string;
+      productName: string;
+      altCode?: string;
+    } | null;
   }[];
   batch: {
     id: string;
@@ -195,6 +205,56 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
   } | null>(null);
   const [printMode, setPrintMode] = useState<'INSTANT' | 'ACCUMULATE'>('INSTANT');
   const [zoomImageUrl, setZoomImageUrl] = useState<{ url: string; title?: string } | null>(null);
+  const [rescanModal, setRescanModal] = useState<{
+    mode: 'CONFIRM_OR_CORRECT' | 'CORRECT_ONLY';
+    wrongBarcode: string;
+    reason?: string;
+    correctedBarcode: string;
+    wrongBarcodeType: string;
+    correctionReason: string;
+  } | null>(null);
+  const [acceptedApprovedKeys, setAcceptedApprovedKeys] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem('tc_preaccept_accepted_approved');
+      return new Set(raw ? (JSON.parse(raw) as string[]) : []);
+    } catch {
+      return new Set();
+    }
+  });
+  const markApprovedAccepted = (key: string) => {
+    setAcceptedApprovedKeys((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      try {
+        localStorage.setItem('tc_preaccept_accepted_approved', JSON.stringify([...next].slice(-500)));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  };
+  const [printedUnitIds, setPrintedUnitIds] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem('tc_preaccept_printed_units');
+      return new Set(raw ? (JSON.parse(raw) as string[]) : []);
+    } catch {
+      return new Set();
+    }
+  });
+  const markUnitPrinted = (unitId: string) => {
+    setPrintedUnitIds((prev) => {
+      if (prev.has(unitId)) return prev;
+      const next = new Set(prev);
+      next.add(unitId);
+      try {
+        localStorage.setItem('tc_preaccept_printed_units', JSON.stringify([...next].slice(-500)));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  };
   const [showPrinterModal, setShowPrinterModal] = useState(false);
   const [directPrinterCfg, setDirectPrinterCfg] = useState<DirectPrinterConfig>(() => getDirectPrinterConfig());
   const scanInputRef = useRef<HTMLInputElement>(null);
@@ -264,6 +324,13 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
     queryKey: ['trip', activeTripId],
     queryFn: () => api<TripDetail>(`/workflow/trips/${activeTripId}`),
     enabled: Boolean(activeTripId),
+    refetchInterval: (query) => {
+      const st = query.state.data?.status;
+      if (!activeTripId || st === 'COMPLETED' || st === 'CANCELLED' || st === 'HANDED_OVER') {
+        return false;
+      }
+      return 5000;
+    },
   });
 
   const seqQ = useQuery({
@@ -285,17 +352,50 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
     }
   }, [tripId, tripsQ.data, nav]);
 
+  const [tableUpdatedNotice, setTableUpdatedNotice] = useState<string | null>(null);
+  const knownApprovedKeysRef = useRef<Set<string> | null>(null);
+
   useEffect(() => {
     setCart([]);
     setError('');
     setSuccess('');
+    setTableUpdatedNotice(null);
+    knownApprovedKeysRef.current = null;
   }, [activeTripId]);
+
+  useEffect(() => {
+    const scans = tripQ.data?.notFoundScans;
+    if (!scans) return;
+    const currentKeys = new Set(
+      scans
+        .filter((s) => s.purchasingApproved)
+        .map((s) => `${s.barcode}|${s.purchasingApprovedAt ?? ''}`),
+    );
+    if (knownApprovedKeysRef.current === null) {
+      knownApprovedKeysRef.current = currentKeys;
+      return;
+    }
+    let hasNew = false;
+    for (const k of currentKeys) {
+      if (!knownApprovedKeysRef.current.has(k)) {
+        hasNew = true;
+        break;
+      }
+    }
+    knownApprovedKeysRef.current = currentKeys;
+    if (hasNew) {
+      setTableUpdatedNotice('🔔 Kenara Ayrılanlar tablosu güncellendi — Satın alma tarafından yeni ürün eklendi.');
+    }
+  }, [tripQ.data?.notFoundScans]);
 
   const trip = tripQ.data;
   const canSeeExpectedList = me.permissions.includes('batch.assign') || me.permissions.includes('user.manage');
   const isBlindMode = Boolean(trip?.blindMode) || !canSeeExpectedList;
   const canViewCost = Boolean(trip?.canViewCost) && (me.permissions.includes('finance.view_cost') || me.permissions.includes('user.manage'));
-  const canScan = trip?.status === 'AT_SUPPLIER' || trip?.status === 'PRE_ACCEPTING';
+  const canScan =
+    trip?.status === 'EN_ROUTE' ||
+    trip?.status === 'AT_SUPPLIER' ||
+    trip?.status === 'PRE_ACCEPTING';
   const totalCartQty = cart.reduce((s, c) => s + c.qty, 0);
 
   const refreshAll = () => {
@@ -476,7 +576,16 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
     }
   };
 
-  const runBlindScan = async (code: string, confirmExtra = false) => {
+  const runBlindScan = async (
+    code: string,
+    confirmExtra = false,
+    correction?: {
+      correctedFromBarcode: string;
+      wrongBarcodeType: string;
+      correctionReason: string;
+    },
+    confirmNotFound = false,
+  ) => {
     if (!trip || !code.trim()) return;
     setBusy(true);
     setError('');
@@ -486,19 +595,38 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
         outcome: 'FOUND' | 'NOT_FOUND' | 'EXTRA_CREATED';
         message: string;
         barcode?: string;
+        reason?: string;
+        savedToNotFound?: boolean;
         createdUnit?: PreAcceptRes['createdUnits'][number];
       }>(`/workflow/trips/${trip.id}/blind-scan`, {
         method: 'POST',
-        body: JSON.stringify({ barcode: code.trim(), confirmExtra }),
+        body: JSON.stringify({
+          barcode: code.trim(),
+          confirmExtra,
+          confirmNotFound,
+          ...(correction ?? {}),
+        }),
       });
       if (res.outcome === 'NOT_FOUND') {
         playBeep(false);
-        setBlindFeedback({
-          kind: 'NOT_FOUND',
-          message: res.message,
-          barcode: res.barcode ?? code.trim(),
-        });
-        refreshAll();
+        if (!res.savedToNotFound) {
+          setBlindFeedback(null);
+          setRescanModal({
+            mode: 'CONFIRM_OR_CORRECT',
+            wrongBarcode: res.barcode ?? code.trim(),
+            reason: res.reason,
+            correctedBarcode: '',
+            wrongBarcodeType: 'UPC',
+            correctionReason: '',
+          });
+        } else {
+          setBlindFeedback({
+            kind: 'NOT_FOUND',
+            message: res.message,
+            barcode: res.barcode ?? code.trim(),
+          });
+          refreshAll();
+        }
       } else if (res.createdUnit) {
         playBeep(true);
         const u = res.createdUnit as PreAcceptRes['createdUnits'][number] & { imageUrl?: string | null };
@@ -537,6 +665,48 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
     } finally {
       setBusy(false);
       scanInputRef.current?.focus();
+    }
+  };
+
+  const handleAcceptPurchasingApproved = async (nf: {
+    barcode: string;
+    productName?: string | null;
+    purchasingApproved?: 'MANUAL_ADD' | 'SUBSTITUTE' | null;
+    purchasingApprovedAt?: string | null;
+    approvedUnit?: {
+      id: string;
+      erpSerial: string;
+      barcodeCode: string;
+      productName: string;
+      altCode?: string;
+    } | null;
+  }) => {
+    const key = `${nf.barcode}|${nf.purchasingApprovedAt ?? ''}`;
+    if (nf.purchasingApproved === 'SUBSTITUTE') {
+      markApprovedAccepted(key);
+      await runBlindScan(nf.barcode, false);
+      return;
+    }
+    if (nf.purchasingApproved === 'MANUAL_ADD') {
+      markApprovedAccepted(key);
+      setSuccess(
+        `Manuel olarak eklendi: ${nf.productName ?? nf.barcode}${nf.approvedUnit ? ` · ERP Seri: ${nf.approvedUnit.erpSerial}` : ''}`,
+      );
+      if (nf.approvedUnit && printMode === 'INSTANT') {
+        printLabelsDirectly(
+          [
+            {
+              unitId: nf.approvedUnit.id,
+              erpSerial: nf.approvedUnit.erpSerial,
+              barcodeCode: nf.approvedUnit.barcodeCode,
+              productName: nf.approvedUnit.productName,
+              altCode: nf.approvedUnit.altCode ?? undefined,
+            },
+          ],
+          () => scanInputRef.current?.focus(),
+        );
+      }
+      refreshAll();
     }
   };
 
@@ -638,7 +808,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
       });
       setUnknownScanModal(null);
       setLastCreated(res.createdUnits);
-      setSuccess(`Fazlalık ürün (+1) ERP seri üretilerek işlendi (planlanan alım sayacı bozulmadı).`);
+      setSuccess(`Manuel olarak eklendi — ERP seri üretilerek işlendi.`);
       refreshAll();
       printLabelsDirectly(
         res.createdUnits.map((u) => ({
@@ -1069,11 +1239,6 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                         İkame Alınan: {trip.counts.substitute}
                       </span>
                     )}
-                    {(trip.counts.extra ?? 0) > 0 && (
-                      <span className="badge DRAFT" style={{ fontSize: 12, background: '#fef3c7', color: '#92400e' }}>
-                        +{trip.counts.extra} Fazlalık (Ekstra)
-                      </span>
-                    )}
                   </div>
                 )}
               </div>
@@ -1089,15 +1254,13 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                     Tedarikçi Deposuna Yola Çıktım
                   </button>
                 )}
-                {trip.status === 'EN_ROUTE' && (
-                  <button className="primary" disabled={busy} onClick={() => transition('ARRIVE_SUPPLIER', undefined, 'Tedarikçi deposuna varış kaydedildi.')}>
-                    Tedarikçi Deposuna Vardım
-                  </button>
-                )}
-                {trip.status === 'AT_SUPPLIER' && (
-                  <button className="primary" disabled={busy} onClick={() => transition('START_PRE_ACCEPT', undefined, 'Dış kabul başlatıldı.')}>
-                    Dış Kabule Başla
-                  </button>
+                {(trip.status === 'EN_ROUTE' || trip.status === 'AT_SUPPLIER') && (
+                  <span
+                    className="badge info"
+                    style={{ fontSize: 12.5, padding: '6px 12px' }}
+                  >
+                    📦 İlk ürünü okuttuğunuzda tedarikçiye varış ve dış kabul otomatik başlar
+                  </span>
                 )}
                 {trip.status === 'PRE_ACCEPTING' && (
                   <button
@@ -1138,13 +1301,15 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                   </div>
                 </div>
                 <div className="meta-item">
-                  <label>Tedarikçiye Varış</label>
-                  <div className="meta-value" style={{ fontSize: 13 }}>{fmt(trip.arrivedAtSupplierAt)}</div>
+                  <label>Tedarikçiye Varış / Dış Kabule Başlayış</label>
+                  <div className="meta-value" style={{ fontSize: 13 }}>
+                    {fmt(trip.arrivedAtSupplierAt ?? trip.preAcceptStartedAt)}
+                  </div>
                 </div>
                 <div className="meta-item">
-                  <label>Dış Kabul Başlama / Bitiş</label>
+                  <label>Dış Kabulü Bitiriş</label>
                   <div className="meta-value" style={{ fontSize: 13 }}>
-                    {fmt(trip.preAcceptStartedAt)} → {fmt(trip.preAcceptCompletedAt)}
+                    {fmt(trip.preAcceptCompletedAt)}
                   </div>
                 </div>
                 <div className="meta-item">
@@ -1262,10 +1427,25 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
               ].filter(Boolean),
             );
             // Kenara ayrılanlar: son 200 bulunamayan okutmayı barkoda göre grupla (ERP seri kodlarını hariç tut)
+            type GroupedNotFoundRow = {
+              barcode: string;
+              count: number;
+              lastAt: string;
+              productId?: string | null;
+              productName?: string | null;
+              imageUrl?: string | null;
+              purchasingApproved?: 'MANUAL_ADD' | 'SUBSTITUTE' | null;
+              purchasingApprovedAt?: string | null;
+              approvedUnit?: {
+                id: string;
+                erpSerial: string;
+                barcodeCode: string;
+                productName: string;
+                altCode?: string;
+              } | null;
+            };
             const groupedNotFound = Object.values(
-              (trip.notFoundScans ?? []).reduce<
-                Record<string, { barcode: string; count: number; lastAt: string; productName?: string | null; imageUrl?: string | null }>
-              >(
+              (trip.notFoundScans ?? []).reduce<Record<string, GroupedNotFoundRow>>(
                 (acc, ev) => {
                   const code = ev.barcode?.trim();
                   if (!code || erpSerialSet.has(code)) return acc;
@@ -1274,18 +1454,35 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                       barcode: code,
                       count: 0,
                       lastAt: ev.at,
+                      productId: ev.productId ?? null,
                       productName: ev.productName ?? null,
                       imageUrl: ev.imageUrl ?? null,
+                      purchasingApproved: ev.purchasingApproved ?? null,
+                      purchasingApprovedAt: ev.purchasingApprovedAt ?? null,
+                      approvedUnit: ev.approvedUnit ?? null,
                     };
                   }
+                  if (!acc[code].productId && ev.productId) acc[code].productId = ev.productId;
                   if (!acc[code].productName && ev.productName) acc[code].productName = ev.productName;
                   if (!acc[code].imageUrl && ev.imageUrl) acc[code].imageUrl = ev.imageUrl;
+                  if (!acc[code].purchasingApproved && ev.purchasingApproved) {
+                    acc[code].purchasingApproved = ev.purchasingApproved;
+                    acc[code].purchasingApprovedAt = ev.purchasingApprovedAt ?? null;
+                    acc[code].approvedUnit = ev.approvedUnit ?? null;
+                  }
                   acc[code].count += 1;
                   return acc;
                 },
                 {},
               ),
-            );
+            )
+              .filter((nf) => !(nf.purchasingApproved && acceptedApprovedKeys.has(`${nf.barcode}|${nf.purchasingApprovedAt ?? ''}`)))
+              .sort((a, b) => {
+                const pa = a.purchasingApproved ? 1 : 0;
+                const pb = b.purchasingApproved ? 1 : 0;
+                if (pb !== pa) return pb - pa;
+                return (b.lastAt ?? '').localeCompare(a.lastAt ?? '');
+              });
             const notFoundQuery = notFoundSearch.trim().toLowerCase();
             const filteredNotFound = notFoundQuery
               ? groupedNotFound.filter(
@@ -1354,9 +1551,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                       <div style={{ fontWeight: 700, fontSize: 14.5 }}>
                         {blindFeedback.kind === 'NOT_FOUND'
                           ? `⚠ Ürün Bulunamadı (${blindFeedback.barcode})`
-                          : blindFeedback.kind === 'EXTRA_CREATED'
-                            ? `➕ +1 Fazlalık Kaydedildi (${blindFeedback.erpSerial})`
-                            : `✓ Ürün Bulundu (${blindFeedback.erpSerial})`}
+                          : `✓ Okutuldu (${blindFeedback.erpSerial})`}
                       </div>
                       <div style={{ fontSize: 13, marginTop: 4 }}>{blindFeedback.message}</div>
                       {blindFeedback.productName && (
@@ -1392,27 +1587,6 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                           </div>
                         </div>
                       )}
-                      {blindFeedback.kind === 'NOT_FOUND' && blindFeedback.barcode && (
-                        <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
-                          <button
-                            type="button"
-                            className="sm"
-                            disabled={busy}
-                            onClick={() => runBlindScan(blindFeedback.barcode!, false)}
-                          >
-                            🔄 Tekrar Okut
-                          </button>
-                          <button
-                            type="button"
-                            className="sm"
-                            style={{ background: '#f59e0b', color: '#fff', borderColor: '#d97706' }}
-                            disabled={busy}
-                            onClick={() => runBlindScan(blindFeedback.barcode!, true)}
-                          >
-                            +1 Fazlalık Olarak Kaydet &amp; Seri Bas
-                          </button>
-                        </div>
-                      )}
                     </div>
                   )}
                 </form>
@@ -1420,10 +1594,36 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                 <div className="card flush" style={{ marginBottom: 0 }}>
                   <div className="card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
                     <h2>
-                      Kenara Ayrılanlar / Bulunamayan Okutmalar ({filteredNotFound.length}
+                      Kenara Ayrılanlar ({filteredNotFound.length}
                       {notFoundQuery ? ` / ${groupedNotFound.length}` : ''})
                     </h2>
                   </div>
+                  {tableUpdatedNotice && (
+                    <div
+                      className="alert info"
+                      style={{
+                        margin: '10px 14px 0',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        background: '#eff6ff',
+                        border: '1px solid #93c5fd',
+                        color: '#1e3a8a',
+                        fontWeight: 600,
+                        fontSize: 13,
+                      }}
+                    >
+                      <span>{tableUpdatedNotice}</span>
+                      <button
+                        type="button"
+                        className="sm"
+                        onClick={() => setTableUpdatedNotice(null)}
+                      >
+                        Tamam
+                      </button>
+                    </div>
+                  )}
                   <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--border)', background: 'var(--surface-subtle)' }}>
                     <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                       <input
@@ -1497,36 +1697,55 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                             <span className="muted">Son: {fmt(exactNotFoundHit.lastAt)}</span>
                             {exactNotFoundHit.productName && (
                               <div style={{ marginTop: 2, fontWeight: 600, color: '#1e3a8a' }}>
-                                📦 {exactNotFoundHit.productName}
+                                📦{' '}
+                                {exactNotFoundHit.productId ? (
+                                  <Link to={`/urunler/${exactNotFoundHit.productId}`} style={{ color: '#1e3a8a' }}>
+                                    {exactNotFoundHit.productName}
+                                  </Link>
+                                ) : (
+                                  exactNotFoundHit.productName
+                                )}
                               </div>
                             )}
                           </div>
                         </div>
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                          <button
-                            type="button"
-                            className="sm"
-                            disabled={busy}
-                            onClick={() => runBlindScan(exactNotFoundHit.barcode, false)}
-                          >
-                            🔄 Tekrar Okut
-                          </button>
-                          <button
-                            type="button"
-                            className="sm"
-                            style={{ background: '#f59e0b', color: '#fff', borderColor: '#d97706' }}
-                            disabled={busy}
-                            onClick={() => runBlindScan(exactNotFoundHit.barcode, true)}
-                          >
-                            +1 Fazlalık Olarak Kaydet &amp; Seri Bas
-                          </button>
+                          {exactNotFoundHit.purchasingApproved ? (
+                            <button
+                              type="button"
+                              className="sm primary"
+                              disabled={busy}
+                              onClick={() => handleAcceptPurchasingApproved(exactNotFoundHit)}
+                            >
+                              + Manuel Olarak Ekle
+                            </button>
+                          ) : exactNotFoundHit.productId || exactNotFoundHit.productName ? (
+                            <span className="muted" style={{ fontSize: 12 }}>—</span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="sm primary"
+                              disabled={busy}
+                              onClick={() =>
+                                setRescanModal({
+                                  mode: 'CORRECT_ONLY',
+                                  wrongBarcode: exactNotFoundHit.barcode,
+                                  correctedBarcode: '',
+                                  wrongBarcodeType: 'UPC',
+                                  correctionReason: '',
+                                })
+                              }
+                            >
+                              🔄 Tekrar Okut / Düzelt
+                            </button>
+                          )}
                         </div>
                       </div>
                     )}
                   </div>
                   {groupedNotFound.length === 0 ? (
                     <div className="muted" style={{ padding: '16px 20px', fontSize: 13 }}>
-                      &quot;Ürün bulunamadı&quot; uyarısı veren barkodlar burada toplanır. Kutu bitince tekrar okutabilir veya Satın Alma onayıyla +1 Fazlalık olarak işleyebilirsiniz.
+                      &quot;Ürün bulunamadı&quot; uyarısı veren veya yanlış barkod okutulan ürünler burada toplanır. Buradan barkodu düzelterek tekrar okutabilirsiniz.
                     </div>
                   ) : filteredNotFound.length === 0 ? (
                     <div className="muted" style={{ padding: '16px 20px', fontSize: 13 }}>
@@ -1547,9 +1766,28 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                         <tbody>
                           {filteredNotFound.map((nf) => {
                             const isExact = Boolean(notFoundQuery && nf.barcode.toLowerCase() === notFoundQuery);
+                            const rowBg = isExact || nf.purchasingApproved ? '#eff6ff' : undefined;
                             return (
-                              <tr key={nf.barcode} style={isExact ? { background: '#eff6ff' } : undefined}>
-                                <td><span className="code-pill">{nf.barcode}</span></td>
+                              <tr key={nf.barcode} style={rowBg ? { background: rowBg } : undefined}>
+                                <td>
+                                  <span className="code-pill">{nf.barcode}</span>
+                                  {nf.purchasingApproved && (
+                                    <div style={{ marginTop: 4 }}>
+                                      <span
+                                        className="badge"
+                                        style={{
+                                          background: '#dbeafe',
+                                          color: '#1d4ed8',
+                                          border: '1px solid #93c5fd',
+                                          fontSize: 10.5,
+                                          fontWeight: 700,
+                                        }}
+                                      >
+                                        ✓ Satın Alma Onayladı ({nf.purchasingApproved === 'SUBSTITUTE' ? 'İkame' : 'Manuel'})
+                                      </span>
+                                    </div>
+                                  )}
+                                </td>
                                 <td>
                                   {nf.productName || nf.imageUrl ? (
                                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1576,7 +1814,13 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                                           }}
                                         />
                                       )}
-                                      <span style={{ fontSize: 12.5, fontWeight: 600 }}>{nf.productName ?? '—'}</span>
+                                      {nf.productId && nf.productName ? (
+                                        <Link to={`/urunler/${nf.productId}`} style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                          {nf.productName}
+                                        </Link>
+                                      ) : (
+                                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>{nf.productName ?? '—'}</span>
+                                      )}
                                     </div>
                                   ) : (
                                     <span className="muted" style={{ fontSize: 12 }}>—</span>
@@ -1586,23 +1830,35 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                                 <td className="muted" style={{ fontSize: 12 }}>{fmt(nf.lastAt)}</td>
                                 <td>
                                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                                    <button
-                                      type="button"
-                                      className="sm"
-                                      disabled={busy}
-                                      onClick={() => runBlindScan(nf.barcode, false)}
-                                    >
-                                      🔄 Tekrar Okut
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="sm"
-                                      style={{ background: '#f59e0b', color: '#fff', borderColor: '#d97706' }}
-                                      disabled={busy}
-                                      onClick={() => runBlindScan(nf.barcode, true)}
-                                    >
-                                      +1 Fazlalık
-                                    </button>
+                                    {nf.purchasingApproved ? (
+                                      <button
+                                        type="button"
+                                        className="sm primary"
+                                        disabled={busy}
+                                        onClick={() => handleAcceptPurchasingApproved(nf)}
+                                      >
+                                        + Manuel Olarak Ekle
+                                      </button>
+                                    ) : nf.productId || nf.productName ? (
+                                      <span className="muted" style={{ fontSize: 12 }}>—</span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        className="sm primary"
+                                        disabled={busy}
+                                        onClick={() =>
+                                          setRescanModal({
+                                            mode: 'CORRECT_ONLY',
+                                            wrongBarcode: nf.barcode,
+                                            correctedBarcode: '',
+                                            wrongBarcodeType: 'UPC',
+                                            correctionReason: '',
+                                          })
+                                        }
+                                      >
+                                        🔄 Tekrar Okut / Düzelt
+                                      </button>
+                                    )}
                                   </div>
                                 </td>
                               </tr>
@@ -1866,7 +2122,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
             <table>
               <thead>
                 <tr>
-                  <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Tür</th>
+                  <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Okutuldu</th>
                   <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün Adı &amp; Kategori</th>
                   <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>SKU</th>
                   <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Barkod</th>
@@ -1904,25 +2160,15 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                         <span
                           className="badge DRAFT"
                           style={
-                            rowKind === 'EXTRA'
-                              ? { background: '#fef3c7', color: '#92400e', fontWeight: 700 }
-                              : rowKind === 'SUBSTITUTE'
-                                ? { background: '#dbeafe', color: '#1e40af', fontWeight: 700 }
-                                : { background: '#dcfce7', color: '#166534' }
+                            remaining === 0
+                              ? { background: '#dcfce7', color: '#166534', fontWeight: 700 }
+                              : effectiveReceived > 0
+                                ? { background: '#dbeafe', color: '#1e40af', fontWeight: 600 }
+                                : { background: '#f1f5f9', color: '#475569' }
                           }
                         >
-                          {UNIT_RECEIPT_KIND_TR[rowKind] ?? 'Planlanan'}
+                          {remaining === 0 ? '✓ Okutuldu' : `${effectiveReceived} / ${item.expectedQty}`}
                         </span>
-                        {rowKind === 'PLANNED' && (item.extraUnitCount ?? 0) > 0 && (
-                          <div style={{ marginTop: 3 }}>
-                            <span
-                              className="badge DRAFT"
-                              style={{ background: '#fef3c7', color: '#92400e', fontSize: 10.5, fontWeight: 700 }}
-                            >
-                              +{item.extraUnitCount} Fazlalık (+1)
-                            </span>
-                          </div>
-                        )}
                       </td>
                       <td>
                         <Link to={`/urunler/${item.variant.product.id}`}>{item.variant.product.name}</Link>
@@ -2100,7 +2346,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                 <thead>
                   <tr>
                     <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>ERP Seri No</th>
-                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Tür</th>
+                    <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Okutuldu</th>
                     <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Ürün</th>
                     <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Barkod</th>
                     <th style={{ position: 'sticky', top: 0, zIndex: 1, background: 'var(--surface)' }}>Durum</th>
@@ -2110,12 +2356,11 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                 </thead>
                 <tbody>
                   {(isBlindMode ? trip.units.slice(0, 3) : trip.units.slice(0, 250)).map((u) => {
-                    const rk =
-                      u.receiptKind === 'EXTRA' || u.receiptKind === 'SUBSTITUTE'
-                        ? u.receiptKind
-                        : /fazlalık|\+1/i.test(u.extraNote ?? '')
-                          ? 'EXTRA'
-                          : u.receiptKind || 'PLANNED';
+                    const isManualAdded = Boolean(u.extraNote?.includes('[MANUEL_EKLENDI]'));
+                    const isPrinted = printedUnitIds.has(u.id);
+                    const cleanExtraNote = u.extraNote
+                      ? u.extraNote.replace(/^\[MANUEL_EKLENDI\]\s*/, '').trim()
+                      : '';
                     return (
                     <tr key={u.id}>
                       <td><span className="code-pill">{u.erpSerial}</span></td>
@@ -2123,14 +2368,12 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                         <span
                           className="badge DRAFT"
                           style={
-                            rk === 'EXTRA'
-                              ? { background: '#fef3c7', color: '#92400e', fontWeight: 700 }
-                              : rk === 'SUBSTITUTE'
-                                ? { background: '#dbeafe', color: '#1e40af', fontWeight: 700 }
-                                : { background: '#dcfce7', color: '#166534' }
+                            isManualAdded
+                              ? { background: '#eff6ff', color: '#1d4ed8', fontWeight: 700 }
+                              : { background: '#dcfce7', color: '#166534', fontWeight: 600 }
                           }
                         >
-                          {UNIT_RECEIPT_KIND_TR[rk] ?? rk}
+                          {isManualAdded ? 'Manuel olarak eklendi' : '✓ Okutuldu'}
                         </span>
                       </td>
                       <td>
@@ -2168,7 +2411,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                                 🔗 {u.altCode}
                               </span>
                             )}
-                            {u.extraNote && <div className="muted" style={{ fontSize: 11.5 }}>{u.extraNote}</div>}
+                            {cleanExtraNote && <div className="muted" style={{ fontSize: 11.5 }}>{cleanExtraNote}</div>}
                           </div>
                         </div>
                       </td>
@@ -2193,11 +2436,23 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                         <button
                           type="button"
                           className="sm"
-                          onClick={() =>
-                            setPrintLabels([{ unitId: u.id, erpSerial: u.erpSerial, barcodeCode: u.barcodeCode ?? u.sku, productName: u.productName, altCode: u.altCode ?? undefined }])
+                          style={
+                            isManualAdded
+                              ? isPrinted
+                                ? { background: '#16a34a', color: '#fff', borderColor: '#15803d' }
+                                : { background: '#f59e0b', color: '#fff', borderColor: '#d97706', fontWeight: 700 }
+                              : undefined
                           }
+                          onClick={() => {
+                            markUnitPrinted(u.id);
+                            setPrintLabels([{ unitId: u.id, erpSerial: u.erpSerial, barcodeCode: u.barcodeCode ?? u.sku, productName: u.productName, altCode: u.altCode ?? undefined }]);
+                          }}
                         >
-                          Yazdır
+                          {isManualAdded
+                            ? isPrinted
+                              ? '✓ Basıldı (Tekrar)'
+                              : '🖨️ Yazdır (Basılmadı)'
+                            : 'Yazdır'}
                         </button>
                       </td>
                     </tr>
@@ -2304,7 +2559,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
 
             <div style={{ marginTop: 12, padding: 12, border: '1px solid #fde68a', background: '#fffbeb', borderRadius: 6 }}>
               <strong style={{ display: 'block', marginBottom: 6, color: '#92400e' }}>
-                2. Tedarikçinin Ekstra Kattığı Fazlalık Ürün mü? (+1 Ekstra · 40/40 sayacını bozmaz)
+                2. Siparişe Manuel Olarak Eklenecek Ekstra Ürün mü?
               </strong>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                 <input
@@ -2326,7 +2581,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                     )
                   }
                 >
-                  Fazlalık (+1) Olarak Al &amp; Etiket Bas
+                  Manuel Olarak Ekle &amp; Etiket Bas
                 </button>
               </div>
             </div>
@@ -2537,6 +2792,133 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {rescanModal && (
+        <div className="modal-backdrop" onClick={() => setRescanModal(null)}>
+          <form
+            className="modal"
+            style={{ maxWidth: 520, width: '95%' }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!rescanModal.correctedBarcode.trim() || !rescanModal.correctionReason.trim()) return;
+              const payload = { ...rescanModal };
+              setRescanModal(null);
+              await runBlindScan(payload.correctedBarcode.trim(), false, {
+                correctedFromBarcode: payload.wrongBarcode,
+                wrongBarcodeType: payload.wrongBarcodeType,
+                correctionReason: payload.correctionReason.trim(),
+              });
+            }}
+          >
+            <h2>
+              {rescanModal.mode === 'CONFIRM_OR_CORRECT'
+                ? '⚠️ Yanlış barkod okuttunuz, barkoddan emin misiniz?'
+                : 'Yanlış Okutulan Barkodu Düzelt & Tekrar Okut'}
+            </h2>
+            {rescanModal.mode === 'CONFIRM_OR_CORRECT' && (
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  background: '#fef2f2',
+                  border: '1px solid #fecaca',
+                  marginBottom: 12,
+                  fontSize: 13,
+                  color: '#7f1d1d',
+                }}
+              >
+                <div style={{ marginBottom: 8 }}>
+                  {rescanModal.reason === 'QUOTA_FULL'
+                    ? 'Bu barkod için sipariş adedi dolmuş görünüyor. Lütfen okuttuğunuz barkodu ürün üzerindeki barkodla karşılaştırın.'
+                    : 'Bu barkod sipariş listesinde bulunamadı. Lütfen okuttuğunuz barkodu ürün üzerindeki barkodla karşılaştırın.'}
+                </div>
+                <button
+                  type="button"
+                  className="danger"
+                  disabled={busy}
+                  onClick={async () => {
+                    const targetBarcode = rescanModal.wrongBarcode;
+                    setRescanModal(null);
+                    await runBlindScan(targetBarcode, false, undefined, true);
+                  }}
+                >
+                  Barkod Doğru — Kenara Ayrılanlara Ekle
+                </button>
+              </div>
+            )}
+            <div className="field">
+              <label>
+                {rescanModal.mode === 'CONFIRM_OR_CORRECT'
+                  ? 'Okutulan Barkod'
+                  : 'Yanlış Okutulan Barkod'}
+              </label>
+              <input className="mono" readOnly value={rescanModal.wrongBarcode} style={{ background: 'var(--surface-subtle)' }} />
+            </div>
+            {rescanModal.mode === 'CONFIRM_OR_CORRECT' && (
+              <div className="muted" style={{ fontSize: 12, marginBottom: 10 }}>
+                Yanlış barkodu okuttuysanız aşağıdan barkod türünü, nedenini ve doğru barkodu girip düzeltin:
+              </div>
+            )}
+            <div className="field">
+              <label>Yanlış Okutulan Barkod Türü *</label>
+              <select
+                required
+                value={rescanModal.wrongBarcodeType}
+                onChange={(e) =>
+                  setRescanModal({ ...rescanModal, wrongBarcodeType: e.target.value })
+                }
+              >
+                <option value="UPC">UPC Barkodu</option>
+                <option value="EAN-13">EAN-13 Barkodu</option>
+                <option value="SERIAL">Seri No (S/N)</option>
+                <option value="IMEI">IMEI</option>
+                <option value="CASE">Koli / Paket Barkodu</option>
+                <option value="INTERNAL">Tedarikçi / İç Kod</option>
+                <option value="QR">QR Kod</option>
+                <option value="OTHER">Diğer</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>Doğru Barkod (Tekrar Okutulacak Barkod) *</label>
+              <input
+                className="mono"
+                required
+                autoFocus
+                value={rescanModal.correctedBarcode}
+                onChange={(e) =>
+                  setRescanModal({ ...rescanModal, correctedBarcode: e.target.value })
+                }
+                placeholder="Doğru ürün barkodunu okutun veya yazın…"
+              />
+            </div>
+            <div className="field">
+              <label>Yanlış Okutma / Düzeltme Nedeni *</label>
+              <textarea
+                required
+                rows={3}
+                value={rescanModal.correctionReason}
+                onChange={(e) =>
+                  setRescanModal({ ...rescanModal, correctionReason: e.target.value })
+                }
+                placeholder="Örn: Kutu üzerindeki seri numarası / UPC barkodu okutulmuş…"
+              />
+            </div>
+            <div className="modal-actions">
+              <button type="button" onClick={() => setRescanModal(null)}>
+                Vazgeç
+              </button>
+              <button
+                type="submit"
+                className="primary"
+                disabled={busy || !rescanModal.correctedBarcode.trim() || !rescanModal.correctionReason.trim()}
+              >
+                Düzelt ve Tekrar Okut
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

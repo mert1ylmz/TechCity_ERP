@@ -10,6 +10,7 @@ const CatalogImport = React.lazy(() => import('../pages/CatalogImport').then((m)
 const EquivalenceGroups = React.lazy(() => import('../pages/EquivalenceGroups').then((m) => ({ default: m.EquivalenceGroups })));
 const GoodsReceipt = React.lazy(() => import('../pages/GoodsReceipt').then((m) => ({ default: m.GoodsReceipt })));
 const MyTasks = React.lazy(() => import('../pages/MyTasks').then((m) => ({ default: m.MyTasks })));
+const OrderStatuses = React.lazy(() => import('../pages/OrderStatuses').then((m) => ({ default: m.OrderStatuses })));
 const PreAccept = React.lazy(() => import('../pages/PreAccept').then((m) => ({ default: m.PreAccept })));
 const ProductDetail = React.lazy(() => import('../pages/ProductDetail').then((m) => ({ default: m.ProductDetail })));
 const ProductList = React.lazy(() => import('../pages/ProductList').then((m) => ({ default: m.ProductList })));
@@ -39,6 +40,8 @@ function renderComponentByPattern(pattern: string, isActive: boolean, me: Me) {
       return <ProductDetail me={me} />;
     case '/excel-aktarim':
       return <CatalogImport me={me} />;
+    case '/siparis-durumlari':
+      return <OrderStatuses me={me} />;
     case '/alim-partileri':
       return <PurchaseBatches me={me} />;
     case '/alim-partileri/:id':

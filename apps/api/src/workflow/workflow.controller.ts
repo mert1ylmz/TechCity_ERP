@@ -1,9 +1,11 @@
-import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Put, Query, Sse } from '@nestjs/common';
 import { AuditContext } from '../audit/audit.service';
-import { AuditCtx, AuthUser, CurrentUser, RequirePermissions } from '../auth/decorators';
+import { AuditCtx, AuthUser, CurrentUser, Public, RequirePermissions } from '../auth/decorators';
 import {
+  AddManualBatchItemDto,
   ApproveBatchSubstitutionDto,
   AssignBatchDto,
+  AssignOverageSubstituteDto,
   BindAlternateBarcodeDto,
   BindBatchItemBarcodeDto,
   BlindScanDto,
@@ -217,6 +219,29 @@ export class WorkflowController {
   }
 
   @RequirePermissions('batch.assign')
+  @Post('batches/:id/items/:itemId/assign-overage-substitute')
+  assignOverageAsSubstitute(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('itemId', ParseUUIDPipe) itemId: string,
+    @Body() dto: AssignOverageSubstituteDto,
+  ) {
+    return this.svc.assignOverageAsSubstitute(user, ctx, id, itemId, dto);
+  }
+
+  @RequirePermissions('batch.assign')
+  @Post('batches/:id/manual-add-item')
+  addManualBatchItem(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: AddManualBatchItemDto,
+  ) {
+    return this.svc.addManualBatchItem(user, ctx, id, dto);
+  }
+
+  @RequirePermissions('batch.assign')
   @Post('batches/:id/items/:itemId/bind-barcode')
   bindBatchItemBarcode(
     @CurrentUser() user: AuthUser,
@@ -274,6 +299,23 @@ export class WorkflowController {
     @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.svc.approveTripRejection(user, ctx, id);
+  }
+
+  @Public()
+  @Sse('trips/:id/events')
+  streamTripEvents(@Param('id', ParseUUIDPipe) id: string) {
+    return this.svc.streamTripEvents(id);
+  }
+
+  @RequirePermissions('warehouse.manage')
+  @Post('trips/:id/receivers')
+  updateTripReceivers(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: { receiverIds: string[] },
+  ) {
+    return this.svc.updateTripReceivers(user, ctx, id, body?.receiverIds ?? []);
   }
 
   @RequirePermissions('preaccept.write')
@@ -334,6 +376,17 @@ export class WorkflowController {
     @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.svc.approvePreAccept(user, ctx, id);
+  }
+
+  @RequirePermissions('batch.assign')
+  @Post('trips/:id/reject-pre-accept')
+  rejectPreAccept(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: { note?: string },
+  ) {
+    return this.svc.rejectPreAccept(user, ctx, id, body?.note);
   }
 
   @RequirePermissions('preaccept.write')

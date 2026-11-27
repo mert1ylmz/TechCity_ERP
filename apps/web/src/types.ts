@@ -91,7 +91,7 @@ export const BATCH_ITEM_RESOLUTION_TR: Record<string, string> = {
 
 export const UNIT_RECEIPT_KIND_TR: Record<string, string> = {
   PLANNED: 'Planlanan',
-  EXTRA: 'Fazlalık (+1)',
+  EXTRA: 'Manuel olarak eklendi',
   SUBSTITUTE: 'İkame (Muadil)',
 };
 

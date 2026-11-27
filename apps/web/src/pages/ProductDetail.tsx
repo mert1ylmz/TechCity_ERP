@@ -442,8 +442,8 @@ export function ProductDetail({ me }: { me: Me }) {
             {p.needsEnrichment && <span className="badge DRAFT">Bilgi Tamamlanmalı</span>}
             {p.readiness?.isReady && <span className="badge ACTIVE">E-Ticarete Hazır</span>}
             {(p.intakeSummary?.extraCount ?? 0) > 0 && (
-              <span className="badge DRAFT" style={{ background: '#fef3c7', color: '#92400e' }}>
-                Fazlalık (+{p.intakeSummary!.extraCount})
+              <span className="badge DRAFT" style={{ background: '#eff6ff', color: '#1d4ed8' }}>
+                Manuel olarak eklendi ({p.intakeSummary!.extraCount})
               </span>
             )}
             {(p.intakeSummary?.substituteCount ?? 0) > 0 && (
@@ -630,12 +630,12 @@ export function ProductDetail({ me }: { me: Me }) {
           (p.intakeSummary.batchNotes?.length ?? 0) > 0) && (
           <div className="card flush" style={{ borderLeft: '4px solid #f59e0b' }}>
             <div className="card-header">
-              <h2 style={{ margin: 0 }}>Dış Kabul &amp; İç Kabul İbareleri (Fazlalık / İkame / Eksik)</h2>
+              <h2 style={{ margin: 0 }}>Dış Kabul &amp; İç Kabul İbareleri (Manuel Eklenen / İkame / Eksik)</h2>
             </div>
             <div style={{ padding: '12px 20px', display: 'flex', flexDirection: 'column', gap: 10, fontSize: 13 }}>
               {p.intakeSummary.extraUnits && p.intakeSummary.extraUnits.length > 0 && (
                 <div>
-                  <strong style={{ color: '#92400e' }}>Fazlalık (+) Olarak Gelen Cihazlar ({p.intakeSummary.extraUnits.length} adet):</strong>
+                  <strong style={{ color: '#1d4ed8' }}>Manuel Olarak Eklenen Cihazlar ({p.intakeSummary.extraUnits.length} adet):</strong>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
                     {p.intakeSummary.extraUnits.map((u) => (
                       <div key={u.id}>

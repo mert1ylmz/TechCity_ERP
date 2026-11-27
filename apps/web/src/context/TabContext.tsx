@@ -25,6 +25,7 @@ export const ERP_ROUTES: RouteDefinition[] = [
   { pattern: '/alternatif-kodlar', title: 'Alternatif Kodlar (TCH-ALT)', icon: '🔗', closable: true },
   { pattern: '/markalar', title: 'Markalar', icon: '🏢', closable: true },
   { pattern: '/excel-aktarim', title: 'Excel İçe Aktarım', icon: '📊', closable: true },
+  { pattern: '/siparis-durumlari', title: 'Sipariş Durumları', icon: '📦', closable: true },
   { pattern: '/alim-partileri/:id', title: 'Parti Detayı', icon: '📋', closable: true },
   { pattern: '/alim-partileri', title: 'Alım Partileri', icon: '📑', closable: true },
   { pattern: '/on-kabul/:tripId', title: 'Dış Kabul Seferi', icon: '🚚', closable: true },

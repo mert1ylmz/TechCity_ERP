@@ -57,6 +57,15 @@ export const DEMO_ACCOUNTS: DemoAccount[] = [
     icon: '📥',
   },
   {
+    role: 'İç Kabul Görevlisi',
+    badge: 'İç Kabulcü 2',
+    name: 'Mert İçkabul 2',
+    email: 'malkabul2@techcity.local',
+    desc: 'İç kabulde eş zamanlı ERP seri okutma ve depo teslim alma',
+    color: '#0d9488',
+    icon: '📦',
+  },
+  {
     role: 'KK Yöneticisi',
     badge: 'Kalite Kontrol',
     name: 'Kazım Kalite',

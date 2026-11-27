@@ -1636,9 +1636,14 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
               <button className={result.batch ? '' : 'primary'}>Ürün Kataloğuna Git</button>
             </Link>
             {result.batch && (
-              <Link to={`/alim-partileri/${result.batch.id}`}>
-                <button className="primary">Sipariş Belgesi &amp; Kabule Git ({result.batch.referenceNo}) →</button>
-              </Link>
+              <>
+                <Link to="/siparis-durumlari">
+                  <button className="primary">📊 Sipariş Durumlarını Gör</button>
+                </Link>
+                <Link to={`/alim-partileri/${result.batch.id}`}>
+                  <button>Sipariş Belgesi &amp; Kabule Git ({result.batch.referenceNo}) →</button>
+                </Link>
+              </>
             )}
             <button type="button" onClick={() => switchMode(importMode)}>
               Yeni Belge Yükle
