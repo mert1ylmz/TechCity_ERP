@@ -55,7 +55,7 @@ function buildPrintHtml(labels: PrintableLabel[]): string {
       const rects1 = b1.bars.map((b) => `<rect x="${b.x}" y="0" width="${b.w}" height="40" fill="#000"/>`).join('');
       const rects2 = b2.bars.map((b) => `<rect x="${b.x}" y="0" width="${b.w}" height="40" fill="#000"/>`).join('');
       const gradeHtml = l.grade ? `<span class="grade-box">${escapeHtml(l.grade.toUpperCase())}</span>` : '';
-      const shortName = formatClientLabelName(l, l.grade ? 28 : 34);
+      const shortName = formatClientLabelName(l, l.grade ? 54 : 64);
 
       return `
         <div class="label">

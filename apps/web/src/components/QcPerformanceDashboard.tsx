@@ -67,6 +67,11 @@ interface PerformanceResponse {
       deltaPct: number;
     }>;
   }>;
+  dailyTrend?: Array<{
+    date: string;
+    completedCount: number;
+    avgDurationSeconds: number;
+  }>;
   filterOptions: {
     categories: Array<{
       id: string;
@@ -280,6 +285,216 @@ export function QcPerformanceDashboard({
           </div>
         </div>
       </div>
+
+      {/* Günlük Trend (Line Chart) & Personel İş Yükü (Donut Chart) */}
+      {(() => {
+        const trend = data?.dailyTrend ?? [];
+        const maxTrendCount = Math.max(1, ...trend.map((d) => d.completedCount));
+        const chartW = 460;
+        const chartH = 140;
+        const padX = 28;
+        const padY = 18;
+        const innerW = chartW - padX * 2;
+        const innerH = chartH - padY * 2;
+        const points = trend.map((d, i) => {
+          const x = trend.length <= 1 ? chartW / 2 : padX + (i / (trend.length - 1)) * innerW;
+          const y = padY + innerH - (d.completedCount / maxTrendCount) * innerH;
+          return { ...d, x, y };
+        });
+        const polyPoints = points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+
+        const staffList = (data?.staff ?? []).filter((s) => s.completedCount > 0);
+        const totalStaffDone = staffList.reduce((sum, s) => sum + s.completedCount, 0);
+        const colors = ['#2563eb', '#059669', '#d97706', '#7c3aed', '#db2777', '#0891b2'];
+        const radius = 48;
+        const circumference = 2 * Math.PI * radius;
+        let accOffset = 0;
+
+        return (
+          <div className="responsive-split-grid">
+            <div className="card" style={{ marginBottom: 0 }}>
+              <h3 style={{ marginTop: 0, fontSize: 14.5 }}>📈 Günlük Tamamlanan Muayene Trendi</h3>
+              {trend.length === 0 ? (
+                <div className="muted" style={{ fontSize: 12.5 }}>Henüz günlük trend verisi yok.</div>
+              ) : (
+                <div>
+                  <svg viewBox={`0 0 ${chartW} ${chartH}`} style={{ width: '100%', height: 150, display: 'block' }}>
+                    <line x1={padX} y1={padY + innerH} x2={chartW - padX} y2={padY + innerH} stroke="#cbd5e1" strokeWidth="1" />
+                    {points.length > 1 && (
+                      <polyline
+                        fill="none"
+                        stroke="#2563eb"
+                        strokeWidth="2.5"
+                        strokeLinejoin="round"
+                        strokeLinecap="round"
+                        points={polyPoints}
+                      />
+                    )}
+                    {points.map((p) => (
+                      <g key={p.date}>
+                        <circle cx={p.x} cy={p.y} r="4" fill="#2563eb" stroke="#fff" strokeWidth="1.5">
+                          <title>{`${p.date}: ${p.completedCount} adet · Ort: ${formatDuration(p.avgDurationSeconds)}`}</title>
+                        </circle>
+                        <text x={p.x} y={Math.max(11, p.y - 7)} textAnchor="middle" fontSize="9.5" fill="#1e293b" fontWeight="700">
+                          {p.completedCount}
+                        </text>
+                      </g>
+                    ))}
+                  </svg>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                    <span>{trend[0]?.date}</span>
+                    <span>{trend[trend.length - 1]?.date}</span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="card" style={{ marginBottom: 0 }}>
+              <h3 style={{ marginTop: 0, fontSize: 14.5 }}>🍩 Personel İş Yükü Dağılımı</h3>
+              {totalStaffDone === 0 ? (
+                <div className="muted" style={{ fontSize: 12.5 }}>Henüz tamamlanan muayene verisi yok.</div>
+              ) : (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 18, flexWrap: 'wrap' }}>
+                  <svg viewBox="0 0 130 130" style={{ width: 126, height: 126, flexShrink: 0 }}>
+                    {staffList.map((s, idx) => {
+                      const frac = s.completedCount / totalStaffDone;
+                      const dash = frac * circumference;
+                      const offset = -accOffset;
+                      accOffset += dash;
+                      return (
+                        <circle
+                          key={s.inspectorId}
+                          cx="65"
+                          cy="65"
+                          r={radius}
+                          fill="transparent"
+                          stroke={colors[idx % colors.length]}
+                          strokeWidth="18"
+                          strokeDasharray={`${dash} ${circumference - dash}`}
+                          strokeDashoffset={offset}
+                          transform="rotate(-90 65 65)"
+                        >
+                          <title>{`${s.inspectorName}: ${s.completedCount} adet (${Math.round(frac * 100)}%)`}</title>
+                        </circle>
+                      );
+                    })}
+                    <text x="65" y="62" textAnchor="middle" fontSize="15" fontWeight="700" fill="#0f172a">
+                      {totalStaffDone}
+                    </text>
+                    <text x="65" y="76" textAnchor="middle" fontSize="9.5" fill="#64748b">
+                      Toplam
+                    </text>
+                  </svg>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1, minWidth: 150 }}>
+                    {staffList.map((s, idx) => {
+                      const pct = Math.round((s.completedCount / totalStaffDone) * 100);
+                      return (
+                        <div key={s.inspectorId} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12 }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <span style={{ width: 10, height: 10, borderRadius: 3, background: colors[idx % colors.length], display: 'inline-block' }} />
+                            <span>{s.inspectorName}</span>
+                          </span>
+                          <span className="muted">
+                            <strong>{s.completedCount}</strong> ({pct}%)
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Kategori Bazlı & Personel Bazlı Performans Grafikleri */}
+      {(() => {
+        const catRows = (data?.categories ?? []).slice(0, 8);
+        const maxCatCount = Math.max(1, ...catRows.map((c) => c.completedCount));
+        const staffRows = (data?.staff ?? []).slice(0, 8);
+        const maxStaffCount = Math.max(1, ...staffRows.map((s) => s.completedCount));
+        return (
+          <div className="responsive-split-grid">
+            <div className="card" style={{ marginBottom: 0 }}>
+              <h3 style={{ marginTop: 0, fontSize: 14.5 }}>📊 Kategori Bazlı Performans</h3>
+              {catRows.length === 0 ? (
+                <div className="muted" style={{ fontSize: 12.5 }}>Henüz tamamlanan kategori verisi yok.</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {catRows.map((c) => {
+                    const pct = Math.max(4, Math.round((c.completedCount / maxCatCount) * 100));
+                    const overTarget =
+                      c.targetMinutes != null &&
+                      c.avgDurationSeconds != null &&
+                      c.avgDurationSeconds > c.targetMinutes * 60;
+                    const label = c.categoryPath?.length ? c.categoryPath[c.categoryPath.length - 1] : c.categoryName;
+                    return (
+                      <div key={c.categoryId}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 3 }}>
+                          <span style={{ fontWeight: 600 }} title={c.categoryPath?.join(' › ') ?? c.categoryName}>
+                            {label}
+                          </span>
+                          <span className="muted">
+                            <strong>{c.completedCount}</strong> adet · Ort: {formatDuration(c.avgDurationSeconds)}
+                            {c.targetMinutes ? ` (Hedef: ${c.targetMinutes} dk)` : ''}
+                          </span>
+                        </div>
+                        <div style={{ height: 10, borderRadius: 999, background: '#e2e8f0', overflow: 'hidden' }}>
+                          <div
+                            style={{
+                              width: `${pct}%`,
+                              height: '100%',
+                              borderRadius: 999,
+                              background: overTarget ? '#ef4444' : '#2563eb',
+                              transition: 'width 0.3s ease',
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="card" style={{ marginBottom: 0 }}>
+              <h3 style={{ marginTop: 0, fontSize: 14.5 }}>👥 Personel Bazlı Performans</h3>
+              {staffRows.length === 0 ? (
+                <div className="muted" style={{ fontSize: 12.5 }}>Henüz tamamlanan personel verisi yok.</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {staffRows.map((s) => {
+                    const pct = Math.max(4, Math.round((s.completedCount / maxStaffCount) * 100));
+                    return (
+                      <div key={s.inspectorId}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 3 }}>
+                          <span style={{ fontWeight: 600 }}>{s.inspectorName}</span>
+                          <span className="muted">
+                            <strong>{s.completedCount}</strong> adet · Ort: {formatDuration(s.avgDurationSeconds)}
+                            {s.inProgressCount > 0 ? ` · Elde: ${s.inProgressCount}` : ''}
+                          </span>
+                        </div>
+                        <div style={{ height: 10, borderRadius: 999, background: '#e2e8f0', overflow: 'hidden' }}>
+                          <div
+                            style={{
+                              width: `${pct}%`,
+                              height: '100%',
+                              borderRadius: 999,
+                              background: '#059669',
+                              transition: 'width 0.3s ease',
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Bölüm 1: Anlık Elde Bekleyen / Geciken Ürünler */}
       <div className="card flush">

@@ -3092,7 +3092,7 @@ export class WorkflowService {
           // StockMovement salt-eklemeli (append-only) olduğu için birimler silinmez, sefer ve ön-kabul birimleri iptal edilir.
           await tx.unit.updateMany({
             where: { preAcceptTripId: id, status: 'PRE_ACCEPTED' },
-            data: { status: 'CANCELLED', locationId: null },
+            data: { status: 'CANCELLED' },
           });
           await tx.preAcceptTrip.update({
             where: { id },

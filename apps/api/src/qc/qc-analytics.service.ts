@@ -251,6 +251,7 @@ export class QcAnalyticsService {
     const staffDurationsMap = new Map<string, number[]>();
     const staffCatDurationsMap = new Map<string, Map<string, number[]>>();
 
+    const dailyDurationsMap = new Map<string, number[]>();
     for (const row of completedRows as any[]) {
       const completedAt = row.completedAt ? new Date(row.completedAt) : null;
       const startedAt = row.startedAt ? new Date(row.startedAt) : null;
@@ -262,6 +263,9 @@ export class QcAnalyticsService {
           : Math.max(0, Math.round((completedAt.getTime() - startedAt.getTime()) / 1000));
 
       allDurations.push(durationSeconds);
+      const dayKey = completedAt.toISOString().slice(0, 10);
+      if (!dailyDurationsMap.has(dayKey)) dailyDurationsMap.set(dayKey, []);
+      dailyDurationsMap.get(dayKey)!.push(durationSeconds);
 
       const catId: string = row.unit?.variant?.product?.categoryId ?? 'UNCATEGORIZED';
       if (!catDurationsMap.has(catId)) catDurationsMap.set(catId, []);
@@ -463,6 +467,13 @@ export class QcAnalyticsService {
       activeUnits,
       categories,
       staff,
+      dailyTrend: Array.from(dailyDurationsMap.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([date, list]) => ({
+          date,
+          completedCount: list.length,
+          avgDurationSeconds: Math.round(list.reduce((s, v) => s + v, 0) / list.length),
+        })),
       filterOptions: {
         categories: categoryRows
           .map((c) => ({

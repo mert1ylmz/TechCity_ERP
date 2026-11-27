@@ -5,6 +5,7 @@ import { api } from '../api';
 import { Me } from '../App';
 import { useUiFeedback } from '../context/UiFeedbackContext';
 import { CategoryPath } from '../components/CategoryPath';
+import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { LOCATION_TYPE_TR, QC_GRADES, SUPPLIER_CHANNEL_TR, UNIT_STATUS_TR, WAREHOUSE_CATEGORY_TR } from '../types';
 import { playScanTone, ScanToneType } from '../utils/scanSound';
 
@@ -169,6 +170,7 @@ export function Warehouses({ me }: { me: Me }) {
   const [putawayLocationId, setPutawayLocationId] = useState('');
   const [putawayNote, setPutawayNote] = useState('');
   const [busy, setBusy] = useState(false);
+  const [printLabels, setPrintLabels] = useState<PrintableLabel[] | null>(null);
 
   // ── YENİ: HEDEF RAF ODAKLI SERİ YERLEŞTİRME & KAPASİTE / TRANSFER İSTASYONU ──
   const [stationMode, setStationMode] = useState<'RAPID_PUTAWAY' | 'SHELF_AUDIT'>('RAPID_PUTAWAY');
@@ -323,7 +325,7 @@ export function Warehouses({ me }: { me: Me }) {
 
   const handleLockShelfByBarcode = (e: FormEvent) => {
     e.preventDefault();
-    const clean = shelfLockInput.trim();
+    const clean = shelfLockInput.trim().replace(/\*/g, '-');
     if (!clean) return;
     setError('');
     setSuccess('');
@@ -457,7 +459,7 @@ export function Warehouses({ me }: { me: Me }) {
   const handleRapidScanSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!lockedLocation) return;
-    const clean = rapidScanInput.trim();
+    const clean = rapidScanInput.trim().replace(/\*/g, '-');
     if (!clean) return;
 
     // Akıllı 'Raf Değiştir' Komutu: Ürün kutusuna doğrudan başka bir raf kodu okutulduysa hedef rafı değiştir!
@@ -2334,6 +2336,22 @@ export function Warehouses({ me }: { me: Me }) {
                     <span className="badge neutral">{w.locations.length} raf · {totalInWh} cihaz</span>
                     <button
                       type="button"
+                      className="sm"
+                      onClick={() =>
+                        setPrintLabels([
+                          {
+                            unitId: w.id,
+                            erpSerial: w.code ?? w.name,
+                            barcodeCode: w.code ?? w.name,
+                            productName: `DEPO: ${w.name}`,
+                          },
+                        ])
+                      }
+                    >
+                      🏷️ Depo Barkodu
+                    </button>
+                    <button
+                      type="button"
                       className="sm primary"
                       onClick={() => setScope({ type: 'warehouse', id: w.id, label: `${w.code ?? w.name} — ${w.name}` })}
                     >
@@ -2434,6 +2452,22 @@ export function Warehouses({ me }: { me: Me }) {
                           </td>
                           <td onClick={(e) => e.stopPropagation()}>
                             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="sm"
+                                onClick={() =>
+                                  setPrintLabels([
+                                    {
+                                      unitId: l.id,
+                                      erpSerial: l.code,
+                                      barcodeCode: `${w.code ?? w.name}-${l.code}`,
+                                      productName: `${w.name} / ${l.code} (${LOCATION_TYPE_TR[l.type] ?? l.type})`,
+                                    },
+                                  ])
+                                }
+                              >
+                                🏷️ Barkod
+                              </button>
                               {canPutaway && (
                                 <button
                                   type="button"
@@ -2657,6 +2691,8 @@ export function Warehouses({ me }: { me: Me }) {
           })}
         </>
       )}
+
+      {printLabels && <LabelPrintModal labels={printLabels} onClose={() => setPrintLabels(null)} />}
     </>
   );
 }

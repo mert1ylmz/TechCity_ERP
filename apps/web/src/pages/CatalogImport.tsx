@@ -2588,6 +2588,30 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
                           )}
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div style={{ fontWeight: 500, wordBreak: 'break-word' }}>{r.name}</div>
+                            {r.action === 'USE_EXISTING' && r.matches.length > 0 && (() => {
+                              const mc = r.matches.find((m) => m.variantId === r.targetVariantId) ?? r.matches[0];
+                              if (!mc) return null;
+                              return (
+                                <div
+                                  style={{
+                                    marginTop: 4,
+                                    padding: '4px 8px',
+                                    borderRadius: 6,
+                                    background: '#f0fdf4',
+                                    border: '1px solid #bbf7d0',
+                                    fontSize: 11.5,
+                                    color: '#166534',
+                                  }}
+                                >
+                                  ✓ Eşleşen Kart:{' '}
+                                  <Link to={`/urunler/${mc.productId}`} style={{ fontWeight: 700, color: '#15803d' }}>
+                                    {mc.productName}
+                                  </Link>
+                                  {mc.sku ? ` · SKU: ${mc.sku}` : ''}
+                                  {mc.productStatus ? ` · ${mc.productStatus}` : ''}
+                                </div>
+                              );
+                            })()}
                             {(() => {
                               const bn = resolveBrandNotice(r);
                               if (!bn.isNewBrand) return null;
