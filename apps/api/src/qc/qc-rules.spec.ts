@@ -97,4 +97,14 @@ describe('qc-rules', () => {
     expect(checkShelfGradeCompatibility('E1', 'OUT-01', null, 'OUTLET', 'SELLABLE_SHELF').compatible).toBe(false);
     expect(checkShelfGradeCompatibility('E1', 'SRV-01', null, 'SERVICE', 'SERVICE').compatible).toBe(true);
   });
+
+  it('kalite derecesi olmayan (QC_PENDING) ürünleri genel raflara kabul eder, dereceli raflara almaz', () => {
+    expect(checkShelfGradeCompatibility(null, 'KK-BEKLEYEN-01', null, 'STAGING', 'STAGING').compatible).toBe(true);
+    expect(checkShelfGradeCompatibility(null, 'A01', null, 'SELLABLE', 'SELLABLE_SHELF').compatible).toBe(false);
+    expect(checkShelfGradeCompatibility(null, 'GENEL-01', 'B', 'SELLABLE', 'SELLABLE_SHELF').compatible).toBe(false);
+    expect(inferExpectedGradeForLocation('D4-01')).toBe('D4');
+    expect(inferExpectedGradeForLocation('E6-02')).toBe('E6');
+    expect(suggestWarehouseCategoryForGrade('E4')).toBe('SCRAP');
+    expect(suggestWarehouseCategoryForGrade('E1')).toBe('SERVICE');
+  });
 });

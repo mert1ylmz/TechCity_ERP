@@ -917,6 +917,17 @@ export class QcService {
         throw new BadRequestException(`Bu cihaz şu an kalite kontrol aşamasında değil (Durum: ${unit.status})`);
       }
 
+      const latestTransferItem = await tx.qcTransferItem.findFirst({
+        where: { unitId: unit.id, transfer: { status: 'ACCEPTED' } },
+        orderBy: { transfer: { acceptedAt: 'desc' } },
+        include: { transfer: { select: { handedOverToId: true } } },
+      });
+      if (latestTransferItem && latestTransferItem.transfer.handedOverToId !== user.id) {
+        throw new ForbiddenException(
+          `Bu ürün (${clean}) size teslim edilmemiş! Yalnızca ürünün teslim edildiği personel kalite kontrol sürecini yürütebilir.`,
+        );
+      }
+
       if (unit.status === 'QC_PENDING') {
         const now = new Date();
         await tx.qcInspection.create({
@@ -1044,7 +1055,9 @@ export class QcService {
       const startedAt = openInspection?.startedAt ?? unit.qcStartedAt ?? now;
       const durationSeconds = Math.max(0, Math.round((now.getTime() - startedAt.getTime()) / 1000));
 
+      let inspectionId: string;
       if (openInspection) {
+        inspectionId = openInspection.id;
         await tx.qcInspection.update({
           where: { id: openInspection.id },
           data: {
@@ -1058,7 +1071,7 @@ export class QcService {
           },
         });
       } else {
-        await tx.qcInspection.create({
+        const createdInsp = await tx.qcInspection.create({
           data: {
             unitId: unit.id,
             inspectorId: user.id,
@@ -1070,6 +1083,18 @@ export class QcService {
             completedAt: now,
             durationSeconds,
           },
+        });
+        inspectionId = createdInsp.id;
+      }
+
+      if (Array.isArray(dto.checkpoints) && dto.checkpoints.length > 0) {
+        await tx.qcInspectionCheckpoint.createMany({
+          data: dto.checkpoints.map((c) => ({
+            inspectionId,
+            templateId: c.templateId || null,
+            label: String(c.label || '').slice(0, 200),
+            passed: Boolean(c.passed),
+          })),
         });
       }
 
@@ -1765,7 +1790,10 @@ export class QcService {
           throw new BadRequestException(`${u.erpSerial.trim()} çıkış için uygun durumda değil (${u.status})`);
         }
         const ov = overrideMap.get(item.unitId);
-        const decision: QcReleaseDecision = ov?.decision ?? item.decision;
+        let decision: QcReleaseDecision = ov?.decision ?? item.decision;
+        if (item.grade === 'E4' || u.qcGrade === 'E4') {
+          decision = 'SCRAP';
+        }
         const issueDescription = ov?.issueDescription?.trim() || item.issueDescription || u.qcNotes || 'QC sonrası servis';
         const externalVendor = ov?.externalVendor?.trim() || item.externalVendor || null;
 
@@ -2008,6 +2036,15 @@ export class QcService {
 
       const mismatches: { erpSerial: string; actualGrade: string | null; expectedGrade: string | null; reason: string }[] = [];
       for (const u of units) {
+        if (u.qcGrade === 'E4' && loc.type !== 'SCRAP' && loc.warehouse?.category !== 'SCRAP') {
+          mismatches.push({
+            erpSerial: u.erpSerial.trim(),
+            actualGrade: 'E4',
+            expectedGrade: 'SCRAP',
+            reason: 'E4 (Hurda) kalite derecesine sahip ürünler stoğa eklenemez; yalnızca Hurda (SCRAP) rafına alınabilir.',
+          });
+          continue;
+        }
         const compat = checkShelfGradeCompatibility(
           u.qcGrade,
           loc.code,
@@ -2497,6 +2534,1352 @@ export class QcService {
   }
 
   // ── Geçmiş QC Muayeneleri & Süreç Olayları ──
+  async listCheckpoints(categoryId?: string, brandId?: string, productId?: string) {
+    const where: any = {};
+    if (categoryId) where.categoryId = categoryId;
+    if (brandId) where.brandId = brandId;
+    if (productId) where.productId = productId;
+    const rows = await this.prisma.qcCheckpointTemplate.findMany({
+      where,
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+    });
+    const catIds = [...new Set(rows.map((r) => r.categoryId).filter((x): x is string => Boolean(x)))];
+    const brandIds = [...new Set(rows.map((r) => r.brandId).filter((x): x is string => Boolean(x)))];
+    const [cats, brands] = await Promise.all([
+      catIds.length ? this.prisma.category.findMany({ where: { id: { in: catIds } }, select: { id: true, name: true } }) : [],
+      brandIds.length ? this.prisma.brand.findMany({ where: { id: { in: brandIds } }, select: { id: true, name: true } }) : [],
+    ]);
+    const catMap = new Map(cats.map((c) => [c.id, c.name]));
+    const brandMap = new Map(brands.map((b) => [b.id, b.name]));
+    return rows.map((r) => ({
+      ...r,
+      categoryName: r.categoryId ? catMap.get(r.categoryId) ?? r.categoryId : null,
+      brandName: r.brandId ? brandMap.get(r.brandId) ?? r.brandId : null,
+    }));
+  }
+
+  async getCheckpointsForProduct(categoryId?: string | null, brandId?: string | null) {
+    const orConditions: any[] = [{ categoryId: null, brandId: null }];
+    if (categoryId) {
+      orConditions.push({ categoryId, brandId: null });
+      if (brandId) {
+        orConditions.push({ categoryId, brandId });
+      }
+    }
+    return this.prisma.qcCheckpointTemplate.findMany({
+      where: { isActive: true, OR: orConditions },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+    });
+  }
+
+  async createCheckpoint(dto: {
+    title: string;
+    productId?: string | null;
+    categoryId?: string | null;
+    brandId?: string | null;
+    inputType?: string;
+    isRequired?: boolean;
+    sortOrder?: number;
+    status?: string;
+  }) {
+    if (!dto.title?.trim()) throw new BadRequestException('Checkpoint başlığı zorunludur');
+    const st = dto.status || 'ACTIVE';
+    return this.prisma.qcCheckpointTemplate.create({
+      data: {
+        title: dto.title.trim(),
+        productId: dto.productId || null,
+        categoryId: dto.categoryId || null,
+        brandId: dto.brandId || null,
+        inputType: dto.inputType || 'BOOLEAN',
+        isRequired: dto.isRequired ?? true,
+        sortOrder: dto.sortOrder ?? 0,
+        status: st,
+        isActive: st === 'ACTIVE',
+      },
+    });
+  }
+
+  async updateCheckpoint(
+    id: string,
+    dto: { title?: string; isRequired?: boolean; isActive?: boolean; sortOrder?: number },
+  ) {
+    return this.prisma.qcCheckpointTemplate.update({
+      where: { id },
+      data: {
+        ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
+        ...(dto.isRequired !== undefined ? { isRequired: dto.isRequired } : {}),
+        ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+        ...(dto.sortOrder !== undefined ? { sortOrder: dto.sortOrder } : {}),
+      },
+    });
+  }
+
+  async deleteCheckpoint(id: string) {
+    return this.prisma.qcCheckpointTemplate.delete({ where: { id } });
+  }
+
+  /** Aynı kategori ve markadaki benzer ürünleri listeler (yönetici onaylı checkpoint yayma için) */
+  async getSimilarProductsForCheckpoints(productId: string) {
+    const prod = await this.prisma.product.findUnique({
+      where: { id: productId },
+      select: { id: true, categoryId: true, brandId: true },
+    });
+    if (!prod) throw new NotFoundException('Ürün bulunamadı');
+    return this.prisma.product.findMany({
+      where: {
+        id: { not: productId },
+        categoryId: prod.categoryId,
+        brandId: prod.brandId,
+      },
+      select: { id: true, name: true, model: true },
+      orderBy: { name: 'asc' },
+      take: 30,
+    });
+  }
+
+  /** Ürüne özel aktif checkpointleri seçilen benzer ürünlere tekrar oluşturmadan kopyalar */
+  async copyCheckpointsToSimilar(sourceProductId: string, targetProductIds: string[]) {
+    const targets = [...new Set(targetProductIds ?? [])].filter((id) => id && id !== sourceProductId);
+    if (targets.length === 0) throw new BadRequestException('En az 1 hedef ürün seçilmelidir');
+    const sourceCps = await this.prisma.qcCheckpointTemplate.findMany({
+      where: { productId: sourceProductId, isActive: true },
+      orderBy: { sortOrder: 'asc' },
+    });
+    if (sourceCps.length === 0) {
+      throw new BadRequestException('Kaynak üründe aktif checkpoint bulunamadı (önce şemayı onaylayın)');
+    }
+    let copiedCount = 0;
+    for (const targetId of targets) {
+      const existing = await this.prisma.qcCheckpointTemplate.findMany({
+        where: { productId: targetId },
+        select: { title: true },
+      });
+      const normSet = new Set(existing.map((e) => e.title.trim().toLowerCase()));
+      for (const cp of sourceCps) {
+        if (normSet.has(cp.title.trim().toLowerCase())) continue;
+        await this.prisma.qcCheckpointTemplate.create({
+          data: {
+            title: cp.title,
+            productId: targetId,
+            inputType: cp.inputType,
+            isRequired: cp.isRequired,
+            sortOrder: cp.sortOrder,
+            status: 'ACTIVE',
+            isActive: true,
+          },
+        });
+        copiedCount += 1;
+      }
+    }
+    return { copiedCount, targetProductCount: targets.length };
+  }
+
+  // ─── İnteraktif Parça Şeması, Sarf Stok & E4 Geri Kazanım (Faz 1) ──────
+
+  async getProductSchema(productId: string) {
+    const schema = await this.prisma.productSchema.findFirst({
+      where: { productId, isActive: true },
+      orderBy: { version: 'desc' },
+      include: {
+        parts: {
+          orderBy: { partCode: 'asc' },
+          include: {
+            stocks: true,
+            compatibilities: {
+              include: {
+                group: {
+                  include: {
+                    parts: {
+                      include: {
+                        schemaPart: { include: { stocks: true } },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!schema) return null;
+    return {
+      ...schema,
+      parts: schema.parts.map((pt) => {
+        const compatibleStock = pt.compatibilities.reduce(
+          (s, c) =>
+            s +
+            c.group.parts.reduce(
+              (ps, gp) =>
+                gp.schemaPartId === pt.id
+                  ? ps
+                  : ps + gp.schemaPart.stocks.reduce((ss, st) => ss + st.quantityAvailable, 0),
+              0,
+            ),
+          0,
+        );
+        return { ...pt, compatibleStock };
+      }),
+    };
+  }
+
+  async createProductSchema(dto: { productId: string; baseImageUrl: string; sourceType?: string }) {
+    if (!dto.baseImageUrl?.trim()) throw new BadRequestException('Şema görsel URL zorunludur');
+    return this.prisma.$transaction(async (tx) => {
+      const latest = await tx.productSchema.findFirst({
+        where: { productId: dto.productId },
+        orderBy: { version: 'desc' },
+        select: { version: true },
+      });
+      const nextVer = (latest?.version ?? 0) + 1;
+      await tx.productSchema.updateMany({
+        where: { productId: dto.productId, isActive: true },
+        data: { isActive: false },
+      });
+      await tx.product.update({
+        where: { id: dto.productId },
+        data: { isModular: true, qcMethod: 'COMPONENT_BASED' },
+      });
+      return tx.productSchema.create({
+        data: {
+          productId: dto.productId,
+          version: nextVer,
+          baseImageUrl: dto.baseImageUrl.trim(),
+          sourceType: dto.sourceType || 'MANUAL',
+          status: 'DRAFT',
+          isActive: true,
+        },
+        include: { parts: true },
+      });
+    });
+  }
+
+  async verifyProductSchema(schemaId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.productSchema.update({
+        where: { id: schemaId },
+        data: { status: 'VERIFIED' },
+      });
+      await tx.qcCheckpointTemplate.updateMany({
+        where: { productId: updated.productId, status: 'DRAFT' },
+        data: { status: 'ACTIVE', isActive: true },
+      });
+      return updated;
+    });
+  }
+
+  async deleteProductSchema(schemaId: string) {
+    return this.prisma.productSchema.delete({
+      where: { id: schemaId },
+    });
+  }
+
+  /** AI destekli (Gemini) veya ürün görseli tabanlı otomatik parça şeması üretir ve ürün kartına bağlar */
+  async generateAiProductSchema(productId: string, forceNewVersion = false) {
+    const existing = await this.getProductSchema(productId);
+    if (existing && !forceNewVersion) return existing;
+    const nextVersion = existing ? existing.version + 1 : 1;
+
+    const product = await this.prisma.product.findUnique({
+      where: { id: productId },
+      include: { brand: { select: { name: true } }, category: { select: { name: true } } },
+    });
+    if (!product) throw new NotFoundException('Ürün bulunamadı');
+
+    let baseImageUrl = product.imageUrl || product.images?.[0] || '/placeholder-product.png';
+    let parts: { partCode: string; partName: string; coordX: number; coordY: number; isSalvageable: boolean }[] = [];
+    let isModular = true;
+    let aiMeta: any = { mode: 'FALLBACK' };
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (apiKey) {
+      try {
+        // Adım 1 & 2: Google Search Grounding ile Modülerlik + Parça Ağacı Çıkarımı
+        const prompt = `Sen bir elektronik/ev aletleri teknik servis uzmanısın.
+Ürün: "${product.name}" | Marka: "${product.brand?.name ?? ''}" | Kategori: "${product.category?.name ?? ''}"
+Bu ürünün tamir edilebilir veya E4 hurdadan kurtarılabilir modüler parçalarını JSON olarak döndür:
+{
+  "is_modular": true/false,
+  "parts": [
+    { "partCode": "A1", "partName": "Parça Adı", "coordX": 50, "coordY": 40, "isSalvageable": true }
+  ]
+}
+Sadece geçerli JSON döndür. En fazla 6 temel parça yaz.`;
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: prompt }] }],
+              generationConfig: { responseMimeType: 'application/json' },
+            }),
+            signal: AbortSignal.timeout(20000),
+          },
+        );
+        if (res.ok) {
+          const json: any = await res.json();
+          const txt = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (txt) {
+            const parsed = JSON.parse(txt);
+            isModular = Boolean(parsed.is_modular ?? true);
+            if (Array.isArray(parsed.parts)) {
+              parts = parsed.parts.slice(0, 8).map((p: any, idx: number) => ({
+                partCode: String(p.partCode || `A${idx + 1}`).slice(0, 10).toUpperCase(),
+                partName: String(p.partName || `Parça ${idx + 1}`).slice(0, 140),
+                coordX: Math.min(92, Math.max(8, Number(p.coordX) || 25 + (idx % 3) * 25)),
+                coordY: Math.min(92, Math.max(8, Number(p.coordY) || 25 + Math.floor(idx / 3) * 30)),
+                isSalvageable: p.isSalvageable !== false,
+              }));
+            }
+            aiMeta = { mode: 'GEMINI_FLASH_GROUNDED', raw: parsed };
+          }
+        }
+
+        // Adım 3: Yazısız Patlatılmış Görsel Üretimi (gemini-2.5-flash-image) + Adım 4: Vision Grounding
+        if (isModular && parts.length > 0) {
+          const imgPrompt = `Create a clean, isometric exploded-view technical illustration of "${product.brand?.name ?? ''} ${product.name}". Separate all main components and detachable spare parts floating neatly in alignment on a solid light-gray (#F4F5F7) studio background. CRITICAL RULE: Do NOT include any text, letters, numbers, labels, arrows, dashed lines, or watermarks anywhere in the image. Purely visual components only.`;
+          const imgRes = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent?key=${encodeURIComponent(apiKey)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [{ parts: [{ text: imgPrompt }] }],
+                generationConfig: { responseModalities: ['IMAGE'] },
+              }),
+            },
+          );
+          if (imgRes.ok) {
+            const imgJson: any = await imgRes.json();
+            const imgPart = imgJson?.candidates?.[0]?.content?.parts?.find((p: any) => p?.inlineData?.data);
+            const b64 = imgPart?.inlineData?.data;
+            const mime = imgPart?.inlineData?.mimeType || 'image/png';
+            const ext = mime.includes('jpeg') || mime.includes('jpg') ? 'jpg' : mime.includes('webp') ? 'webp' : 'png';
+            if (b64) {
+              const fsMod = await import('fs');
+              const pathMod = await import('path');
+              const schemasDir = pathMod.join(process.cwd(), 'uploads', 'schemas');
+              fsMod.mkdirSync(schemasDir, { recursive: true });
+              const fileName = `${productId}-v${nextVersion}.${ext}`;
+              fsMod.writeFileSync(pathMod.join(schemasDir, fileName), Buffer.from(b64, 'base64'));
+              baseImageUrl = `/api/uploads/schemas/${fileName}`;
+              aiMeta.imageGenerated = true;
+
+              // Adım 4: Vision Grounding ile görsel üzerinden kesin pin koordinatları
+              const visionPrompt = `Analyze the provided exploded-view image and match each part from this list to its exact visual component center (x, y) as percentages from 0.0 to 100.0 relative to top-left: ${JSON.stringify(parts.map((p) => ({ partCode: p.partCode, partName: p.partName })))}. Return JSON: { "coordinates": [ { "partCode": "A1", "coordX": 45.5, "coordY": 30.0 } ] }`;
+              const visRes = await fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    contents: [
+                      {
+                        parts: [
+                          { inlineData: { mimeType: mime, data: b64 } },
+                          { text: visionPrompt },
+                        ],
+                      },
+                    ],
+                    generationConfig: { responseMimeType: 'application/json' },
+                  }),
+                },
+              );
+              if (visRes.ok) {
+                const visJson: any = await visRes.json();
+                const visTxt = visJson?.candidates?.[0]?.content?.parts?.[0]?.text;
+                if (visTxt) {
+                  const visParsed = JSON.parse(visTxt);
+                  const coordMap = new Map<string, { x: number; y: number }>();
+                  for (const c of visParsed?.coordinates ?? []) {
+                    if (c.partCode) {
+                      coordMap.set(String(c.partCode).toUpperCase(), {
+                        x: Math.min(92, Math.max(8, Number(c.coordX) || 50)),
+                        y: Math.min(92, Math.max(8, Number(c.coordY) || 50)),
+                      });
+                    }
+                  }
+                  parts = parts.map((p) => {
+                    const hit = coordMap.get(p.partCode);
+                    return hit ? { ...p, coordX: hit.x, coordY: hit.y } : p;
+                  });
+                  aiMeta.visionGrounded = true;
+                }
+              }
+            } else {
+              aiMeta.imageError = 'No inlineData returned from gemini-2.5-flash-image';
+            }
+          } else {
+            aiMeta.imageError = `HTTP ${imgRes.status}: ${await imgRes.text().catch(() => '')}`;
+          }
+        }
+      } catch (err) {
+        aiMeta.error = (err as Error).message;
+      }
+    }
+
+    if (!isModular) {
+      await this.prisma.product.update({
+        where: { id: productId },
+        data: { isModular: false, qcMethod: 'FUNCTIONAL' },
+      });
+      return null;
+    }
+
+    if (parts.length === 0) {
+      parts = this.buildSmartFallbackParts(product.name, product.category?.name ?? '');
+    }
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        if (existing) {
+          await tx.productSchema.updateMany({
+            where: { productId, isActive: true },
+            data: { isActive: false },
+          });
+        }
+        await tx.product.update({
+          where: { id: productId },
+          data: { isModular: true, qcMethod: 'COMPONENT_BASED' },
+        });
+        const created = await tx.productSchema.create({
+          data: {
+            productId,
+            version: nextVersion,
+            baseImageUrl,
+            sourceType: 'AI_GENERATED',
+            status: 'DRAFT',
+            isActive: true,
+            aiMetadata: aiMeta,
+            parts: { create: parts },
+          },
+          include: {
+            parts: {
+              orderBy: { partCode: 'asc' },
+              include: { stocks: true, compatibilities: { include: { group: true } } },
+            },
+          },
+        });
+        return created;
+      });
+    } catch {
+      return this.getProductSchema(productId);
+    }
+  }
+
+  private buildSmartFallbackParts(
+    productName: string,
+    categoryName: string,
+  ): { partCode: string; partName: string; coordX: number; coordY: number; isSalvageable: boolean }[] {
+    const text = `${productName} ${categoryName}`.toLowerCase();
+    if (/kulakl|buds|airpods|tws|headphone|hoparl|speaker|jbl/.test(text)) {
+      return [
+        { partCode: 'A1', partName: 'Ana Gövde / Dış Kasa', coordX: 50, coordY: 30, isSalvageable: true },
+        { partCode: 'A2', partName: 'Hoparlör Sürücüsü / Diyafram', coordX: 28, coordY: 55, isSalvageable: true },
+        { partCode: 'B1', partName: 'Dahili Batarya / Şarj Devresi', coordX: 72, coordY: 55, isSalvageable: true },
+        { partCode: 'B2', partName: 'Şarj Portu / Tuş Takımı / Kutu Kapağı', coordX: 50, coordY: 78, isSalvageable: true },
+      ];
+    }
+    if (/kahve|espresso|çay|kettle|su ısıt/.test(text)) {
+      return [
+        { partCode: 'A1', partName: 'Su Haznesi', coordX: 25, coordY: 35, isSalvageable: true },
+        { partCode: 'A2', partName: 'Su Haznesi Kapağı', coordX: 25, coordY: 16, isSalvageable: true },
+        { partCode: 'B1', partName: 'Damlama Tepsisi & Izgara', coordX: 70, coordY: 78, isSalvageable: true },
+        { partCode: 'B2', partName: 'Portafiltre / Öğütücü / Demleme Grubu', coordX: 55, coordY: 48, isSalvageable: true },
+        { partCode: 'C1', partName: 'Isıtıcı Pompa / Anakart', coordX: 72, coordY: 32, isSalvageable: true },
+      ];
+    }
+    if (/süpürge|robot|vacuum|dyson|roborock/.test(text)) {
+      return [
+        { partCode: 'A1', partName: 'Toz Haznesi & HEPA Filtre', coordX: 30, coordY: 35, isSalvageable: true },
+        { partCode: 'A2', partName: 'Ana Fırça & Yan Fırça Modülü', coordX: 50, coordY: 75, isSalvageable: true },
+        { partCode: 'B1', partName: 'Batarya Paketi', coordX: 72, coordY: 45, isSalvageable: true },
+        { partCode: 'B2', partName: 'Tekerlek & Sensör / Lazer Kulesi', coordX: 50, coordY: 25, isSalvageable: true },
+        { partCode: 'C1', partName: 'Şarj İstasyonu / Adaptör', coordX: 80, coordY: 75, isSalvageable: true },
+      ];
+    }
+    if (/telefon|iphone|samsung|android|tablet|ipad/.test(text)) {
+      return [
+        { partCode: 'A1', partName: 'Ekran & Dokunmatik Panel', coordX: 35, coordY: 40, isSalvageable: true },
+        { partCode: 'A2', partName: 'Arka Kapak / Kasa Çerçevesi', coordX: 68, coordY: 40, isSalvageable: true },
+        { partCode: 'B1', partName: 'Batarya', coordX: 50, coordY: 65, isSalvageable: true },
+        { partCode: 'B2', partName: 'Kamera Modülü / Hoparlör / Şarj Soketi', coordX: 50, coordY: 22, isSalvageable: true },
+      ];
+    }
+    return [
+      { partCode: 'A1', partName: 'Ana Gövde / Dış Kasa', coordX: 50, coordY: 32, isSalvageable: true },
+      { partCode: 'A2', partName: 'Motor / Güç & Kontrol Kartı', coordX: 32, coordY: 62, isSalvageable: true },
+      { partCode: 'B1', partName: 'Çıkarılabilir Hazne / Başlık / Kapak', coordX: 68, coordY: 62, isSalvageable: true },
+      { partCode: 'B2', partName: 'Güç Kablosu / Adaptör / Aksesuar', coordX: 50, coordY: 82, isSalvageable: true },
+    ];
+  }
+
+  /** Kullanıcının manuel yüklediği teknik/patlatılmış şema görselini kaydeder ve Gemini Vision ile üzerindeki parçaları/numaraları otomatik okur */
+  async uploadAndAnalyzeProductSchema(productId: string, imageBase64: string, mimeType = 'image/png') {
+    if (!imageBase64?.trim()) throw new BadRequestException('Şema görseli boş olamaz');
+    const product = await this.prisma.product.findUnique({
+      where: { id: productId },
+      include: { category: { select: { name: true } } },
+    });
+    if (!product) throw new NotFoundException('Ürün bulunamadı');
+
+    const latest = await this.prisma.productSchema.findFirst({
+      where: { productId },
+      orderBy: { version: 'desc' },
+      select: { version: true },
+    });
+    const nextVersion = (latest?.version ?? 0) + 1;
+
+    const cleanB64 = imageBase64.replace(/^data:[^;]+;base64,/, '');
+    const ext = mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : mimeType.includes('webp') ? 'webp' : 'png';
+    const fsMod = await import('fs');
+    const pathMod = await import('path');
+    const schemasDir = pathMod.join(process.cwd(), 'uploads', 'schemas');
+    fsMod.mkdirSync(schemasDir, { recursive: true });
+    const fileName = `${productId}-v${nextVersion}.${ext}`;
+    fsMod.writeFileSync(pathMod.join(schemasDir, fileName), Buffer.from(cleanB64, 'base64'));
+    const baseImageUrl = `/api/uploads/schemas/${fileName}`;
+
+    let parts: { partCode: string; partName: string; coordX: number; coordY: number; isSalvageable: boolean }[] = [];
+    let aiCheckpoints: string[] = [];
+    let aiMeta: any = { mode: 'MANUAL_UPLOAD' };
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (apiKey) {
+      try {
+        const visionPrompt = `Sen bir teknik servis parça şeması okuyucususun. Bu ürün ("${product.name}") için yüklenen şema görselini analiz et.
+Görseldeki numaralandırılmış veya ayrılmış tüm parçaları tespit et ve her birinin görsel üzerindeki merkez koordinatlarını (0-100 yüzde olarak sol-üstten) çıkar.
+Ayrıca bu ürünün işlevini doğru yapıp yapmadığını kontrol etmek için 4-5 adet kısa ve net fonksiyonel test sorusu öner (ör. kahve makinesi için "Elektrik alıp açılıyor mu?", "Kahve öğütüyor mu?", "Demleme ve buhar/köpürtme yapıyor mu?", "Su/buhar kaçağı yok mu?"). Her parça için ayrı ayrı soru yazma; genel kutu ve kozmetik soruları zaten sistemde var.
+Sadece geçerli JSON döndür:
+{
+  "parts": [
+    { "partCode": "1", "partName": "Parça Adı", "coordX": 45.5, "coordY": 30.0, "isSalvageable": true }
+  ],
+  "checkpoints": [
+    "Kontrol maddesi 1?"
+  ]
+}`;
+        let visRes: Response | null = null;
+        for (const modelName of ['gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-3.8-flash']) {
+          try {
+            const candidateRes = await fetch(
+              `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  contents: [
+                    {
+                      parts: [
+                        { inlineData: { mimeType, data: cleanB64 } },
+                        { text: visionPrompt },
+                      ],
+                    },
+                  ],
+                  generationConfig: { responseMimeType: 'application/json' },
+                }),
+                signal: AbortSignal.timeout(15000),
+              },
+            );
+            if (candidateRes.ok) {
+              visRes = candidateRes;
+              break;
+            }
+          } catch {
+            // Try next model
+          }
+        }
+        if (visRes && visRes.ok) {
+          const visJson: any = await visRes.json();
+          const visTxt = visJson?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (visTxt) {
+            const parsed = JSON.parse(visTxt);
+            if (Array.isArray(parsed.parts) && parsed.parts.length > 0) {
+              const seenCodes = new Set<string>();
+              for (let idx = 0; idx < parsed.parts.length && parts.length < 60; idx++) {
+                const p = parsed.parts[idx];
+                let code = String(p.partCode || `P${idx + 1}`).trim().slice(0, 10).toUpperCase();
+                if (seenCodes.has(code)) code = `${code}_${idx + 1}`.slice(0, 10);
+                seenCodes.add(code);
+                parts.push({
+                  partCode: code,
+                  partName: String(p.partName || `Parça ${code}`).slice(0, 140),
+                  coordX: Math.min(95, Math.max(5, Number(p.coordX) || 50)),
+                  coordY: Math.min(95, Math.max(5, Number(p.coordY) || 50)),
+                  isSalvageable: p.isSalvageable !== false,
+                });
+              }
+              aiMeta = { mode: 'MANUAL_UPLOAD_VISION_PARSED', count: parts.length };
+            }
+            if (Array.isArray(parsed.checkpoints)) {
+              aiCheckpoints = parsed.checkpoints
+                .map((c: unknown) => String(c || '').trim())
+                .filter((c: string) => c.length >= 4)
+                .slice(0, 6);
+            }
+          }
+        }
+      } catch (err) {
+        aiMeta.visionError = (err as Error).message;
+      }
+    }
+
+    if (parts.length === 0) {
+      parts = this.buildSmartFallbackParts(product.name, product.category?.name ?? '');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.productSchema.updateMany({
+        where: { productId, isActive: true },
+        data: { isActive: false },
+      });
+      await tx.product.update({
+        where: { id: productId },
+        data: { isModular: true, qcMethod: 'COMPONENT_BASED' },
+      });
+      const createdSchema = await tx.productSchema.create({
+        data: {
+          productId,
+          version: nextVersion,
+          baseImageUrl,
+          sourceType: 'MANUAL',
+          status: 'DRAFT',
+          isActive: true,
+          aiMetadata: aiMeta,
+          parts: { create: parts },
+        },
+        include: {
+          parts: {
+            orderBy: { partCode: 'asc' },
+            include: { stocks: true, compatibilities: { include: { group: true } } },
+          },
+        },
+      });
+
+      // Şemadaki tüm parçaları Sarf Malzeme Listesine (0 stokla) kaydet
+      for (let idx = 0; idx < createdSchema.parts.length; idx++) {
+        const sp = createdSchema.parts[idx];
+        await tx.sparePartInventory.upsert({
+          where: { schemaPartId_warehouseLocation: { schemaPartId: sp.id, warehouseLocation: 'SARF-GENEL' } },
+          create: { schemaPartId: sp.id, warehouseLocation: 'SARF-GENEL', quantityAvailable: 0 },
+          update: {},
+        });
+      }
+
+      // AI tarafından çıkarılan fonksiyonel checkpointleri TASLAK (DRAFT) olarak kaydet (şema onaylanınca aktifleşir)
+      const cpList =
+        aiCheckpoints.length > 0
+          ? aiCheckpoints
+          : [
+              'Cihaz elektrik alıp açılıyor, tuş/ekran paneli tepki veriyor mu?',
+              'Ana işlevini (ısıtma / öğütme / motor / ses / çekim) sorunsuz yapıyor mu?',
+              'Çalışma sırasında anormal ses, koku veya sızıntı/kaçak yok mu?',
+              'Hareketli parçalar, kilit mandalları ve kapaklar tam oturuyor mu?',
+            ];
+      for (let idx = 0; idx < cpList.length; idx++) {
+        const cpTitle = cpList[idx].slice(0, 200);
+        const existsCp = await tx.qcCheckpointTemplate.findFirst({
+          where: { title: cpTitle, productId },
+          select: { id: true },
+        });
+        if (!existsCp) {
+          await tx.qcCheckpointTemplate.create({
+            data: {
+              title: cpTitle,
+              productId,
+              status: 'DRAFT',
+              isActive: false,
+              isRequired: true,
+              sortOrder: 100 + idx,
+            },
+          });
+        }
+      }
+
+      return createdSchema;
+    });
+  }
+
+  async addSchemaPart(
+    schemaId: string,
+    dto: {
+      partCode: string;
+      partName: string;
+      coordX: number;
+      coordY: number;
+      targetX?: number | null;
+      targetY?: number | null;
+      isSalvageable?: boolean;
+      parentPartId?: string | null;
+    },
+  ) {
+    if (!dto.partCode?.trim() || !dto.partName?.trim()) {
+      throw new BadRequestException('Parça kodu ve parça adı zorunludur');
+    }
+    return this.prisma.schemaPart.create({
+      data: {
+        schemaId,
+        partCode: dto.partCode.trim().toUpperCase(),
+        partName: dto.partName.trim(),
+        coordX: dto.coordX,
+        coordY: dto.coordY,
+        targetX: dto.targetX ?? null,
+        targetY: dto.targetY ?? null,
+        isSalvageable: dto.isSalvageable ?? true,
+        parentPartId: dto.parentPartId || null,
+      },
+    });
+  }
+
+  async updateSchemaPart(
+    partId: string,
+    dto: { partName?: string; coordX?: number; coordY?: number; targetX?: number | null; targetY?: number | null; isSalvageable?: boolean },
+  ) {
+    return this.prisma.schemaPart.update({
+      where: { id: partId },
+      data: {
+        ...(dto.partName !== undefined ? { partName: dto.partName.trim() } : {}),
+        ...(dto.coordX !== undefined ? { coordX: dto.coordX } : {}),
+        ...(dto.coordY !== undefined ? { coordY: dto.coordY } : {}),
+        ...(dto.targetX !== undefined ? { targetX: dto.targetX } : {}),
+        ...(dto.targetY !== undefined ? { targetY: dto.targetY } : {}),
+        ...(dto.isSalvageable !== undefined ? { isSalvageable: dto.isSalvageable } : {}),
+      },
+    });
+  }
+
+  async deleteSchemaPart(partId: string) {
+    return this.prisma.schemaPart.delete({ where: { id: partId } });
+  }
+
+  /** Aynı markadaki diğer ürünlerin parçalarıyla anlamsal/vektör (text-embedding-004 veya token) benzerlik önerisi */
+  async suggestCompatibleParts(partId: string) {
+    const part = await this.prisma.schemaPart.findUnique({
+      where: { id: partId },
+      include: { schema: { include: { product: { include: { brand: true } } } } },
+    });
+    if (!part) throw new NotFoundException('Parça bulunamadı');
+
+    const candidates = await this.prisma.schemaPart.findMany({
+      where: {
+        id: { not: partId },
+        schema: {
+          productId: { not: part.schema.productId },
+          product: { brandId: part.schema.product.brandId },
+        },
+      },
+      include: { schema: { include: { product: { select: { id: true, name: true } } } } },
+      take: 40,
+    });
+    if (candidates.length === 0) return [];
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (apiKey) {
+      try {
+        const embed = async (text: string): Promise<number[] | null> => {
+          const r = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:embedContent?key=${encodeURIComponent(apiKey)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ content: { parts: [{ text }] } }),
+            },
+          );
+          if (!r.ok) return null;
+          const j: any = await r.json();
+          return j?.embedding?.values ?? null;
+        };
+        const targetVec = await embed(`${part.schema.product.brand?.name ?? ''} | ${part.partName}`);
+        if (targetVec) {
+          const cosine = (a: number[], b: number[]) => {
+            let dot = 0, na = 0, nb = 0;
+            for (let i = 0; i < a.length; i++) {
+              dot += a[i] * b[i];
+              na += a[i] * a[i];
+              nb += b[i] * b[i];
+            }
+            return dot / (Math.sqrt(na) * Math.sqrt(nb) || 1);
+          };
+          const scored: { partId: string; productName: string; partCode: string; partName: string; similarity: number }[] = [];
+          for (const c of candidates.slice(0, 15)) {
+            const vec = await embed(`${part.schema.product.brand?.name ?? ''} | ${c.partName}`);
+            if (vec) {
+              const sim = cosine(targetVec, vec);
+              if (sim >= 0.85) {
+                scored.push({
+                  partId: c.id,
+                  productName: c.schema.product.name,
+                  partCode: c.partCode,
+                  partName: c.partName,
+                  similarity: Number(sim.toFixed(2)),
+                });
+              }
+            }
+          }
+          return scored.sort((a, b) => b.similarity - a.similarity).slice(0, 5);
+        }
+      } catch {
+        // Fallback to token similarity
+      }
+    }
+
+    const tok = (s: string) => new Set(s.toLowerCase().replace(/[^a-z0-9ğüşöçıİĞÜŞÖÇ\s]/g, '').split(/\s+/).filter(Boolean));
+    const tA = tok(part.partName);
+    return candidates
+      .map((c) => {
+        const tB = tok(c.partName);
+        const inter = [...tA].filter((x) => tB.has(x)).length;
+        const union = new Set([...tA, ...tB]).size || 1;
+        return {
+          partId: c.id,
+          productName: c.schema.product.name,
+          partCode: c.partCode,
+          partName: c.partName,
+          similarity: Number((inter / union).toFixed(2)),
+        };
+      })
+      .filter((x) => x.similarity >= 0.5)
+      .sort((a, b) => b.similarity - a.similarity)
+      .slice(0, 5);
+  }
+
+  async listSparePartsAndDeficiencies() {
+    const [stocks, deficiencies, transactions] = await Promise.all([
+      this.prisma.sparePartInventory.findMany({
+        orderBy: [{ quantityAvailable: 'desc' }, { updatedAt: 'desc' }],
+        take: 100,
+        include: {
+          schemaPart: {
+            include: {
+              schema: {
+                include: {
+                  product: {
+                    select: {
+                      id: true,
+                      name: true,
+                      variants: { select: { sku: true, barcodes: { select: { code: true } } } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }),
+      this.prisma.unitPartDeficiency.findMany({
+        where: { status: 'WAITING' },
+        orderBy: { createdAt: 'desc' },
+        include: {
+          missingPart: {
+            include: {
+              stocks: true,
+              compatibilities: {
+                include: {
+                  group: {
+                    include: {
+                      parts: {
+                        include: {
+                          schemaPart: { include: { stocks: true } },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+              schema: {
+                include: {
+                  product: {
+                    select: {
+                      id: true,
+                      name: true,
+                      variants: { select: { sku: true, barcodes: { select: { code: true } } } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }),
+      this.prisma.sparePartTransaction.findMany({
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+        include: {
+          schemaPart: {
+            include: {
+              schema: {
+                include: {
+                  product: {
+                    select: {
+                      id: true,
+                      name: true,
+                      variants: { select: { sku: true, barcodes: { select: { code: true } } } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      }),
+    ]);
+    const unitIds = [...new Set(deficiencies.map((d) => d.unitId).filter(Boolean))];
+    const units = unitIds.length
+      ? await this.prisma.unit.findMany({ where: { id: { in: unitIds } }, select: { id: true, erpSerial: true } })
+      : [];
+    const unitSerialMap = new Map(units.map((u) => [u.id, u.erpSerial]));
+    const enrichedDeficiencies = deficiencies.map((d) => {
+      const directStock = d.missingPart.stocks.reduce((s, x) => s + x.quantityAvailable, 0);
+      const compatStock = d.missingPart.compatibilities.reduce(
+        (s, c) =>
+          s +
+          c.group.parts.reduce(
+            (ps, gp) =>
+              gp.schemaPartId === d.missingSchemaPartId
+                ? ps
+                : ps + gp.schemaPart.stocks.reduce((ss, st) => ss + st.quantityAvailable, 0),
+            0,
+          ),
+        0,
+      );
+      return {
+        ...d,
+        unitErpSerial: unitSerialMap.get(d.unitId) ?? d.unitId.slice(0, 8),
+        totalAvailableStock: directStock + compatStock,
+      };
+    });
+    return { stocks, deficiencies: enrichedDeficiencies, transactions };
+  }
+
+  async salvagePartsFromUnit(
+    user: AuthUser,
+    ctx: AuditContext,
+    dto: { unitId: string; schemaPartIds: string[]; warehouseLocation?: string; grade?: string },
+  ) {
+    const partIds = [...new Set(dto.schemaPartIds ?? [])].filter(Boolean);
+    if (partIds.length === 0) throw new BadRequestException('En az 1 parça seçilmelidir');
+    const loc = dto.warehouseLocation?.trim() || 'SARF-GENEL';
+
+    return this.prisma.$transaction(async (tx) => {
+      const unit = await tx.unit.findUnique({ where: { id: dto.unitId }, select: { id: true, qcGrade: true } });
+      if (!unit) throw new NotFoundException('Ürün bulunamadı');
+      const effectiveGrade = unit.qcGrade ?? dto.grade ?? null;
+      if (effectiveGrade !== 'E4') {
+        throw new BadRequestException(
+          'Yalnızca E4 (Tamamen kırık/hurda) kalite derecesine sahip ürünler sarf malzemesi olarak parçalarına ayrılabilir',
+        );
+      }
+      let salvagedCount = 0;
+      for (const partId of partIds) {
+        const alreadySalvaged = await tx.sparePartTransaction.findFirst({
+          where: { sourceUnitId: dto.unitId, schemaPartId: partId, transactionType: 'SALVAGE_IN' },
+          select: { id: true },
+        });
+        if (alreadySalvaged) continue;
+        salvagedCount += 1;
+        await tx.sparePartInventory.upsert({
+          where: { schemaPartId_warehouseLocation: { schemaPartId: partId, warehouseLocation: loc } },
+          create: { schemaPartId: partId, warehouseLocation: loc, quantityAvailable: 1 },
+          update: { quantityAvailable: { increment: 1 } },
+        });
+        await tx.sparePartTransaction.create({
+          data: {
+            schemaPartId: partId,
+            transactionType: 'SALVAGE_IN',
+            quantity: 1,
+            sourceUnitId: dto.unitId,
+            performedById: user.id,
+            note: `E4 hurda üründen kurtarıldı (${loc})`,
+          },
+        });
+      }
+      if (salvagedCount === 0) {
+        throw new BadRequestException('Seçilen parçalar bu üründen zaten sarf stoğuna kurtarılmış');
+      }
+
+      // Otomatik Eşleştirme: WAITING durumundaki eksik parçalı ürünleri tara
+      const compatGroups = await tx.schemaPartCompatibility.findMany({
+        where: { schemaPartId: { in: partIds } },
+        select: { compatibilityGroupId: true },
+      });
+      const groupIds = compatGroups.map((g) => g.compatibilityGroupId);
+      let compatiblePartIds = [...partIds];
+      if (groupIds.length > 0) {
+        const siblings = await tx.schemaPartCompatibility.findMany({
+          where: { compatibilityGroupId: { in: groupIds } },
+          select: { schemaPartId: true },
+        });
+        compatiblePartIds = [...new Set([...compatiblePartIds, ...siblings.map((s) => s.schemaPartId)])];
+      }
+
+      const matchedDeficiencies = await tx.unitPartDeficiency.findMany({
+        where: { missingSchemaPartId: { in: compatiblePartIds }, status: 'WAITING' },
+        include: { missingPart: true },
+      });
+
+      await this.audit.log(
+        ctx,
+        'QC_PARTS_SALVAGED',
+        'Unit',
+        dto.unitId,
+        undefined,
+        { salvagedCount: partIds.length, matchedWaitingCount: matchedDeficiencies.length },
+        tx,
+      );
+
+      return { salvagedCount, matchedDeficiencies };
+    });
+  }
+
+  async reportPartDeficiency(dto: { unitId: string; productId: string; missingSchemaPartId: string; note?: string }) {
+    const compatGroups = await this.prisma.schemaPartCompatibility.findMany({
+      where: { schemaPartId: dto.missingSchemaPartId },
+      select: { compatibilityGroupId: true },
+    });
+    const groupIds = compatGroups.map((g) => g.compatibilityGroupId);
+    let candidatePartIds = [dto.missingSchemaPartId];
+    if (groupIds.length > 0) {
+      const siblings = await this.prisma.schemaPartCompatibility.findMany({
+        where: { compatibilityGroupId: { in: groupIds } },
+        select: { schemaPartId: true },
+      });
+      candidatePartIds = [...new Set([...candidatePartIds, ...siblings.map((s) => s.schemaPartId)])];
+    }
+    const stock = await this.prisma.sparePartInventory.findFirst({
+      where: { schemaPartId: { in: candidatePartIds }, quantityAvailable: { gt: 0 } },
+    });
+    const deficiency = await this.prisma.unitPartDeficiency.create({
+      data: {
+        unitId: dto.unitId,
+        productId: dto.productId,
+        missingSchemaPartId: dto.missingSchemaPartId,
+        status: 'WAITING',
+        note: dto.note?.trim() || null,
+      },
+      include: { missingPart: true },
+    });
+    return { deficiency, availableInStock: Boolean(stock), stock };
+  }
+
+  async fulfillPartDeficiency(user: AuthUser, ctx: AuditContext, deficiencyId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const def = await tx.unitPartDeficiency.findUnique({ where: { id: deficiencyId } });
+      if (!def || def.status !== 'WAITING') {
+        throw new BadRequestException('Bekleyen eksik parça kaydı bulunamadı');
+      }
+      const compatGroups = await tx.schemaPartCompatibility.findMany({
+        where: { schemaPartId: def.missingSchemaPartId },
+        select: { compatibilityGroupId: true },
+      });
+      const groupIds = compatGroups.map((g) => g.compatibilityGroupId);
+      let candidatePartIds = [def.missingSchemaPartId];
+      if (groupIds.length > 0) {
+        const siblings = await tx.schemaPartCompatibility.findMany({
+          where: { compatibilityGroupId: { in: groupIds } },
+          select: { schemaPartId: true },
+        });
+        candidatePartIds = [...new Set([...candidatePartIds, ...siblings.map((s) => s.schemaPartId)])];
+      }
+      const stock = await tx.sparePartInventory.findFirst({
+        where: { schemaPartId: { in: candidatePartIds }, quantityAvailable: { gt: 0 } },
+      });
+      if (!stock) {
+        throw new BadRequestException('Sarf stoğunda bu parçadan veya uyumlu muadilinden yeterli adet yok');
+      }
+      await tx.sparePartInventory.update({
+        where: { id: stock.id },
+        data: { quantityAvailable: { decrement: 1 } },
+      });
+      await tx.sparePartTransaction.create({
+        data: {
+          schemaPartId: stock.schemaPartId,
+          transactionType: 'REPAIR_OUT',
+          quantity: 1,
+          targetUnitId: def.unitId,
+          performedById: user.id,
+          note:
+            stock.schemaPartId === def.missingSchemaPartId
+              ? 'Eksik parça tamamlandı'
+              : 'Uyumlu muadil parça ile tamamlandı',
+        },
+      });
+      const updated = await tx.unitPartDeficiency.update({
+        where: { id: deficiencyId },
+        data: { status: 'FULFILLED', fulfilledAt: new Date() },
+      });
+      await this.audit.log(ctx, 'QC_PART_DEFICIENCY_FULFILLED', 'UnitPartDeficiency', deficiencyId, undefined, undefined, tx);
+      return updated;
+    });
+  }
+
+  async listCompatibilityGroups() {
+    return this.prisma.partCompatibilityGroup.findMany({
+      orderBy: { createdAt: 'desc' },
+      include: {
+        parts: {
+          include: {
+            schemaPart: {
+              include: {
+                schema: {
+                include: {
+                  product: {
+                    select: {
+                      id: true,
+                      name: true,
+                      variants: { select: { sku: true, barcodes: { select: { code: true } } } },
+                    },
+                  },
+                },
+              },
+              },
+            },
+          },
+        },
+      },
+    });
+  }
+
+  async createCompatibilityGroup(groupName: string) {
+    if (!groupName?.trim()) throw new BadRequestException('Grup adı zorunludur');
+    return this.prisma.partCompatibilityGroup.create({
+      data: { groupName: groupName.trim() },
+    });
+  }
+
+  async linkPartToCompatibilityGroup(groupId: string, schemaPartId: string) {
+    return this.prisma.schemaPartCompatibility.upsert({
+      where: { schemaPartId_compatibilityGroupId: { schemaPartId, compatibilityGroupId: groupId } },
+      create: { schemaPartId, compatibilityGroupId: groupId },
+      update: {},
+    });
+  }
+
+  async unlinkPartFromCompatibilityGroup(groupId: string, schemaPartId: string) {
+    return this.prisma.schemaPartCompatibility.delete({
+      where: { schemaPartId_compatibilityGroupId: { schemaPartId, compatibilityGroupId: groupId } },
+    });
+  }
+
+  async updateSparePartCost(stockId: string, unitValue: number) {
+    if (typeof unitValue !== 'number' || Number.isNaN(unitValue) || unitValue < 0) {
+      throw new BadRequestException('Geçerli bir birim maliyet girilmelidir');
+    }
+    return this.prisma.sparePartInventory.update({
+      where: { id: stockId },
+      data: { averageUnitValue: unitValue },
+    });
+  }
+
+  /** KK Yöneticisi için: KK personellerinin elindeki ürünleri ve durumlarını listeler */
+  async getStaffHoldings() {
+    const transfers = await this.prisma.qcTransfer.findMany({
+      where: { status: 'ACCEPTED' },
+      orderBy: { acceptedAt: 'desc' },
+      include: {
+        items: {
+          include: {
+            unit: {
+              select: {
+                id: true,
+                erpSerial: true,
+                status: true,
+                qcGrade: true,
+                qcCompletedAt: true,
+                location: { select: { code: true } },
+                variant: {
+                  select: {
+                    barcodes: { take: 1, select: { code: true } },
+                    product: { select: { name: true } },
+                  },
+                },
+                inspections: {
+                  orderBy: { createdAt: 'desc' },
+                  take: 1,
+                  select: { startedAt: true, completedAt: true },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const userIds = [...new Set(transfers.map((t) => t.handedOverToId).filter(Boolean))];
+    const users = userIds.length
+      ? await this.prisma.user.findMany({
+          where: { id: { in: userIds } },
+          select: { id: true, fullName: true, email: true },
+        })
+      : [];
+    const userMap = new Map(users.map((u) => [u.id, u]));
+
+    const byStaff = new Map<
+      string,
+      {
+        staff: { id: string; name: string; email: string };
+        units: {
+          id: string;
+          erpSerial: string;
+          productName: string;
+          barcode: string;
+          status: string;
+          qualityGrade: string | null;
+          inspectionStatus: string | null;
+          locationCode: string | null;
+          acceptedAt: Date | null;
+        }[];
+      }
+    >();
+
+    const seenUnitIds = new Set<string>();
+    for (const t of transfers) {
+      const staff = userMap.get(t.handedOverToId);
+      if (!staff) continue;
+      for (const item of t.items) {
+        const u = item.unit;
+        if (!u || seenUnitIds.has(u.id)) continue;
+        // Sadece henüz depoya/satışa çıkmamış veya KK sürecindeki ürünleri göster
+        if (!['QC_PENDING', 'QC_IN_PROGRESS', 'QC_DONE_AWAITING_RELEASE'].includes(u.status)) continue;
+        seenUnitIds.add(u.id);
+        let entry = byStaff.get(staff.id);
+        if (!entry) {
+          entry = { staff: { id: staff.id, name: staff.fullName, email: staff.email }, units: [] };
+          byStaff.set(staff.id, entry);
+        }
+        const latestInsp = u.inspections[0];
+        entry.units.push({
+          id: u.id,
+          erpSerial: u.erpSerial,
+          productName: u.variant?.product?.name ?? 'Ürün',
+          barcode: u.variant?.barcodes?.[0]?.code ?? '-',
+          status: u.status,
+          qualityGrade: u.qcGrade,
+          inspectionStatus: latestInsp?.completedAt ? 'KK TAMAMLANDI' : latestInsp?.startedAt ? 'MUAYENEDE' : 'KK BEKLİYOR',
+          locationCode: u.location?.code ?? null,
+          acceptedAt: t.acceptedAt,
+        });
+      }
+    }
+
+    return Array.from(byStaff.values());
+  }
+
+  /** Gün sonu depoya iade fişlerini listeler */
+  async listReturnsToWarehouse() {
+    const transfers = await this.prisma.qcTransfer.findMany({
+      where: { transferNo: { startsWith: 'IADE-' } },
+      orderBy: { createdAt: 'desc' },
+      take: 30,
+      include: {
+        items: {
+          include: {
+            unit: {
+              select: {
+                id: true,
+                erpSerial: true,
+                status: true,
+                location: { select: { code: true } },
+                variant: { select: { product: { select: { name: true } } } },
+              },
+            },
+          },
+        },
+      },
+    });
+    const userIds = [...new Set(transfers.flatMap((t) => [t.handedOverById, t.handedOverToId]).filter(Boolean))];
+    const users = userIds.length
+      ? await this.prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, fullName: true } })
+      : [];
+    const uMap = new Map(users.map((u) => [u.id, u.fullName]));
+    return transfers.map((t) => ({
+      id: t.id,
+      transferNo: t.transferNo,
+      status: t.status,
+      note: t.note,
+      createdAt: t.createdAt,
+      acceptedAt: t.acceptedAt,
+      fromName: uMap.get(t.handedOverById) ?? 'KK Personeli',
+      toName: uMap.get(t.handedOverToId) ?? 'Depo Yöneticisi',
+      items: t.items.map((i) => ({
+        unitId: i.unit.id,
+        erpSerial: i.unit.erpSerial,
+        productName: i.unit.variant?.product?.name ?? 'Ürün',
+        locationCode: i.unit.location?.code ?? null,
+      })),
+    }));
+  }
+
+  /** KK personelinin gün sonunda kontrolden geçmemiş ürünleri depoya iade etmek üzere fiş açması */
+  async createReturnToWarehouse(
+    user: AuthUser,
+    ctx: AuditContext,
+    dto: { toUserId: string; unitIds: string[]; note?: string },
+  ) {
+    const unitIds = [...new Set(dto.unitIds ?? [])].filter(Boolean);
+    if (unitIds.length === 0) {
+      throw new BadRequestException('İade edilecek en az 1 ürün seçilmelidir');
+    }
+    await this.requireStaffWithAnyPermission(dto.toUserId, ['warehouse.handover'], 'Depo Yöneticisi');
+
+    return this.prisma.$transaction(async (tx) => {
+      const units = await tx.unit.findMany({
+        where: { id: { in: unitIds } },
+        select: { id: true, erpSerial: true, status: true },
+      });
+      if (units.length !== unitIds.length) {
+        throw new BadRequestException('Seçilen ürünlerden bazıları bulunamadı');
+      }
+      for (const u of units) {
+        if (!['QC_PENDING', 'QC_IN_PROGRESS'].includes(u.status)) {
+          throw new BadRequestException(`${u.erpSerial} depoya iade edilemez (Durum: ${u.status})`);
+        }
+      }
+      const transferNo = `IADE-${Date.now().toString().slice(-6)}`;
+      const created = await tx.qcTransfer.create({
+        data: {
+          transferNo,
+          status: 'PENDING_ACCEPTANCE',
+          handedOverById: user.id,
+          handedOverToId: dto.toUserId,
+          note: dto.note?.trim() || `Gün sonu depoya iade (${units.length} adet)`,
+          items: { create: unitIds.map((unitId) => ({ unitId })) },
+        },
+        include: {
+          items: { select: { unitId: true } },
+        },
+      });
+      await this.audit.log(ctx, 'QC_RETURN_CREATED', 'QcTransfer', created.id, undefined, { transferNo, count: unitIds.length }, tx);
+      return created;
+    });
+  }
+
+  /** Depo yöneticisinin gün sonu iade edilen ürünleri okutup depoya geri kabul etmesi */
+  async acceptReturnToWarehouse(user: AuthUser, ctx: AuditContext, transferId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const transfer = await tx.qcTransfer.findUnique({
+        where: { id: transferId },
+        include: { items: { select: { unitId: true } } },
+      });
+      if (!transfer) throw new NotFoundException('İade fişi bulunamadı');
+      if (transfer.status !== 'PENDING_ACCEPTANCE') {
+        throw new BadRequestException('Bu iade fişi onay bekleyen durumda değil');
+      }
+      const now = new Date();
+      await tx.qcTransfer.update({
+        where: { id: transferId },
+        data: { status: 'ACCEPTED', acceptedAt: now, acceptedById: user.id },
+      });
+      const unitIds = transfer.items.map((i) => i.unitId);
+      await tx.unit.updateMany({
+        where: { id: { in: unitIds } },
+        data: { status: 'QC_PENDING' },
+      });
+      await this.audit.log(ctx, 'QC_RETURN_ACCEPTED', 'QcTransfer', transferId, undefined, { count: unitIds.length }, tx);
+      return { accepted: true, count: unitIds.length, acceptedAt: now };
+    });
+  }
+
   async listInspections() {
     const rows = await this.prisma.qcInspection.findMany({
       where: { completedAt: { not: null } },
@@ -2506,6 +3889,7 @@ export class QcService {
         unit: {
           include: {
             location: { include: { warehouse: true } },
+            preAcceptTrip: { select: { batchId: true } },
             variant: {
               include: {
                 product: { select: { id: true, name: true } },
@@ -2672,6 +4056,7 @@ export class QcService {
         unit: {
           include: {
             location: { include: { warehouse: true } },
+            preAcceptTrip: { select: { batchId: true } },
             variant: {
               include: {
                 product: {
@@ -2690,14 +4075,37 @@ export class QcService {
       },
     });
     const names = await this.resolveUserNames(rows.map((r) => r.createdById));
-    return rows.map((r) => ({
-      ...r,
-      staffName: r.createdById ? names.get(r.createdById) ?? 'Bilinmeyen Personel' : 'Sistem',
-      brandName: r.unit.variant.product.brand?.name ?? r.vendor?.brand ?? '-',
-      modelName: r.unit.variant.product.model ?? r.unit.variant.product.name,
-      barcodeCode: r.unit.barcodeCode || r.unit.variant.barcodes[0]?.code || r.unit.variant.sku,
-      warrantyNumber: r.unit.warrantyNumber ?? null,
-    }));
+    const batchIds = [
+      ...new Set(
+        rows
+          .map((r) => r.unit.purchaseBatchId ?? r.unit.preAcceptTrip?.batchId)
+          .filter((x): x is string => Boolean(x)),
+      ),
+    ];
+    const batches = batchIds.length
+      ? await this.prisma.purchaseBatch.findMany({
+          where: { id: { in: batchIds } },
+          select: {
+            id: true,
+            referenceNo: true,
+            supplierName: true,
+            documents: { select: { id: true, type: true, title: true, originalName: true } },
+          },
+        })
+      : [];
+    const batchMap = new Map(batches.map((b) => [b.id, b]));
+    return rows.map((r) => {
+      const bId = r.unit.purchaseBatchId ?? r.unit.preAcceptTrip?.batchId ?? null;
+      return {
+        ...r,
+        staffName: r.createdById ? names.get(r.createdById) ?? 'Bilinmeyen Personel' : 'Sistem',
+        brandName: r.unit.variant.product.brand?.name ?? r.vendor?.brand ?? '-',
+        modelName: r.unit.variant.product.model ?? r.unit.variant.product.name,
+        barcodeCode: r.unit.barcodeCode || r.unit.variant.barcodes[0]?.code || r.unit.variant.sku,
+        warrantyNumber: r.unit.warrantyNumber ?? null,
+        purchaseBatch: bId ? batchMap.get(bId) ?? null : null,
+      };
+    });
   }
 
   async updateServiceTicket(ctx: AuditContext, ticketId: string, dto: UpdateServiceTicketDto) {

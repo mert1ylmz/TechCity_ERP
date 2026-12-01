@@ -799,6 +799,40 @@ export function ProductList({ me }: { me: Me }) {
                               ))}
                             </div>
                           )}
+                          {(() => {
+                            const channels = new Set<string>();
+                            for (const v of p.variants) {
+                              if (v.sourceChannel && v.sourceChannel !== 'OTHER') channels.add(v.sourceChannel);
+                              for (const b of v.barcodes) {
+                                if (b.supplierChannel && b.supplierChannel !== 'OTHER') channels.add(b.supplierChannel);
+                              }
+                            }
+                            const mUrl = (p as { marketplaceUrl?: string | null }).marketplaceUrl;
+                            if (channels.size === 0 && mUrl) {
+                              const u = mUrl.toLowerCase();
+                              if (u.includes('trendyol.com')) channels.add('TRENDYOL');
+                              else if (u.includes('hepsiburada.com')) channels.add('HEPSIBURADA');
+                              else if (u.includes('n11.com')) channels.add('N11');
+                              else if (u.includes('amazon.')) channels.add('AMAZON');
+                              else if (u.includes('pazarama.com')) channels.add('PAZARAMA');
+                              else if (u.includes('ciceksepeti.com')) channels.add('CICEKSEPETI');
+                              else if (u.includes('idefix.com')) channels.add('IDEFIX');
+                            }
+                            if (channels.size === 0) return null;
+                            return (
+                              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 4 }}>
+                                {[...channels].map((ch) => (
+                                  <span
+                                    key={ch}
+                                    className="badge"
+                                    style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', fontSize: 11, fontWeight: 700 }}
+                                  >
+                                    🛒 {SUPPLIER_CHANNEL_TR[ch] ?? ch}
+                                  </span>
+                                ))}
+                              </div>
+                            );
+                          })()}
                           {p.tags && p.tags.length > 0 && (
                             <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 4 }}>
                               {p.tags.map((t) => (

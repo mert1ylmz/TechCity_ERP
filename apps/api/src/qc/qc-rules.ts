@@ -43,6 +43,7 @@ export function suggestWarehouseCategoryForGrade(grade: QcGrade | null | undefin
   if (!grade) return 'SELLABLE';
   if (grade === 'A' || grade === 'B') return 'SELLABLE';
   if (grade === 'C' || grade.startsWith('D')) return 'OUTLET';
+  if (grade === 'E4' || grade === 'E6') return 'SCRAP';
   return 'SERVICE';
 }
 
@@ -58,7 +59,7 @@ export function inferExpectedGradeForLocation(
     return targetGrade.trim().toUpperCase();
   }
   const cleanCode = (locationCode || '').trim().toUpperCase();
-  const match = cleanCode.match(/(?:^|[-_])([ABC]|D[123]|E[123])[-_]?\d+$/);
+  const match = cleanCode.match(/(?:^|[-_])([ABC]|D[1-5]?|E[1-6]?)[-_]?\d+$/);
   if (match) {
     return match[1];
   }
@@ -81,6 +82,15 @@ export function checkShelfGradeCompatibility(
 ): GradeCompatibilityResult {
   const actual = unitGrade ? String(unitGrade).trim().toUpperCase() : null;
   const expected = inferExpectedGradeForLocation(locationCode, targetGrade);
+
+  if (expected && !actual) {
+    return {
+      compatible: false,
+      expectedGrade: expected,
+      actualGrade: null,
+      reason: `Hedef raf (${locationCode}) "${expected}" kalite derecesi için ayrılmış; kalite derecesi olmayan (KK bekleyen) ürün bu rafa alınamaz.`,
+    };
+  }
 
   if (expected && actual && actual !== expected) {
     return {

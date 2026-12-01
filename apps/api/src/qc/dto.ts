@@ -46,6 +46,10 @@ export class CompleteQcDto {
   @IsOptional()
   @IsString()
   warrantyNumber?: string;
+
+  @IsOptional()
+  @IsArray()
+  checkpoints?: { templateId?: string; label: string; passed: boolean }[];
 }
 
 export class CorrectQcDto {

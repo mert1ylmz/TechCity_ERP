@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, apiForm, ApiError, tokens } from '../api';
 import type { Me } from '../App';
+import { AmazonReconciliationPanel } from '../components/AmazonReconciliationPanel';
 import { CategoryPath } from '../components/CategoryPath';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { useUiFeedback } from '../context/UiFeedbackContext';
@@ -18,6 +19,7 @@ interface BatchDetail {
   id: string;
   referenceNo: string;
   supplierName: string | null;
+  supplierChannel?: string;
   waybillNo: string | null;
   sourceFile: string | null;
   status: string;
@@ -741,6 +743,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
   const b = q.data;
   const canViewCost = Boolean(b.canViewCost) && (me.permissions.includes('finance.view_cost') || me.permissions.includes('user.manage'));
   const isAssignee = b.assignedTo?.id === me.id || me.permissions.includes('user.manage');
+  const canGoodsReceive = me.permissions.includes('goods_receipt.write') || me.permissions.includes('user.manage');
   const stageOrder = [
     'IMPORTED',
     'ASSIGNED',
@@ -859,18 +862,25 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
     setEditItemModal(null);
   };
 
-  const handleDeleteBatchItem = async (itemId: string, name: string) => {
+  const handleDeleteBatchItem = async (itemId: string, name: string, expectedQty?: number, receivedQty?: number) => {
     if (!id) return;
+    if (expectedQty !== undefined && receivedQty !== undefined && receivedQty <= expectedQty) {
+      return;
+    }
     const ok = await confirm({
-      title: 'Parti Kalemini Sil',
-      message: `"${name}" kalemini listeden silmek istediğinize emin misiniz?`,
-      confirmLabel: 'Kalemi Sil',
+      title: 'Fazla Adeti Sil',
+      message: `"${name}" kaleminde beklenenden fazla gelen adetten 1 adet silmek istediğinize emin misiniz?`,
+      confirmLabel: '1 Adet Sil',
       danger: true,
     });
     if (!ok) return;
     await runAction(
-      () => api(`/workflow/batches/${id}/items/${itemId}`, { method: 'DELETE' }),
-      'Parti kalemi listeden silindi.',
+      () =>
+        api(`/workflow/batches/${id}/items/${itemId}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ expectedQty: Math.max(0, (receivedQty ?? 1) - 1) }),
+        }),
+      'Fazla gelen ürün adeti 1 azaltıldı.',
     );
   };
 
@@ -902,6 +912,31 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {canGoodsReceive && b.status !== 'CANCELLED' && b.supplierChannel === 'AMAZON' && (
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              style={{ background: '#0f766e', borderColor: '#0f766e', fontWeight: 700 }}
+              onClick={async () => {
+                setBusy(true);
+                setError('');
+                try {
+                  const res = await api<{ tripId: string }>(`/workflow/batches/${b.id}/start-partial-receipt`, {
+                    method: 'POST',
+                  });
+                  nav(`/mal-kabul/${res.tripId}`);
+                } catch (err) {
+                  setError((err as Error).message);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              title="Gelen palet/kolilerin bir kısmını İç Kabul ekranında Package ID + LPN + EAN ile okutmaya başla"
+            >
+              📦 Bu Siparişin Bir Parçasını Okut
+            </button>
+          )}
           <button type="button" onClick={refresh} disabled={busy} title="Dış kabul durumunu anlık yeniler">
             🔄 Canlı Yenile{hasLivePreAccept ? ' (Aktif)' : ''}
           </button>
@@ -965,6 +1000,59 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
         </div>
       )}
       {success && <div className="success">{success}</div>}
+
+      {/* Amazon Hızlı Özet & Başlat Kartı */}
+      {b.supplierChannel === 'AMAZON' && b.status !== 'CANCELLED' && (
+        <div
+          style={{
+            background: '#f0fdfa',
+            border: '2px solid #0d9488',
+            borderRadius: 10,
+            padding: '14px 18px',
+            marginBottom: 16,
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 12,
+          }}
+        >
+          <div>
+            <strong style={{ fontSize: 15, color: '#134e4a' }}>
+              📦 Amazon Kısmi Teslimat Durumu
+            </strong>
+            <div style={{ fontSize: 13.5, color: '#115e59', marginTop: 4 }}>
+              Beklenen: <strong>{totalExpected.toLocaleString('tr-TR')}</strong> · Teslim Alınan:{' '}
+              <strong style={{ color: '#059669' }}>{totalGoods.toLocaleString('tr-TR')}</strong> · Kalan:{' '}
+              <strong style={{ color: '#2563eb' }}>{Math.max(0, totalExpected - totalGoods).toLocaleString('tr-TR')}</strong>
+            </div>
+          </div>
+          {canGoodsReceive && (
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              style={{ background: '#0f766e', borderColor: '#0f766e', fontWeight: 700 }}
+              onClick={async () => {
+                setBusy(true);
+                setError('');
+                try {
+                  const res = await api<{ tripId: string }>(`/workflow/batches/${b.id}/start-partial-receipt`, {
+                    method: 'POST',
+                  });
+                  nav(`/mal-kabul/${res.tripId}`);
+                } catch (err) {
+                  setError((err as Error).message);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              📦 Koli Okutmaya Başla
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Adım Çubuğu */}
       <div className="stepper">
@@ -1144,7 +1232,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
       )}
 
       {/* Dış Kabul & Teslimat Bilgilendirme Banner'ı */}
-      {b.isPurchased && b.stage === 'CARDS_DONE' && totalPre < totalExpected && (
+      {b.supplierChannel !== 'AMAZON' && b.isPurchased && b.stage === 'CARDS_DONE' && totalPre < totalExpected && (
         <div style={{ background: '#fef3c7', border: '1px solid #fde68a', padding: '14px 18px', borderRadius: 8, marginBottom: 16 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
             <div>
@@ -1155,16 +1243,19 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
             </div>
             {canAssign && (
               <div style={{ display: 'flex', gap: 8 }}>
+                {b.supplierChannel !== 'AMAZON' && (
+                  <button
+                    className="primary"
+                    onClick={() => {
+                      setDestinationName(b.supplierName ? `${b.supplierName} Deposu` : '');
+                      setTripOpen(true);
+                    }}
+                  >
+                    🚚 Dış Kabul Seferi Aç
+                  </button>
+                )}
                 <button
-                  className="primary"
-                  onClick={() => {
-                    setDestinationName(b.supplierName ? `${b.supplierName} Deposu` : '');
-                    setTripOpen(true);
-                  }}
-                >
-                  🚚 Dış Kabul Seferi Aç
-                </button>
-                <button
+                  className={b.supplierChannel === 'AMAZON' ? 'primary' : undefined}
                   onClick={() => {
                     setDirectReceiverIds([]);
                     setPrepareSerialsNow(true);
@@ -1186,16 +1277,19 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
           <h2>Dış Kabul Seferleri &amp; Teslimatlar ({b.trips.length})</h2>
           {canAssign && b.isPurchased && b.cardWorkCompletedAt && totalPre < totalExpected && (
             <div style={{ display: 'flex', gap: 8 }}>
+              {b.supplierChannel !== 'AMAZON' && (
+                <button
+                  className="primary"
+                  onClick={() => {
+                    setDestinationName(b.supplierName ? `${b.supplierName} Deposu` : '');
+                    setTripOpen((v) => !v);
+                  }}
+                >
+                  {tripOpen ? 'Kapat' : '+ Dış Kabul Seferi Görevlendir'}
+                </button>
+              )}
               <button
-                className="primary"
-                onClick={() => {
-                  setDestinationName(b.supplierName ? `${b.supplierName} Deposu` : '');
-                  setTripOpen((v) => !v);
-                }}
-              >
-                {tripOpen ? 'Kapat' : '+ Dış Kabul Seferi Görevlendir'}
-              </button>
-              <button
+                className={b.supplierChannel === 'AMAZON' ? 'primary' : undefined}
                 onClick={() => {
                   setDirectReceiverIds([]);
                   setPrepareSerialsNow(true);
@@ -1366,6 +1460,27 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                             }
                           >
                             ✓ Dış Kabulu Onayla
+                          </button>
+                          <button
+                            type="button"
+                            className="sm"
+                            style={{ background: 'rgba(217, 119, 6, 0.14)', color: '#b45309', borderColor: 'rgba(217, 119, 6, 0.4)' }}
+                            disabled={busy}
+                            onClick={() => {
+                              if (
+                                !window.confirm(
+                                  'Eksik kalan ürünleri "Alınamadı / Faturadan Düşülecek" olarak işaretleyip dış kabulü kapatmak istediğinize emin misiniz?',
+                                )
+                              ) {
+                                return;
+                              }
+                              runAction(
+                                () => api(`/workflow/trips/${t.id}/short-close-pre-accept`, { method: 'POST' }),
+                                'Eksik kabul onaylandı! Alınamayan ürünler faturadan düşülmek üzere işaretlendi.',
+                              );
+                            }}
+                          >
+                            ⚠️ Eksik Kabul Et
                           </button>
                           <button
                             type="button"
@@ -2028,8 +2143,13 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                           <button
                             type="button"
                             className="sm danger"
-                            disabled={busy}
-                            onClick={() => handleDeleteBatchItem(item.id, item.variant.product.name)}
+                            disabled={busy || item.receivedQty <= item.expectedQty}
+                            title={
+                              item.receivedQty <= item.expectedQty
+                                ? 'Sadece beklenenden fazla gelen ürünlerde fazla adeti silmek için kullanılabilir'
+                                : 'Fazla gelen adeti 1 azalt'
+                            }
+                            onClick={() => handleDeleteBatchItem(item.id, item.variant.product.name, item.expectedQty, item.receivedQty)}
                           >
                             Sil
                           </button>
@@ -2151,6 +2271,43 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
         </div>
       )}
 
+      {/* Maliyet & Eksik Ürün Karşılaştırması (Belge 1 vs Belge 2) */}
+      {(() => {
+        const expectedCost = plannedItems.reduce((s, i) => s + i.expectedQty * (i.expectedUnitPrice ?? 0), 0);
+        const shortageCost = plannedItems.reduce((s, i) => s + (i.shortageQty ?? 0) * (i.expectedUnitPrice ?? 0), 0);
+        const netCost = Math.max(0, expectedCost - shortageCost);
+        const hasDoc2 = b.documents.some((d) => d.type === 'INVOICE') || b.documents.length >= 2;
+        if (expectedCost <= 0 && shortageCost <= 0) return null;
+        return (
+          <div className="card" style={{ marginBottom: 16 }}>
+            <div className="card-header">
+              <h2>💰 Maliyet &amp; Eksik Ürün Karşılaştırması</h2>
+              <span className="badge neutral">{hasDoc2 ? 'Belge 2 Yüklendi' : 'Belge 2 Bekleniyor'}</span>
+            </div>
+            <div style={{ padding: '14px 20px', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12 }}>
+              <div className="meta-item">
+                <label>Beklenen Toplam Maliyet (Belge 1)</label>
+                <div className="meta-value" style={{ fontSize: 16, fontWeight: 700 }}>
+                  {expectedCost.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₺
+                </div>
+              </div>
+              <div className="meta-item">
+                <label>Eksik Alınan Ürün Maliyeti (Düşülecek)</label>
+                <div className="meta-value" style={{ fontSize: 16, fontWeight: 700, color: shortageCost > 0 ? '#dc2626' : 'var(--text)' }}>
+                  -{shortageCost.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₺
+                </div>
+              </div>
+              <div className="meta-item">
+                <label>{hasDoc2 ? 'Belge 2 Karşılaştırma / Net Maliyet' : 'Net Ödenecek Tahmini Tutar'}</label>
+                <div className="meta-value" style={{ fontSize: 16, fontWeight: 700, color: '#16a34a' }}>
+                  {netCost.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₺
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Belgeler */}
       <div className="card flush">
         <div className="card-header">
@@ -2198,6 +2355,12 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
           )}
         </div>
       </div>
+
+      <AmazonReconciliationPanel
+        batchId={b.id}
+        canAssign={canAssign}
+        isSystemAdmin={me.permissions.includes('user.manage')}
+      />
 
       {/* Süreç Zaman Çizelgesi */}
       <div className="card flush">

@@ -10,7 +10,7 @@ import {
   PrintableLabel,
   printLabelsDirectly,
 } from '../components/LabelPrintModal';
-import { DirectPrinterConfig, getDirectPrinterConfig } from '../utils/directPrint';
+import { DirectPrinterConfig, getDirectPrinterConfig, sendLabelsToLocalPrinter } from '../utils/directPrint';
 import { playScanBeep as playBeep, unlockScanAudio } from '../utils/scanSound';
 import { useUiFeedback } from '../context/UiFeedbackContext';
 import { BARCODE_TYPE_TR, BATCH_ITEM_RESOLUTION_TR, PersonRef, UNIT_STATUS_TR } from '../types';
@@ -257,6 +257,67 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
   };
   const [showPrinterModal, setShowPrinterModal] = useState(false);
   const [directPrinterCfg, setDirectPrinterCfg] = useState<DirectPrinterConfig>(() => getDirectPrinterConfig());
+  const [printerVerified, setPrinterVerified] = useState<boolean>(() => {
+    try {
+      return tripId ? localStorage.getItem(`tc_preaccept_printer_verified_${tripId}`) === '1' : false;
+    } catch {
+      return false;
+    }
+  });
+  const [testPrinted, setTestPrinted] = useState<boolean>(printerVerified);
+  const [testingPrinter, setTestingPrinter] = useState(false);
+
+  useEffect(() => {
+    try {
+      const ok = tripId ? localStorage.getItem(`tc_preaccept_printer_verified_${tripId}`) === '1' : false;
+      setPrinterVerified(ok);
+      setTestPrinted(ok);
+    } catch {
+      setPrinterVerified(false);
+      setTestPrinted(false);
+    }
+  }, [tripId]);
+
+  const setPrinterVerifiedPersisted = (val: boolean) => {
+    setPrinterVerified(val);
+    try {
+      if (tripId) {
+        if (val) localStorage.setItem(`tc_preaccept_printer_verified_${tripId}`, '1');
+        else localStorage.removeItem(`tc_preaccept_printer_verified_${tripId}`);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleTestLabelPrint = async () => {
+    if (!directPrinterCfg.enabled || !directPrinterCfg.printerName) {
+      setShowPrinterModal(true);
+      return;
+    }
+    setTestingPrinter(true);
+    setError('');
+    try {
+      await sendLabelsToLocalPrinter(
+        [
+          {
+            unitId: 'test-label',
+            erpSerial: 'TEST',
+            barcodeCode: 'TEST',
+            productName: 'TEST ETİKETİ',
+          },
+        ],
+        directPrinterCfg,
+      );
+      setTestPrinted(true);
+      setPrinterVerifiedPersisted(true);
+      setSuccess('Test etiketi yazıcıya gönderildi ve yazıcı doğrulandı.');
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setTestingPrinter(false);
+    }
+  };
   const scanInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -971,7 +1032,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
   const handleScanSubmit = (e: FormEvent) => {
     e.preventDefault();
     unlockScanAudio();
-    if (!canScan || !scanCode.trim()) return;
+    if (!canScan || !printerVerified || !scanCode.trim()) return;
     const code = scanCode.trim();
     setScanCode('');
     setError('');
@@ -982,7 +1043,7 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
   const scanBufferRef = useRef({ text: '', lastTime: 0 });
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!isActiveTab || !canScan || busy || printLabels || editingSeq || unknownScanModal || substitutionModal) return;
+      if (!isActiveTab || !canScan || !printerVerified || busy || printLabels || editingSeq || unknownScanModal || substitutionModal) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       const now = Date.now();
@@ -1519,19 +1580,51 @@ export function PreAccept({ me, isActiveTab = true }: { me: Me; isActiveTab?: bo
                       📥 Biriktir &amp; İstenildiğinde Bas
                     </button>
                   </div>
+                  <div
+                    style={{
+                      marginBottom: 12,
+                      padding: '10px 12px',
+                      borderRadius: 8,
+                      border: `1.5px solid ${printerVerified ? 'var(--ok, #16a34a)' : 'var(--warn, #d97706)'}`,
+                      background: printerVerified ? 'rgba(22, 163, 74, 0.08)' : 'rgba(217, 119, 6, 0.08)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600, cursor: testPrinted ? 'pointer' : 'not-allowed', margin: 0 }}>
+                      <input
+                        type="checkbox"
+                        checked={printerVerified}
+                        disabled={!testPrinted}
+                        onChange={(e) => setPrinterVerifiedPersisted(e.target.checked)}
+                      />
+                      <span>Etiket yazıcısının çalıştığını ve test etiketinin doğru çıktığını onaylıyorum</span>
+                    </label>
+                    <button
+                      type="button"
+                      className="sm primary"
+                      disabled={testingPrinter}
+                      onClick={handleTestLabelPrint}
+                    >
+                      {testingPrinter ? 'Yazdırılıyor…' : '🏷️ Test Etiketi Yazdır'}
+                    </button>
+                  </div>
                   <div className="toolbar" style={{ marginBottom: 12 }}>
                     <input
                       ref={scanInputRef}
                       autoFocus
-                      disabled={Boolean(printLabels)}
-                      placeholder="Ürün barkodunu okutun…"
+                      disabled={!printerVerified || Boolean(printLabels)}
+                      placeholder={printerVerified ? 'Ürün barkodunu okutun…' : 'Önce test etiketi yazdırıp onaylayın…'}
                       value={scanCode}
                       onChange={(e) => setScanCode(e.target.value)}
                       style={{ flex: 1, fontSize: 16, padding: '10px 12px', fontFamily: 'monospace' }}
                     />
                     <button
                       className="primary"
-                      disabled={busy || !scanCode.trim() || Boolean(printLabels)}
+                      disabled={!printerVerified || busy || !scanCode.trim() || Boolean(printLabels)}
                     >
                       Okut
                     </button>

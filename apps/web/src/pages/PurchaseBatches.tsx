@@ -162,11 +162,13 @@ export function PurchaseBatches({ me: propMe }: { me?: Me }) {
                     )}
                   </td>
                   <td>
-                    <div style={{ fontSize: 12.5 }}>
-                      <strong>{totalPre}</strong> / {totalExpected} dış kabul
-                    </div>
-                    <div className="muted" style={{ fontSize: 12 }}>
-                      {totalGoods} / {totalExpected} iç kabul
+                    {(b as { supplierChannel?: string }).supplierChannel !== 'AMAZON' && (
+                      <div style={{ fontSize: 12.5 }}>
+                        <strong>{totalPre}</strong> / {totalExpected} dış kabul
+                      </div>
+                    )}
+                    <div className={(b as { supplierChannel?: string }).supplierChannel === 'AMAZON' ? '' : 'muted'} style={{ fontSize: 12.5 }}>
+                      <strong>{totalGoods}</strong> / {totalExpected} iç kabul
                     </div>
                   </td>
                   <td>

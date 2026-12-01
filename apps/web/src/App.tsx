@@ -161,7 +161,10 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
             <div className="nav-section">Kalite &amp; Depo</div>
             <nav className="nav">
               {(has('qc.read') || has('qc.write') || has('qc.manage') || has('warehouse.handover')) && (
+              <>
                 <NavLink to="/kalite-kontrol">Kalite Kontrol</NavLink>
+                <NavLink to="/kk-personel-takip">KK Personel Takip</NavLink>
+              </>
               )}
               {has('service.read') && <NavLink to="/teknik-servis">Teknik Servis</NavLink>}
               {(has('warehouse.manage') || has('warehouse.handover') || has('goods_receipt.write')) && (

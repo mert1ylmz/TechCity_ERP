@@ -294,6 +294,7 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
     supplierName: '',
     supplierChannel: 'OTHER',
     waybillNo: '',
+    waybillMissing: false,
     defaultSerialPolicy: 'REQUIRED',
     defaultNewStatus: 'ACTIVE' as 'DRAFT' | 'ACTIVE',
   });
@@ -596,8 +597,7 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
         const hasValidCost = r.costPrice !== undefined && r.costPrice !== null && r.costPrice >= 0;
         const autoApprove =
           r.status !== 'INVALID' &&
-          r.status !== 'SHARED_CONFLICT' &&
-          (mode === 'CATALOG_ONLY' || hasValidCost);
+          (mode === 'PURCHASE_ORDER' ? hasValidCost : r.status !== 'SHARED_CONFLICT');
         return {
           ...r,
           rawName: r.name,
@@ -1264,7 +1264,12 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
           referenceNo: importMode === 'PURCHASE_ORDER' ? batchOpts.referenceNo || undefined : undefined,
           supplierName: importMode === 'PURCHASE_ORDER' ? batchOpts.supplierName || undefined : undefined,
           supplierChannel: batchOpts.supplierChannel || undefined,
-          waybillNo: importMode === 'PURCHASE_ORDER' ? batchOpts.waybillNo || undefined : undefined,
+          waybillNo:
+            importMode === 'PURCHASE_ORDER'
+              ? batchOpts.waybillMissing
+                ? 'IRSALIYESIZ'
+                : batchOpts.waybillNo.trim() || undefined
+              : undefined,
           sourceFile: file?.name,
           defaultSerialPolicy: batchOpts.defaultSerialPolicy,
           defaultNewStatus: importMode === 'CATALOG_ONLY' ? 'ACTIVE' : batchOpts.defaultNewStatus,
@@ -2181,10 +2186,11 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
                       />
                     </div>
                     <div className="field">
-                      <label>İrsaliye No (Opsiyonel)</label>
+                      <label>İrsaliye No (Opsiyonel — ürünler teslim edildikten sonra girilir)</label>
                       <input
+                        placeholder="Örn. AMZ2026000001 (Teslimatta da girilebilir)"
                         value={batchOpts.waybillNo}
-                        onChange={(e) => setBatchOpts({ ...batchOpts, waybillNo: e.target.value })}
+                        onChange={(e) => setBatchOpts({ ...batchOpts, waybillNo: e.target.value, waybillMissing: false })}
                       />
                     </div>
                   </>
@@ -2438,7 +2444,9 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
                     >
                       {busy
                         ? 'Kaydediliyor…'
-                        : `Onaylananları Kataloğa Kaydet (${rows.filter((r) => r.status !== 'INVALID' && r.approved).length})`}
+                        : importMode === 'PURCHASE_ORDER'
+                          ? `Satın Alma Siparişini Oluştur (${rows.filter((r) => r.status !== 'INVALID' && r.approved).length})`
+                          : `Onaylananları Kataloğa Kaydet (${rows.filter((r) => r.status !== 'INVALID' && r.approved).length})`}
                     </button>
                   </div>
                 );
@@ -2588,6 +2596,21 @@ export function CatalogImport({ me: propMe }: { me?: Me }) {
                           )}
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div style={{ fontWeight: 500, wordBreak: 'break-word' }}>{r.name}</div>
+                            {(() => {
+                              const mc = r.matches.find((m) => m.variantId === r.targetVariantId) ?? r.matches[0];
+                              const ch = r.sourceChannel || mc?.sourceChannel || preview?.summary?.effectiveChannel;
+                              if (!ch || ch === 'OTHER') return null;
+                              return (
+                                <div style={{ marginTop: 3 }}>
+                                  <span
+                                    className="badge"
+                                    style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', fontSize: 11, fontWeight: 700 }}
+                                  >
+                                    🛒 {SUPPLIER_CHANNEL_TR[ch] ?? ch}
+                                  </span>
+                                </div>
+                              );
+                            })()}
                             {r.action === 'USE_EXISTING' && r.matches.length > 0 && (() => {
                               const mc = r.matches.find((m) => m.variantId === r.targetVariantId) ?? r.matches[0];
                               if (!mc) return null;

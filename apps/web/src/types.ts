@@ -114,7 +114,26 @@ export const QC_RELEASE_DECISION_TR: Record<string, string> = {
   SCRAP: 'Hurda',
 };
 
-export const QC_GRADES = ['A', 'B', 'C', 'D1', 'D2', 'D3', 'E1', 'E2', 'E3'] as const;
+export const QC_GRADES = ['A', 'B', 'C', 'D', 'D1', 'D2', 'D3', 'D4', 'D5', 'E', 'E1', 'E2', 'E3', 'E4', 'E5', 'E6'] as const;
+
+export const QC_GRADE_DESC: Record<string, string> = {
+  A: 'Sıfır kutu, her şey sıfır',
+  B: 'Kutu hasarlı ama ürün sıfır',
+  C: 'Vitrin ürün, kutu yırtığı olabilir, içeriği ufak çizikli',
+  D: 'Outlet ürün, sınırlı süre kullanılmış, test edilmiş, bariz test izleri var',
+  D1: 'Kullanım izleri var',
+  D2: 'Ürünün kırığı/çatlağı var, kullanıma engel değil',
+  D3: 'Eksik parça var, kullanıma engel değil',
+  D4: 'İkinci el, ağır sararma / ağır kullanım izleri var',
+  D5: 'Kutu içeriği farklı / alt model / üst model, satılabilir',
+  E: 'Ana işlevini yerine getiremeyen bozuk ürünler',
+  E1: 'Bozuk, açılmayan ürünler, elektrik gelmiyor',
+  E2: 'Ürünün kırığı/çatlağı var, kullanıma engel',
+  E3: 'Eksik parça var, kullanıma engel',
+  E4: 'Tamamen kırık / hurda paramparça',
+  E5: 'Kilitli ürünler (iCloud kilidi vb.)',
+  E6: 'Farklı / sahte / boş ürün, kullanılamaz',
+};
 
 export const CONDITION_TAG_TR: Record<string, string> = {
   NORMAL: 'Sağlam Ürün (Sağlam Raf)',

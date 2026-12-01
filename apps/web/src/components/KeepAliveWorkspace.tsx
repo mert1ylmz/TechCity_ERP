@@ -13,6 +13,7 @@ const MyTasks = React.lazy(() => import('../pages/MyTasks').then((m) => ({ defau
 const OrderStatuses = React.lazy(() => import('../pages/OrderStatuses').then((m) => ({ default: m.OrderStatuses })));
 const PreAccept = React.lazy(() => import('../pages/PreAccept').then((m) => ({ default: m.PreAccept })));
 const ProductDetail = React.lazy(() => import('../pages/ProductDetail').then((m) => ({ default: m.ProductDetail })));
+const QcStaffTracking = React.lazy(() => import('../pages/QcStaffTracking').then((m) => ({ default: m.QcStaffTracking })));
 const ProductList = React.lazy(() => import('../pages/ProductList').then((m) => ({ default: m.ProductList })));
 const PurchaseBatchDetail = React.lazy(() => import('../pages/PurchaseBatchDetail').then((m) => ({ default: m.PurchaseBatchDetail })));
 const PurchaseBatches = React.lazy(() => import('../pages/PurchaseBatches').then((m) => ({ default: m.PurchaseBatches })));
@@ -56,6 +57,8 @@ function renderComponentByPattern(pattern: string, isActive: boolean, me: Me) {
       return <Units />;
     case '/kalite-kontrol':
       return <QualityControl me={me} />;
+    case '/kk-personel-takip':
+      return <QcStaffTracking />;
     case '/teknik-servis':
       return <ServiceTickets />;
     case '/depolar':

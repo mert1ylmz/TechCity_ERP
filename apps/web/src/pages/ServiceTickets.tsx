@@ -22,6 +22,12 @@ interface ServiceTicketRow {
   modelName?: string;
   barcodeCode?: string;
   warrantyNumber?: string | null;
+  purchaseBatch?: {
+    id: string;
+    referenceNo: string;
+    supplierName: string | null;
+    documents: { id: string; type: string; title: string; originalName: string }[];
+  } | null;
   createdAt: string;
   closedAt: string | null;
   unit: {
@@ -29,6 +35,12 @@ interface ServiceTicketRow {
     erpSerial: string;
     barcodeCode: string | null;
     warrantyNumber?: string | null;
+  purchaseBatch?: {
+    id: string;
+    referenceNo: string;
+    supplierName: string | null;
+    documents: { id: string; type: string; title: string; originalName: string }[];
+  } | null;
     qcGrade?: string | null;
     variant: {
       sku: string;
@@ -43,6 +55,12 @@ interface ServiceShelfUnit {
   erpSerial: string;
   manufacturerSerial: string | null;
   warrantyNumber?: string | null;
+  purchaseBatch?: {
+    id: string;
+    referenceNo: string;
+    supplierName: string | null;
+    documents: { id: string; type: string; title: string; originalName: string }[];
+  } | null;
   barcodeCode: string;
   qcGrade: string | null;
   conditionTag: string | null;
@@ -928,6 +946,18 @@ export function ServiceTickets() {
                             🛡️ Garanti No: {t.warrantyNumber ?? t.unit.warrantyNumber}
                           </div>
                         )}
+                        {t.purchaseBatch && (
+                          <div style={{ fontSize: 11.5, marginTop: 3, color: t.unit.qcGrade === 'E5' ? '#b45309' : '#475569' }}>
+                            {t.unit.qcGrade === 'E5' ? '🔒 E5 Kilitli — ' : '📦 '}
+                            Sipariş / Parti: <strong>{t.purchaseBatch.referenceNo}</strong>
+                            {t.purchaseBatch.supplierName ? ` (${t.purchaseBatch.supplierName})` : ''}
+                            {t.purchaseBatch.documents.length > 0 && (
+                              <span style={{ marginLeft: 6 }}>
+                                · 📄 {t.purchaseBatch.documents.map((d) => d.title || d.originalName).join(', ')}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td><span className="code-pill">{bc}</span></td>
                       <td><strong>{t.externalVendor || 'Yetkili Servis'}</strong></td>
@@ -1102,6 +1132,18 @@ export function ServiceTickets() {
                         {(t.warrantyNumber ?? t.unit.warrantyNumber) && (
                           <div style={{ fontSize: 11.5, color: '#1d4ed8', fontWeight: 700, marginTop: 2 }}>
                             🛡️ Garanti No: {t.warrantyNumber ?? t.unit.warrantyNumber}
+                          </div>
+                        )}
+                        {t.purchaseBatch && (
+                          <div style={{ fontSize: 11.5, marginTop: 3, color: t.unit.qcGrade === 'E5' ? '#b45309' : '#475569' }}>
+                            {t.unit.qcGrade === 'E5' ? '🔒 E5 Kilitli — ' : '📦 '}
+                            Sipariş / Parti: <strong>{t.purchaseBatch.referenceNo}</strong>
+                            {t.purchaseBatch.supplierName ? ` (${t.purchaseBatch.supplierName})` : ''}
+                            {t.purchaseBatch.documents.length > 0 && (
+                              <span style={{ marginLeft: 6 }}>
+                                · 📄 {t.purchaseBatch.documents.map((d) => d.title || d.originalName).join(', ')}
+                              </span>
+                            )}
                           </div>
                         )}
                       </td>

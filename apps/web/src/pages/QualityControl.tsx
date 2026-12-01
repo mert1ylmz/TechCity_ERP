@@ -2,17 +2,19 @@ import { FormEvent, Fragment, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
+import { InteractivePartSchema } from '../components/InteractivePartSchema';
 import { Me } from '../App';
 import { useTabItem } from '../context/TabContext';
 import { useUiFeedback } from '../context/UiFeedbackContext';
 import { CategoryPath } from '../components/CategoryPath';
-import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
+import { LabelPrintModal, PrintableLabel, printLabelsDirectly } from '../components/LabelPrintModal';
 import { QcCardModal } from '../components/QcCardModal';
 import { QcPerformanceDashboard } from '../components/QcPerformanceDashboard';
 import { playScanBeep as playBeep } from '../utils/scanSound';
 import {
   PersonRef,
   QC_GRADES,
+  QC_GRADE_DESC,
   QC_RELEASE_DECISION_TR,
   QC_RELEASE_STATUS_TR,
   QC_TRANSFER_STATUS_TR,
@@ -262,7 +264,7 @@ interface QcRequestItem {
   qcTransfer?: { id: string; transferNo: string; status: string } | null;
 }
 
-type TabKey = 'handover' | 'requests' | 'inspect' | 'release' | 'history' | 'analytics';
+type TabKey = 'handover' | 'requests' | 'inspect' | 'release' | 'history' | 'analytics' | 'checkpoints' | 'spare-parts';
 
 function countQcWords(text: string): number {
   return text.trim().split(/\s+/).filter(Boolean).length;
@@ -339,6 +341,33 @@ export function QualityControl({ me }: { me: Me }) {
   const [handedOverToId, setHandedOverToId] = useState('');
   const [transferNote, setTransferNote] = useState('');
   const [expandedTransferId, setExpandedTransferId] = useState<string | null>(null);
+  const [scannedAcceptMap, setScannedAcceptMap] = useState<Record<string, string[]>>({});
+  const [acceptScanCode, setAcceptScanCode] = useState<Record<string, string>>({});
+  const [returnSerialInput, setReturnSerialInput] = useState('');
+  const [returnUnits, setReturnUnits] = useState<{ id: string; erpSerial: string }[]>([]);
+  const [returnToUserId, setReturnToUserId] = useState('');
+  const [returnScanMap, setReturnScanMap] = useState<Record<string, string[]>>({});
+  const [returnAcceptInput, setReturnAcceptInput] = useState<Record<string, string>>({});
+  const [cpTitle, setCpTitle] = useState('');
+  const [cpCategoryId, setCpCategoryId] = useState('');
+  const [cpBrandId, setCpBrandId] = useState('');
+  const [cpRequired, setCpRequired] = useState(true);
+  const [editingCpId, setEditingCpId] = useState<string | null>(null);
+  const [cpAnswers, setCpAnswers] = useState<Record<string, boolean>>({});
+  const [compatGroupName, setCompatGroupName] = useState('');
+  const [cpSearch, setCpSearch] = useState('');
+  const [spareSearch, setSpareSearch] = useState('');
+  const [compatLinkPartId, setCompatLinkPartId] = useState<Record<string, string>>({});
+  const [qcTree, setQcTree] = useState({
+    contentsComplete: true,
+    missingPartNote: '',
+    missingBlocksFunction: false,
+    hasDamage: false,
+    damagedPartNote: '',
+    damageBlocksFunction: false,
+    powersOn: true,
+    functionsProperly: true,
+  });
 
   // Tab 2: KK Elemanı Muayene
   const [scanSerial, setScanSerial] = useState('');
@@ -414,6 +443,149 @@ export function QualityControl({ me }: { me: Me }) {
     queryFn: () => api<StaffMember[]>('/workflow/staff?permission=warehouse.handover'),
     enabled: canManageQc || canHandover,
   });
+
+  const returnsQ = useQuery({
+    queryKey: ['qc-returns'],
+    queryFn: () =>
+      api<
+        {
+          id: string;
+          transferNo: string;
+          status: string;
+          note: string | null;
+          createdAt: string;
+          acceptedAt: string | null;
+          fromName: string;
+          toName: string;
+          items: { unitId: string; erpSerial: string; productName: string; locationCode: string | null }[];
+        }[]
+      >('/qc/returns'),
+    enabled: canManageQc || canHandover || canWriteQc,
+  });
+
+  const checkpointsQ = useQuery({
+    queryKey: ['qc-checkpoints'],
+    queryFn: () =>
+      api<
+        {
+          id: string;
+          title: string;
+          productId?: string | null;
+          categoryId: string | null;
+          brandId: string | null;
+          categoryName: string | null;
+          brandName: string | null;
+          inputType: string;
+          isRequired: boolean;
+          status?: string;
+          isActive: boolean;
+          sortOrder: number;
+        }[]
+      >('/qc/checkpoints'),
+  });
+
+  const categoriesQ = useQuery({
+    queryKey: ['qc-categories-list'],
+    queryFn: () => api<{ id: string; name: string }[]>('/catalog/categories'),
+    enabled: canManageQc,
+  });
+
+  const brandsQ = useQuery({
+    queryKey: ['qc-brands-list'],
+    queryFn: () => api<{ id: string; name: string }[]>('/catalog/brands'),
+    enabled: canManageQc,
+  });
+
+  const sparePartsQ = useQuery({
+    queryKey: ['qc-spare-parts'],
+    queryFn: () =>
+      api<{
+        stocks: {
+          id: string;
+          warehouseLocation: string;
+          quantityAvailable: number;
+          averageUnitValue?: number | string;
+          schemaPart: {
+            id: string;
+            partCode: string;
+            partName: string;
+            schema: {
+              product: {
+                id: string;
+                name: string;
+                variants?: { sku: string; barcodes: { code: string }[] }[];
+              };
+            };
+          };
+        }[];
+        deficiencies: {
+          id: string;
+          unitId: string;
+          unitErpSerial?: string;
+          totalAvailableStock?: number;
+          status: string;
+          createdAt: string;
+          missingPart: {
+            partCode: string;
+            partName: string;
+            stocks: { quantityAvailable: number }[];
+            schema: {
+              product: {
+                id: string;
+                name: string;
+                variants?: { sku: string; barcodes: { code: string }[] }[];
+              };
+            };
+          };
+        }[];
+        transactions: {
+          id: string;
+          transactionType: string;
+          quantity: number;
+          note: string | null;
+          createdAt: string;
+          schemaPart: { partCode: string; partName: string; schema: { product: { name: string } } };
+        }[];
+      }>('/qc/spare-parts'),
+    enabled: tab === 'spare-parts',
+  });
+
+  const compatGroupsQ = useQuery({
+    queryKey: ['qc-compat-groups'],
+    queryFn: () =>
+      api<
+        {
+          id: string;
+          groupName: string;
+          parts: { schemaPart: { id: string; partCode: string; partName: string; schema: { product: { name: string } } } }[];
+        }[]
+      >('/qc/compatibility-groups'),
+    enabled: tab === 'spare-parts',
+  });
+
+  const activeProdIdForSchema = (activeUnit as any)?.productId ?? (activeUnit as any)?.variant?.product?.id ?? null;
+  const activeSchemaQ = useQuery({
+    queryKey: ['qc-product-schema', activeProdIdForSchema],
+    queryFn: () => api<{ parts: { id: string; partCode: string; partName: string }[] } | null>(`/qc/schemas/product/${activeProdIdForSchema}`),
+    enabled: Boolean(activeProdIdForSchema),
+  });
+
+  const applyTreeAndSuggestGrade = (nextTree: typeof qcTree) => {
+    setQcTree(nextTree);
+    if (!nextTree.powersOn) {
+      setGrade('E1');
+    } else if (!nextTree.functionsProperly) {
+      setGrade('E');
+    } else if (nextTree.hasDamage && nextTree.damageBlocksFunction) {
+      setGrade('E2');
+    } else if (!nextTree.contentsComplete && nextTree.missingBlocksFunction) {
+      setGrade('E3');
+    } else if (nextTree.hasDamage && !nextTree.damageBlocksFunction) {
+      setGrade('D2');
+    } else if (!nextTree.contentsComplete && !nextTree.missingBlocksFunction) {
+      setGrade('D3');
+    }
+  };
 
   const requestsQ = useQuery<QcRequestItem[]>({
     queryKey: ['qc-requests'],
@@ -700,12 +872,45 @@ export function QualityControl({ me }: { me: Me }) {
     setError('');
     setSuccess('');
     try {
+      const unitProdId = (activeUnit as any)?.productId ?? (activeUnit as any)?.variant?.product?.id ?? null;
+      const unitCatId = (activeUnit as any)?.categoryId ?? (activeUnit as any)?.variant?.product?.categoryId ?? null;
+      const unitBrandId = (activeUnit as any)?.brandId ?? (activeUnit as any)?.variant?.product?.brandId ?? null;
+      const matchingCheckpoints = (checkpointsQ.data ?? [])
+        .filter((c) => {
+          if (!c.isActive) return false;
+          if (c.productId && c.productId !== unitProdId) return false;
+          if (c.categoryId && unitCatId && c.categoryId !== unitCatId) return false;
+          if (c.categoryId && !unitCatId) return false;
+          if (c.brandId && unitBrandId && c.brandId !== unitBrandId) return false;
+          if (c.brandId && !unitBrandId) return false;
+          return true;
+        })
+        .map((c) => ({
+          templateId: c.id,
+          label: c.title,
+          passed: cpAnswers[c.id] ?? true,
+        }));
+
+      const treeCheckpoints = [
+        {
+          label: `Kutu içeriği tam mı?${!qcTree.contentsComplete ? ` (Eksik: ${qcTree.missingPartNote || '-'} | İşlevi engelliyor mu: ${qcTree.missingBlocksFunction ? 'Evet' : 'Hayır'})` : ''}`,
+          passed: qcTree.contentsComplete,
+        },
+        {
+          label: `Kırık / eksik / çizik var mı?${qcTree.hasDamage ? ` (Hasarlı: ${qcTree.damagedPartNote || '-'} | İşlevi engelliyor mu: ${qcTree.damageBlocksFunction ? 'Evet' : 'Hayır'})` : ''}`,
+          passed: !qcTree.hasDamage,
+        },
+        { label: 'Ürün elektrik alıyor mu?', passed: qcTree.powersOn },
+        { label: 'Ürün işlevini yerine getiriyor mu?', passed: qcTree.functionsProperly },
+      ];
+
       const res = await api<CompleteRes>(`/qc/units/${activeUnit.id}/complete`, {
         method: 'POST',
         body: JSON.stringify({
           grade,
           notes: trimmedNotes,
           warrantyNumber: warrantyNumber.trim() || undefined,
+          checkpoints: [...treeCheckpoints, ...matchingCheckpoints],
         }),
       });
       setActiveUnit(null);
@@ -714,7 +919,7 @@ export function QualityControl({ me }: { me: Me }) {
         `${res.labelPayload.erpSerial} (${res.labelPayload.productName}) için Derece ${grade} kaydedildi. KK Yöneticisi çıkış onayı bekliyor.`,
       );
       invalidateAll();
-      setPrintLabels([res.labelPayload]);
+      printLabelsDirectly([res.labelPayload]);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -848,7 +1053,7 @@ export function QualityControl({ me }: { me: Me }) {
       );
       invalidateAll();
       if (res.gradeChanged) {
-        setPrintLabels([res.labelPayload]);
+        printLabelsDirectly([res.labelPayload]);
       }
     } catch (err) {
       setError((err as Error).message);
@@ -1071,6 +1276,14 @@ export function QualityControl({ me }: { me: Me }) {
               6. 📊 Performans &amp; Süre Takibi
             </button>
           )}
+          {canManageQc && (
+            <button className={tab === 'checkpoints' ? 'primary' : ''} onClick={() => setTab('checkpoints')}>
+              7. ✅ Kontrol Listeleri
+            </button>
+          )}
+          <button className={tab === 'spare-parts' ? 'primary' : ''} onClick={() => setTab('spare-parts')}>
+            8. ♻️ Sarf Parça &amp; Eksik Bekleyenler
+          </button>
         </div>
       </div>
 
@@ -1259,10 +1472,15 @@ export function QualityControl({ me }: { me: Me }) {
                               <button
                                 type="button"
                                 className="sm primary"
-                                disabled={busy}
+                                disabled={busy || (scannedAcceptMap[t.id]?.length ?? 0) < t.items.length}
+                                title={
+                                  (scannedAcceptMap[t.id]?.length ?? 0) < t.items.length
+                                    ? `Teslim almak için önce fişteki tüm ürünleri okutun (${scannedAcceptMap[t.id]?.length ?? 0}/${t.items.length})`
+                                    : 'Tüm ürünler okutuldu, teslim alabilirsiniz'
+                                }
                                 onClick={() => handleAcceptTransfer(t)}
                               >
-                                Teslim Aldım (Onayla)
+                                Teslim Aldım ({scannedAcceptMap[t.id]?.length ?? 0}/{t.items.length})
                               </button>
                             )}
                             {t.status === 'PENDING_ACCEPTANCE' && canHandover && (
@@ -1281,6 +1499,58 @@ export function QualityControl({ me }: { me: Me }) {
                       {isExpanded && (
                         <tr key={`${t.id}-detail`}>
                           <td colSpan={9} style={{ background: '#f8fafc', padding: '14px 18px' }}>
+                            {t.status === 'PENDING_ACCEPTANCE' && canManageQc && (
+                              <div
+                                style={{
+                                  marginBottom: 14,
+                                  padding: '10px 12px',
+                                  borderRadius: 8,
+                                  border: '1.5px solid #0284c7',
+                                  background: 'rgba(2, 132, 199, 0.06)',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  gap: 10,
+                                  flexWrap: 'wrap',
+                                }}
+                              >
+                                <div style={{ fontSize: 12.5 }}>
+                                  <strong>📦 Teslim Alma Okutması:</strong> Fiziki olarak aldığınız ürünlerin ERP serilerini okutun (
+                                  <strong>{scannedAcceptMap[t.id]?.length ?? 0} / {t.items.length}</strong>).
+                                </div>
+                                <form
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    const code = (acceptScanCode[t.id] ?? '').trim();
+                                    if (!code) return;
+                                    const matched = t.items.find((it) => it.erpSerial.trim() === code);
+                                    if (!matched) {
+                                      setError(`"${code}" bu teslim fişinde yer almıyor!`);
+                                      return;
+                                    }
+                                    setError('');
+                                    const cur = scannedAcceptMap[t.id] ?? [];
+                                    const next = cur.includes(matched.erpSerial) ? cur : [...cur, matched.erpSerial];
+                                    setScannedAcceptMap((prev) => ({ ...prev, [t.id]: next }));
+                                    setAcceptScanCode((prev) => ({ ...prev, [t.id]: '' }));
+                                    if (next.length >= t.items.length) {
+                                      void handleAcceptTransfer(t);
+                                    }
+                                  }}
+                                  style={{ display: 'flex', gap: 6, alignItems: 'center' }}
+                                >
+                                  <input
+                                    placeholder="ERP seri okutun…"
+                                    value={acceptScanCode[t.id] ?? ''}
+                                    onChange={(e) => setAcceptScanCode((prev) => ({ ...prev, [t.id]: e.target.value }))}
+                                    style={{ width: 200, fontFamily: 'monospace' }}
+                                  />
+                                  <button type="submit" className="sm primary">
+                                    Okut
+                                  </button>
+                                </form>
+                              </div>
+                            )}
                             <div style={{ fontWeight: 600, marginBottom: 8 }}>
                               Barkod / Grup Özeti {t.note ? `— Not: ${t.note}` : ''}
                             </div>
@@ -2086,13 +2356,219 @@ export function QualityControl({ me }: { me: Me }) {
                   )}
                 </div>
 
+                {(() => {
+                  const prodId = (activeUnit as any)?.productId ?? (activeUnit as any)?.variant?.product?.id ?? null;
+                  if (!prodId) return null;
+                  return (
+                    <InteractivePartSchema
+                      productId={prodId}
+                      unitId={activeUnit.id}
+                      unitGrade={activeUnit.qcGrade ?? grade}
+                      canManage={false}
+                      onNotice={(m) => setSuccess(m)}
+                      onError={(e) => setError(e)}
+                    />
+                  );
+                })()}
+
+                {/* 🌳 Karar Ağacı (Genel Kontrol → Alt Sorular → Otomatik Derece Önerisi) */}
+                <div
+                  style={{
+                    marginBottom: 14,
+                    padding: '12px 14px',
+                    borderRadius: 8,
+                    border: '1.5px solid #cbd5e1',
+                    background: '#f8fafc',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>🌳 Kalite Kontrol Ağacı (Genel Kontrol)</div>
+
+                  {/* 1. Ürün kutu içeriği tam mı? */}
+                  <div style={{ padding: '8px 10px', borderRadius: 6, background: '#fff', border: '1px solid var(--border)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 13 }}>1. Ürün kutu içeriği tam mı?</strong>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button type="button" className={qcTree.contentsComplete ? 'sm primary' : 'sm'} onClick={() => applyTreeAndSuggestGrade({ ...qcTree, contentsComplete: true })}>Evet (Tam)</button>
+                        <button type="button" className={!qcTree.contentsComplete ? 'sm danger' : 'sm'} onClick={() => applyTreeAndSuggestGrade({ ...qcTree, contentsComplete: false })}>Hayır (Eksik Var)</button>
+                      </div>
+                    </div>
+                    {!qcTree.contentsComplete && (
+                      <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px dashed var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ fontSize: 12, fontWeight: 600 }}>↳ Eksik olan parça / parçalar nedir?</div>
+                        {(activeSchemaQ.data?.parts ?? []).length > 0 && (
+                          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                            {(activeSchemaQ.data?.parts ?? []).map((pt) => (
+                              <button
+                                key={pt.id}
+                                type="button"
+                                className="sm"
+                                style={{ fontSize: 11, padding: '2px 6px' }}
+                                onClick={() =>
+                                  setQcTree((prev) => ({
+                                    ...prev,
+                                    missingPartNote: prev.missingPartNote
+                                      ? `${prev.missingPartNote}, ${pt.partCode} (${pt.partName})`
+                                      : `${pt.partCode} (${pt.partName})`,
+                                  }))
+                                }
+                              >
+                                + {pt.partCode} {pt.partName}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <input
+                          placeholder="Eksik parça(lar)ı yazın veya yukarıdan seçin…"
+                          value={qcTree.missingPartNote}
+                          onChange={(e) => setQcTree((prev) => ({ ...prev, missingPartNote: e.target.value }))}
+                        />
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 }}>
+                          <span>↳ Eksiklik ürünün işlevini engelliyor mu?</span>
+                          <button type="button" className={qcTree.missingBlocksFunction ? 'sm danger' : 'sm'} onClick={() => applyTreeAndSuggestGrade({ ...qcTree, missingBlocksFunction: true })}>Evet (E3)</button>
+                          <button type="button" className={!qcTree.missingBlocksFunction ? 'sm primary' : 'sm'} onClick={() => applyTreeAndSuggestGrade({ ...qcTree, missingBlocksFunction: false })}>Hayır (D3)</button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 2. Kırık / eksik / çizik var mı? */}
+                  <div style={{ padding: '8px 10px', borderRadius: 6, background: '#fff', border: '1px solid var(--border)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 13 }}>2. Üründe kırık / çatlak / çizik var mı?</strong>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button type="button" className={!qcTree.hasDamage ? 'sm primary' : 'sm'} onClick={() => applyTreeAndSuggestGrade({ ...qcTree, hasDamage: false })}>Yok (Sağlam)</button>
+                        <button type="button" className={qcTree.hasDamage ? 'sm danger' : 'sm'} onClick={() => applyTreeAndSuggestGrade({ ...qcTree, hasDamage: true })}>Var</button>
+                      </div>
+                    </div>
+                    {qcTree.hasDamage && (
+                      <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px dashed var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ fontSize: 12, fontWeight: 600 }}>↳ Hangi parçası kırık / çatlak / çizik?</div>
+                        {(activeSchemaQ.data?.parts ?? []).length > 0 && (
+                          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                            {(activeSchemaQ.data?.parts ?? []).map((pt) => (
+                              <button
+                                key={pt.id}
+                                type="button"
+                                className="sm"
+                                style={{ fontSize: 11, padding: '2px 6px' }}
+                                onClick={() =>
+                                  setQcTree((prev) => ({
+                                    ...prev,
+                                    damagedPartNote: prev.damagedPartNote
+                                      ? `${prev.damagedPartNote}, ${pt.partCode} (${pt.partName})`
+                                      : `${pt.partCode} (${pt.partName})`,
+                                  }))
+                                }
+                              >
+                                + {pt.partCode} {pt.partName}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <input
+                          placeholder="Hasarlı parça(lar)ı yazın veya yukarıdan seçin…"
+                          value={qcTree.damagedPartNote}
+                          onChange={(e) => setQcTree((prev) => ({ ...prev, damagedPartNote: e.target.value }))}
+                        />
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 }}>
+                          <span>↳ Hasar ürünün işlevini engelliyor mu?</span>
+                          <button type="button" className={qcTree.damageBlocksFunction ? 'sm danger' : 'sm'} onClick={() => applyTreeAndSuggestGrade({ ...qcTree, damageBlocksFunction: true })}>Evet (E2)</button>
+                          <button type="button" className={!qcTree.damageBlocksFunction ? 'sm primary' : 'sm'} onClick={() => applyTreeAndSuggestGrade({ ...qcTree, damageBlocksFunction: false })}>Hayır (D2)</button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 3. Ürün elektrik alıyor mu? */}
+                  <div style={{ padding: '8px 10px', borderRadius: 6, background: '#fff', border: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 13 }}>3. Ürün elektrik alıyor ve açılıyor mu?</strong>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button type="button" className={qcTree.powersOn ? 'sm primary' : 'sm'} onClick={() => applyTreeAndSuggestGrade({ ...qcTree, powersOn: true })}>Evet</button>
+                      <button type="button" className={!qcTree.powersOn ? 'sm danger' : 'sm'} onClick={() => applyTreeAndSuggestGrade({ ...qcTree, powersOn: false })}>Hayır (E1 Önerilir)</button>
+                    </div>
+                  </div>
+
+                  {/* 4. Ürün işlevini yerine getiriyor mu? */}
+                  <div style={{ padding: '8px 10px', borderRadius: 6, background: '#fff', border: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 13 }}>4. Ürün ana işlevini yerine getiriyor mu?</strong>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button type="button" className={qcTree.functionsProperly ? 'sm primary' : 'sm'} onClick={() => applyTreeAndSuggestGrade({ ...qcTree, functionsProperly: true })}>Evet</button>
+                      <button type="button" className={!qcTree.functionsProperly ? 'sm danger' : 'sm'} onClick={() => applyTreeAndSuggestGrade({ ...qcTree, functionsProperly: false })}>Hayır (E Önerilir)</button>
+                    </div>
+                  </div>
+                </div>
+
+                {(() => {
+                  const unitProdId = (activeUnit as any)?.productId ?? (activeUnit as any)?.variant?.product?.id ?? null;
+                  const unitCatId = (activeUnit as any)?.categoryId ?? (activeUnit as any)?.variant?.product?.categoryId ?? null;
+                  const unitBrandId = (activeUnit as any)?.brandId ?? (activeUnit as any)?.variant?.product?.brandId ?? null;
+                  const cps = (checkpointsQ.data ?? []).filter((c) => {
+                    if (!c.isActive) return false;
+                    if (c.productId && c.productId !== unitProdId) return false;
+                    if (c.categoryId && unitCatId && c.categoryId !== unitCatId) return false;
+                    if (c.categoryId && !unitCatId) return false;
+                    if (c.brandId && unitBrandId && c.brandId !== unitBrandId) return false;
+                    if (c.brandId && !unitBrandId) return false;
+                    return true;
+                  });
+                  if (cps.length === 0) return null;
+                  return (
+                    <div
+                      style={{
+                        marginBottom: 14,
+                        padding: '12px 14px',
+                        borderRadius: 8,
+                        border: '1px solid var(--border)',
+                        background: 'var(--surface-subtle)',
+                      }}
+                    >
+                      <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 8 }}>
+                        ✅ Kalite Kontrol Checkpointleri
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {cps.map((cp) => {
+                          const checked = cpAnswers[cp.id] ?? true;
+                          return (
+                            <label
+                              key={cp.id}
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 10,
+                                padding: '8px 12px',
+                                borderRadius: 6,
+                                background: checked ? '#fff' : '#fef2f2',
+                                border: `1px solid ${checked ? 'var(--border)' : '#fca5a5'}`,
+                                cursor: 'pointer',
+                                margin: 0,
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => setCpAnswers((prev) => ({ ...prev, [cp.id]: e.target.checked }))}
+                              />
+                              <span style={{ fontSize: 13, fontWeight: checked ? 500 : 700, color: checked ? 'var(--text)' : '#b91c1c' }}>
+                                {cp.title}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div className="row">
                   <div className="field">
                     <label>Kalite Derecesi *</label>
                     <select value={grade} onChange={(e) => setGrade(e.target.value)}>
                       {QC_GRADES.map((g) => (
                         <option key={g} value={g}>
-                          Derece {g}
+                          {g} — {QC_GRADE_DESC[g] ?? g}
                         </option>
                       ))}
                     </select>
@@ -2473,6 +2949,187 @@ export function QualityControl({ me }: { me: Me }) {
             )}
           </div>
 
+          {/* Gün Sonu Depoya İade (Kontrol Edilmemiş Ürünler) */}
+          <div className="card" style={{ marginTop: 16 }}>
+            <div className="card-header">
+              <h2>🔄 Gün Sonu Depoya İade (Kontrol Edilmemiş Ürünler)</h2>
+              <span className="muted" style={{ fontSize: 12 }}>
+                KK personeli gün sonunda elinde kalan ürünleri okutup fiş açar; Depo Yöneticisi okutarak eski rafına geri kabul eder.
+              </span>
+            </div>
+            <div style={{ padding: '14px 20px' }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: 12 }}>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const code = returnSerialInput.trim();
+                    if (!code) return;
+                    try {
+                      const card = await api<{ unit: { id: string; erpSerial: string } }>(`/qc/units/${encodeURIComponent(code)}/card`);
+                      setReturnUnits((prev) =>
+                        prev.some((u) => u.id === card.unit.id) ? prev : [...prev, { id: card.unit.id, erpSerial: card.unit.erpSerial }],
+                      );
+                      setReturnSerialInput('');
+                      setError('');
+                    } catch (err) {
+                      setError((err as Error).message);
+                    }
+                  }}
+                  style={{ display: 'flex', gap: 6, alignItems: 'center' }}
+                >
+                  <input
+                    placeholder="İade edilecek ERP seri okutun…"
+                    value={returnSerialInput}
+                    onChange={(e) => setReturnSerialInput(e.target.value)}
+                    style={{ width: 220, fontFamily: 'monospace' }}
+                  />
+                  <button type="submit" className="sm">Ekle</button>
+                </form>
+
+                <select
+                  value={returnToUserId}
+                  onChange={(e) => setReturnToUserId(e.target.value)}
+                  style={{ minWidth: 200 }}
+                >
+                  <option value="">Depo Yöneticisi seçin…</option>
+                  {(whManagersQ.data ?? []).map((u) => (
+                    <option key={u.id} value={u.id}>{u.fullName}</option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  className="sm primary"
+                  disabled={busy || returnUnits.length === 0 || !returnToUserId}
+                  onClick={async () => {
+                    setBusy(true);
+                    setError('');
+                    try {
+                      await api('/qc/returns', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          toUserId: returnToUserId,
+                          unitIds: returnUnits.map((u) => u.id),
+                        }),
+                      });
+                      setReturnUnits([]);
+                      setSuccess('✓ Gün sonu depoya iade fişi oluşturuldu. Depo Yöneticisi okutarak teslim alabilir.');
+                      qc.invalidateQueries({ queryKey: ['qc-returns'] });
+                    } catch (err) {
+                      setError((err as Error).message);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  Depoya İade Fişi Oluştur ({returnUnits.length})
+                </button>
+              </div>
+
+              {returnUnits.length > 0 && (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
+                  {returnUnits.map((u) => (
+                    <span key={u.id} className="badge neutral">
+                      {u.erpSerial}{' '}
+                      <button
+                        type="button"
+                        style={{ border: 'none', background: 'transparent', cursor: 'pointer', padding: 0, marginLeft: 4 }}
+                        onClick={() => setReturnUnits((prev) => prev.filter((x) => x.id !== u.id))}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {(returnsQ.data ?? []).length > 0 && (
+                <div className="table-scroll" style={{ marginTop: 12 }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>İade Fişi No</th>
+                        <th>Teslim Eden (KK)</th>
+                        <th>Teslim Alan (Depo)</th>
+                        <th>Ürünler</th>
+                        <th>Durum</th>
+                        <th>Depo Yöneticisi Okutma</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(returnsQ.data ?? []).map((r) => {
+                        const scanned = returnScanMap[r.id] ?? [];
+                        return (
+                          <tr key={r.id}>
+                            <td className="mono"><strong>{r.transferNo}</strong></td>
+                            <td>{r.fromName}</td>
+                            <td>{r.toName}</td>
+                            <td style={{ fontSize: 12 }}>
+                              {r.items.map((it) => `${it.erpSerial}${it.locationCode ? ` (${it.locationCode})` : ''}`).join(', ')}
+                            </td>
+                            <td>
+                              <span className={`badge ${r.status === 'ACCEPTED' ? 'ACTIVE' : 'DRAFT'}`}>
+                                {r.status === 'ACCEPTED' ? 'Depoya Alındı' : `Onay Bekliyor (${scanned.length}/${r.items.length})`}
+                              </span>
+                            </td>
+                            <td>
+                              {r.status === 'PENDING_ACCEPTANCE' && canHandover ? (
+                                <form
+                                  onSubmit={async (e) => {
+                                    e.preventDefault();
+                                    const code = (returnAcceptInput[r.id] ?? '').trim();
+                                    if (!code) return;
+                                    const matched = r.items.find((it) => it.erpSerial.trim() === code);
+                                    if (!matched) {
+                                      setError(`"${code}" bu iade fişinde yer almıyor!`);
+                                      return;
+                                    }
+                                    setError('');
+                                    const next = scanned.includes(matched.erpSerial) ? scanned : [...scanned, matched.erpSerial];
+                                    setReturnScanMap((prev) => ({ ...prev, [r.id]: next }));
+                                    setReturnAcceptInput((prev) => ({ ...prev, [r.id]: '' }));
+                                    if (next.length >= r.items.length) {
+                                      setBusy(true);
+                                      try {
+                                        await api(`/qc/returns/${r.id}/accept`, { method: 'POST' });
+                                        setSuccess(`✓ ${r.transferNo} iade fişindeki tüm ürünler okutuldu ve eski raflarına geri alındı!`);
+                                        qc.invalidateQueries({ queryKey: ['qc-returns'] });
+                                        qc.invalidateQueries({ queryKey: ['qc-staff-holdings'] });
+                                      } catch (err) {
+                                        setError((err as Error).message);
+                                      } finally {
+                                        setBusy(false);
+                                      }
+                                    }
+                                  }}
+                                  style={{ display: 'flex', gap: 6, alignItems: 'center' }}
+                                >
+                                  <input
+                                    placeholder="ERP seri okutun…"
+                                    value={returnAcceptInput[r.id] ?? ''}
+                                    onChange={(e) => setReturnAcceptInput((prev) => ({ ...prev, [r.id]: e.target.value }))}
+                                    style={{ width: 160, fontFamily: 'monospace' }}
+                                  />
+                                  <button type="submit" className="sm primary" disabled={busy}>
+                                    Okut
+                                  </button>
+                                </form>
+                              ) : (
+                                <span className="muted" style={{ fontSize: 12 }}>
+                                  {r.status === 'ACCEPTED' ? 'Tamamlandı' : 'Depo Yöneticisi Bekleniyor'}
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+
           {/* Çıkış Fişleri Listesi */}
           <div className="card flush">
             <div className="card-header">
@@ -2687,6 +3344,537 @@ export function QualityControl({ me }: { me: Me }) {
               )}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {tab === 'checkpoints' && canManageQc && (
+        <div className="card">
+          <div className="card-header">
+            <h2>✅ Kalite Kontrol Checkpoint Şablonları</h2>
+            <span className="muted" style={{ fontSize: 12.5 }}>
+              Kategori ve markaya göre muayene ekranında çıkacak kontrol maddelerini tanımlayın.
+            </span>
+          </div>
+          <div style={{ padding: '14px 20px' }}>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!cpTitle.trim()) return;
+                setBusy(true);
+                setError('');
+                try {
+                  if (editingCpId) {
+                    await api(`/qc/checkpoints/${editingCpId}`, {
+                      method: 'PATCH',
+                      body: JSON.stringify({
+                        title: cpTitle.trim(),
+                        isRequired: cpRequired,
+                      }),
+                    });
+                    setEditingCpId(null);
+                    setSuccess('✓ Checkpoint şablonu güncellendi.');
+                  } else {
+                    await api('/qc/checkpoints', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        title: cpTitle.trim(),
+                        categoryId: cpCategoryId.trim() || null,
+                        brandId: cpBrandId.trim() || null,
+                        isRequired: cpRequired,
+                      }),
+                    });
+                    setSuccess('✓ Yeni checkpoint şablonu eklendi.');
+                  }
+                  setCpTitle('');
+                  qc.invalidateQueries({ queryKey: ['qc-checkpoints'] });
+                } catch (err) {
+                  setError((err as Error).message);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: 16 }}
+            >
+              <div className="field" style={{ flex: 2, minWidth: 220, marginBottom: 0 }}>
+                <label>Kontrol Maddesi *</label>
+                <input
+                  placeholder="Örn: Cihaz açılıyor ve şarj oluyor mu?"
+                  value={cpTitle}
+                  onChange={(e) => setCpTitle(e.target.value)}
+                />
+              </div>
+              <div className="field" style={{ minWidth: 180, marginBottom: 0 }}>
+                <label>Kategori (Opsiyonel)</label>
+                <select value={cpCategoryId} onChange={(e) => setCpCategoryId(e.target.value)}>
+                  <option value="">Genel (Tüm Kategoriler)</option>
+                  {(categoriesQ.data ?? []).map((c) => (
+                    <option key={c.id} value={c.id}>{c.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="field" style={{ minWidth: 180, marginBottom: 0 }}>
+                <label>Marka (Opsiyonel)</label>
+                <select value={cpBrandId} onChange={(e) => setCpBrandId(e.target.value)}>
+                  <option value="">Tüm Markalar</option>
+                  {(brandsQ.data ?? []).map((b) => (
+                    <option key={b.id} value={b.id}>{b.name}</option>
+                  ))}
+                </select>
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, marginBottom: 6 }}>
+                <input type="checkbox" checked={cpRequired} onChange={(e) => setCpRequired(e.target.checked)} />
+                Zorunlu
+              </label>
+              <button type="submit" className="primary" disabled={busy || !cpTitle.trim()}>
+                {editingCpId ? 'Güncelle' : '+ Checkpoint Ekle'}
+              </button>
+              {editingCpId && (
+                <button
+                  type="button"
+                  className="sm"
+                  onClick={() => {
+                    setEditingCpId(null);
+                    setCpTitle('');
+                    setCpCategoryId('');
+                    setCpBrandId('');
+                    setCpRequired(true);
+                  }}
+                >
+                  İptal
+                </button>
+              )}
+            </form>
+
+            <div style={{ marginBottom: 12 }}>
+              <input
+                placeholder="Kontrol maddesi, kategori veya marka adına göre ara…"
+                value={cpSearch}
+                onChange={(e) => setCpSearch(e.target.value)}
+                style={{ maxWidth: 380 }}
+              />
+            </div>
+
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Kontrol Maddesi</th>
+                    <th>Kategori</th>
+                    <th>Marka</th>
+                    <th>Zorunlu</th>
+                    <th>İşlem</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(checkpointsQ.data ?? [])
+                    .filter((cp) => {
+                      const s = cpSearch.trim().toLowerCase();
+                      if (!s) return true;
+                      return (
+                        cp.title.toLowerCase().includes(s) ||
+                        (cp.categoryName ?? '').toLowerCase().includes(s) ||
+                        (cp.brandName ?? '').toLowerCase().includes(s)
+                      );
+                    })
+                    .map((cp) => (
+                    <tr key={cp.id}>
+                      <td><strong>{cp.title}</strong></td>
+                      <td style={{ fontSize: 12.5 }}>{cp.categoryName ?? 'Genel (Tümü)'}</td>
+                      <td style={{ fontSize: 12.5 }}>{cp.brandName ?? 'Tümü'}</td>
+                      <td>{cp.isRequired ? 'Evet' : 'Opsiyonel'}</td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="sm"
+                            disabled={busy}
+                            onClick={() => {
+                              setEditingCpId(cp.id);
+                              setCpTitle(cp.title);
+                              setCpCategoryId(cp.categoryId ?? '');
+                              setCpBrandId(cp.brandId ?? '');
+                              setCpRequired(cp.isRequired);
+                            }}
+                          >
+                            Düzenle
+                          </button>
+                          <button
+                            type="button"
+                            className="sm danger"
+                            disabled={busy}
+                            onClick={async () => {
+                              setBusy(true);
+                              try {
+                                await api(`/qc/checkpoints/${cp.id}`, { method: 'DELETE' });
+                                qc.invalidateQueries({ queryKey: ['qc-checkpoints'] });
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                          >
+                            Sil
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'spare-parts' && (
+        <div style={{ display: 'grid', gap: 16 }}>
+          <div className="toolbar" style={{ marginBottom: 0 }}>
+            <input
+              placeholder="EAN / Barkod, SKU, Ürün adı, Parça kodu veya Parça adı ile ara…"
+              value={spareSearch}
+              onChange={(e) => setSpareSearch(e.target.value)}
+              style={{ flex: 1, maxWidth: 480 }}
+            />
+          </div>
+
+          <div className="card flush">
+            <div className="card-header">
+              <h2>♻️ Sarf / Kurtarılan Parça Stoğu ({sparePartsQ.data?.stocks.length ?? 0})</h2>
+              <button type="button" className="sm" onClick={() => sparePartsQ.refetch()}>Yenile</button>
+            </div>
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Ürün (SKU / EAN)</th>
+                    <th>Parça Kodu</th>
+                    <th>Parça Adı</th>
+                    <th>Raf / Konum</th>
+                    <th>Mevcut Adet</th>
+                    <th>Birim Değer (₺)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(sparePartsQ.data?.stocks ?? [])
+                    .filter((st) => {
+                      const q = spareSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      const prod = st.schemaPart.schema.product;
+                      const skus = (prod.variants ?? []).map((v) => v.sku.toLowerCase());
+                      const eans = (prod.variants ?? []).flatMap((v) => v.barcodes.map((b) => b.code.toLowerCase()));
+                      return (
+                        prod.name.toLowerCase().includes(q) ||
+                        st.schemaPart.partCode.toLowerCase().includes(q) ||
+                        st.schemaPart.partName.toLowerCase().includes(q) ||
+                        skus.some((s) => s.includes(q)) ||
+                        eans.some((e) => e.includes(q))
+                      );
+                    })
+                    .map((st) => {
+                      const firstVar = st.schemaPart.schema.product.variants?.[0];
+                      const sku = firstVar?.sku;
+                      const ean = firstVar?.barcodes?.[0]?.code;
+                      return (
+                        <tr key={st.id}>
+                          <td>
+                            <div>{st.schemaPart.schema.product.name}</div>
+                            {(sku || ean) && (
+                              <div className="muted mono" style={{ fontSize: 11 }}>
+                                {sku ? `SKU: ${sku}` : ''}{sku && ean ? ' · ' : ''}{ean ? `EAN: ${ean}` : ''}
+                              </div>
+                            )}
+                          </td>
+                      <td className="mono"><strong>{st.schemaPart.partCode}</strong></td>
+                      <td>{st.schemaPart.partName}</td>
+                      <td className="mono">{st.warehouseLocation}</td>
+                      <td><span className="badge ACTIVE">{st.quantityAvailable}</span></td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                          <span className="mono">{Number(st.averageUnitValue ?? 0).toFixed(2)} ₺</span>
+                          {canManageQc && (
+                            <button
+                              type="button"
+                              className="sm"
+                              disabled={busy}
+                              onClick={async () => {
+                                const valStr = window.prompt('Birim maliyet (₺):', String(Number(st.averageUnitValue ?? 0)));
+                                if (valStr === null) return;
+                                const unitValue = Number(valStr);
+                                if (Number.isNaN(unitValue) || unitValue < 0) {
+                                  setError('Geçerli bir tutar girin');
+                                  return;
+                                }
+                                setBusy(true);
+                                try {
+                                  await api(`/qc/spare-parts/${st.id}/cost`, {
+                                    method: 'PATCH',
+                                    body: JSON.stringify({ unitValue }),
+                                  });
+                                  setSuccess('✓ Birim maliyet güncellendi.');
+                                  qc.invalidateQueries({ queryKey: ['qc-spare-parts'] });
+                                } catch (err) {
+                                  setError((err as Error).message);
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              Değerle
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                      );
+                    })}
+                  {(sparePartsQ.data?.stocks ?? []).length === 0 && (
+                    <tr><td colSpan={6} className="muted">Henüz kurtarılmış sarf parça stoğu bulunmuyor.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="card flush">
+            <div className="card-header">
+              <h2>🔧 Parça Bekleyen Ürünler ({sparePartsQ.data?.deficiencies.length ?? 0})</h2>
+            </div>
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ERP Seri</th>
+                    <th>Ürün</th>
+                    <th>Eksik Parça</th>
+                    <th>Sarf Stok (Uyumlu Dahil)</th>
+                    <th>Tarih</th>
+                    <th>İşlem</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(sparePartsQ.data?.deficiencies ?? [])
+                    .filter((d) => {
+                      const q = spareSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      const prod = d.missingPart.schema.product;
+                      const skus = (prod.variants ?? []).map((v) => v.sku.toLowerCase());
+                      const eans = (prod.variants ?? []).flatMap((v) => v.barcodes.map((b) => b.code.toLowerCase()));
+                      return (
+                        (d.unitErpSerial ?? '').toLowerCase().includes(q) ||
+                        prod.name.toLowerCase().includes(q) ||
+                        d.missingPart.partCode.toLowerCase().includes(q) ||
+                        d.missingPart.partName.toLowerCase().includes(q) ||
+                        skus.some((s) => s.includes(q)) ||
+                        eans.some((e) => e.includes(q))
+                      );
+                    })
+                    .map((d) => {
+                    const avail = d.totalAvailableStock ?? d.missingPart.stocks.reduce((s, x) => s + x.quantityAvailable, 0);
+                    return (
+                      <tr key={d.id}>
+                        <td className="mono"><strong>{d.unitErpSerial ?? d.unitId.slice(0, 8)}</strong></td>
+                        <td>{d.missingPart.schema.product.name}</td>
+                        <td><strong>{d.missingPart.partCode}</strong> — {d.missingPart.partName}</td>
+                        <td>
+                          <span className={`badge ${avail > 0 ? 'ACTIVE' : 'DRAFT'}`}>
+                            {avail > 0 ? `${avail} adet mevcut` : 'Stokta yok'}
+                          </span>
+                        </td>
+                        <td style={{ fontSize: 12 }}>{new Date(d.createdAt).toLocaleString('tr-TR')}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="sm primary"
+                            disabled={busy || avail <= 0}
+                            onClick={async () => {
+                              setBusy(true);
+                              setError('');
+                              try {
+                                await api(`/qc/deficiencies/${d.id}/fulfill`, { method: 'POST' });
+                                setSuccess('✓ Eksik parça sarf stoğundan (veya uyumlu muadilinden) düşüldü ve ürün tamir edildi!');
+                                qc.invalidateQueries({ queryKey: ['qc-spare-parts'] });
+                              } catch (err) {
+                                setError((err as Error).message);
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                          >
+                            Tamamla / Kullan
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {(sparePartsQ.data?.deficiencies ?? []).length === 0 && (
+                    <tr><td colSpan={6} className="muted">Parça bekleyen ürün bulunmuyor.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="card flush">
+            <div className="card-header">
+              <h2>📋 Sarf Parça Hareket Geçmişi ({sparePartsQ.data?.transactions?.length ?? 0})</h2>
+            </div>
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>İşlem</th>
+                    <th>Ürün</th>
+                    <th>Parça</th>
+                    <th>Adet</th>
+                    <th>Not</th>
+                    <th>Tarih</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(sparePartsQ.data?.transactions ?? []).map((tx) => (
+                    <tr key={tx.id}>
+                      <td>
+                        <span className={`badge ${tx.transactionType === 'SALVAGE_IN' ? 'ACTIVE' : 'DRAFT'}`}>
+                          {tx.transactionType === 'SALVAGE_IN' ? '♻️ Hurda Kurtarma' : '🔧 Tamir Kullanımı'}
+                        </span>
+                      </td>
+                      <td>{tx.schemaPart.schema.product.name}</td>
+                      <td><strong>{tx.schemaPart.partCode}</strong> — {tx.schemaPart.partName}</td>
+                      <td>{tx.quantity}</td>
+                      <td style={{ fontSize: 12 }}>{tx.note ?? '—'}</td>
+                      <td style={{ fontSize: 12 }}>{new Date(tx.createdAt).toLocaleString('tr-TR')}</td>
+                    </tr>
+                  ))}
+                  {(sparePartsQ.data?.transactions ?? []).length === 0 && (
+                    <tr><td colSpan={6} className="muted">Henüz sarf parça hareketi bulunmuyor.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="card">
+            <div className="card-header">
+              <h2>🔗 Ortak Parça Uyumluluk Grupları ({compatGroupsQ.data?.length ?? 0})</h2>
+            </div>
+            <div style={{ padding: '14px 20px' }}>
+              {canManageQc && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!compatGroupName.trim()) return;
+                    setBusy(true);
+                    try {
+                      await api('/qc/compatibility-groups', {
+                        method: 'POST',
+                        body: JSON.stringify({ groupName: compatGroupName.trim() }),
+                      });
+                      setCompatGroupName('');
+                      setSuccess('✓ Ortak parça uyumluluk grubu oluşturuldu.');
+                      qc.invalidateQueries({ queryKey: ['qc-compat-groups'] });
+                    } catch (err) {
+                      setError((err as Error).message);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}
+                >
+                  <input
+                    placeholder="Örn: Karcher SC3 Standart Su Kapağı Grubu"
+                    value={compatGroupName}
+                    onChange={(e) => setCompatGroupName(e.target.value)}
+                    style={{ flex: 1, minWidth: 240 }}
+                  />
+                  <button type="submit" className="sm primary" disabled={busy || !compatGroupName.trim()}>
+                    + Grup Oluştur
+                  </button>
+                </form>
+              )}
+              {(compatGroupsQ.data ?? []).length === 0 ? (
+                <div className="muted" style={{ fontSize: 13 }}>Henüz ortak parça uyumluluk grubu tanımlanmamış.</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {(compatGroupsQ.data ?? []).map((g) => (
+                    <div key={g.id} style={{ padding: '10px 12px', borderRadius: 6, border: '1px solid var(--border)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                        <div>
+                          <strong>{g.groupName}</strong>{' '}
+                          <span className="muted" style={{ fontSize: 12 }}>({g.parts.length} bağlı parça)</span>
+                        </div>
+                        {canManageQc && (
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                            <select
+                              value={compatLinkPartId[g.id] ?? ''}
+                              onChange={(e) => setCompatLinkPartId((prev) => ({ ...prev, [g.id]: e.target.value }))}
+                              style={{ maxWidth: 280 }}
+                            >
+                              <option value="">Bu gruba parça bağla…</option>
+                              {(sparePartsQ.data?.stocks ?? []).map((st) => (
+                                <option key={st.schemaPart.id} value={st.schemaPart.id}>
+                                  {st.schemaPart.schema.product.name} [{st.schemaPart.partCode} - {st.schemaPart.partName}]
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="sm primary"
+                              disabled={busy || !(compatLinkPartId[g.id] ?? '')}
+                              onClick={async () => {
+                                const partId = compatLinkPartId[g.id];
+                                if (!partId) return;
+                                setBusy(true);
+                                try {
+                                  await api(`/qc/compatibility-groups/${g.id}/link-part`, {
+                                    method: 'POST',
+                                    body: JSON.stringify({ schemaPartId: partId }),
+                                  });
+                                  setCompatLinkPartId((prev) => ({ ...prev, [g.id]: '' }));
+                                  setSuccess('✓ Parça uyumluluk grubuna bağlandı.');
+                                  qc.invalidateQueries({ queryKey: ['qc-compat-groups'] });
+                                } catch (err) {
+                                  setError((err as Error).message);
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              + Bağla
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      {g.parts.length > 0 && (
+                        <div style={{ marginTop: 8, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {g.parts.map((p) => (
+                            <span key={p.schemaPart.id} className="badge neutral" style={{ fontSize: 11.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                              {p.schemaPart.schema.product.name} [{p.schemaPart.partCode} - {p.schemaPart.partName}]
+                              {canManageQc && (
+                                <button
+                                  type="button"
+                                  style={{ border: 'none', background: 'transparent', cursor: 'pointer', padding: 0, fontWeight: 700 }}
+                                  onClick={async () => {
+                                    setBusy(true);
+                                    try {
+                                      await api(`/qc/compatibility-groups/${g.id}/unlink-part/${p.schemaPart.id}`, { method: 'DELETE' });
+                                      qc.invalidateQueries({ queryKey: ['qc-compat-groups'] });
+                                    } finally {
+                                      setBusy(false);
+                                    }
+                                  }}
+                                >
+                                  ×
+                                </button>
+                              )}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
 

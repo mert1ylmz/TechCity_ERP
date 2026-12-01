@@ -18,7 +18,7 @@ function getOrderStageBucket(b: PurchaseBatch): Exclude<StageFilter, 'ALL'> {
   if (!isPur) return 'PENDING_PURCHASE';
   const stage = b.stage ?? 'IMPORTED';
   if (stage === 'GOODS_RECEIVED') return 'COMPLETED';
-  if (stage === 'IN_TRANSIT' || stage === 'HANDED_OVER' || stage === 'RECEIVING') {
+  if (stage === 'IN_TRANSIT' || stage === 'HANDED_OVER' || stage === 'RECEIVING' || stage === 'GOODS_RECEIVING') {
     return 'IN_WAREHOUSE';
   }
   if (stage === 'PRE_ACCEPT' || stage === 'PRE_ACCEPT_DONE') return 'PRE_ACCEPT';
@@ -236,12 +236,16 @@ export function OrderStatuses({ me: _me }: { me?: Me }) {
                     )}
                   </td>
                   <td style={{ minWidth: 180 }}>
-                    <div style={{ fontSize: 12, marginBottom: 4 }}>
-                      Dış Kabul: <strong>{totalPre}</strong> / {totalExpected} ({prePct}%)
-                    </div>
-                    <div style={{ height: 6, borderRadius: 4, background: '#e5e7eb', overflow: 'hidden', marginBottom: 6 }}>
-                      <div style={{ width: `${prePct}%`, height: '100%', background: '#3b82f6' }} />
-                    </div>
+                    {(b as { supplierChannel?: string }).supplierChannel !== 'AMAZON' && (
+                      <>
+                        <div style={{ fontSize: 12, marginBottom: 4 }}>
+                          Dış Kabul: <strong>{totalPre}</strong> / {totalExpected} ({prePct}%)
+                        </div>
+                        <div style={{ height: 6, borderRadius: 4, background: '#e5e7eb', overflow: 'hidden', marginBottom: 6 }}>
+                          <div style={{ width: `${prePct}%`, height: '100%', background: '#3b82f6' }} />
+                        </div>
+                      </>
+                    )}
                     <div style={{ fontSize: 12, marginBottom: 4 }}>
                       İç Kabul: <strong>{totalGoods}</strong> / {totalExpected} ({goodsPct}%)
                     </div>

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
 import { QcRequestStatus, ServiceDispatchStatus, ServiceTicketStatus } from '@prisma/client';
 import { AuditContext } from '../audit/audit.service';
 import { AuditCtx, AuthUser, CurrentUser, RequirePermissions } from '../auth/decorators';
@@ -119,6 +119,250 @@ export class QcController {
   @Get('inspections')
   listInspections() {
     return this.svc.listInspections();
+  }
+
+  @RequirePermissions('qc.read')
+  @Get('staff-holdings')
+  getStaffHoldings() {
+    return this.svc.getStaffHoldings();
+  }
+
+  @RequirePermissions('qc.read')
+  @Get('checkpoints')
+  listCheckpoints(
+    @Query('categoryId') categoryId?: string,
+    @Query('brandId') brandId?: string,
+    @Query('productId') productId?: string,
+  ) {
+    return this.svc.listCheckpoints(categoryId, brandId, productId);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Post('checkpoints')
+  createCheckpoint(
+    @Body()
+    body: {
+      title: string;
+      productId?: string | null;
+      categoryId?: string | null;
+      brandId?: string | null;
+      inputType?: string;
+      isRequired?: boolean;
+      sortOrder?: number;
+      status?: string;
+    },
+  ) {
+    return this.svc.createCheckpoint(body);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Patch('checkpoints/:id')
+  updateCheckpoint(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: { title?: string; isRequired?: boolean; isActive?: boolean; sortOrder?: number },
+  ) {
+    return this.svc.updateCheckpoint(id, body);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Delete('checkpoints/:id')
+  deleteCheckpoint(@Param('id', ParseUUIDPipe) id: string) {
+    return this.svc.deleteCheckpoint(id);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Get('checkpoints/similar-products/:productId')
+  getSimilarProductsForCheckpoints(@Param('productId', ParseUUIDPipe) productId: string) {
+    return this.svc.getSimilarProductsForCheckpoints(productId);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Post('checkpoints/copy-to-similar')
+  copyCheckpointsToSimilar(
+    @Body() body: { sourceProductId: string; targetProductIds: string[] },
+  ) {
+    return this.svc.copyCheckpointsToSimilar(body.sourceProductId, body.targetProductIds);
+  }
+
+  // ─── İnteraktif Parça Şeması, Sarf Stok & E4 Geri Kazanım ──────────────
+
+  @RequirePermissions('qc.read')
+  @Get('schemas/product/:productId')
+  getProductSchema(@Param('productId', ParseUUIDPipe) productId: string) {
+    return this.svc.getProductSchema(productId);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Post('schemas')
+  createProductSchema(
+    @Body() body: { productId: string; baseImageUrl: string; sourceType?: string },
+  ) {
+    return this.svc.createProductSchema(body);
+  }
+
+  @RequirePermissions('qc.read')
+  @Post('schemas/generate-ai')
+  generateAiProductSchema(@Body() body: { productId: string; forceNewVersion?: boolean }) {
+    return this.svc.generateAiProductSchema(body.productId, body.forceNewVersion);
+  }
+
+  @RequirePermissions('qc.read')
+  @Post('schemas/upload')
+  uploadAndAnalyzeProductSchema(
+    @Body() body: { productId: string; imageBase64: string; mimeType?: string },
+  ) {
+    return this.svc.uploadAndAnalyzeProductSchema(body.productId, body.imageBase64, body.mimeType);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Post('schemas/:schemaId/verify')
+  verifyProductSchema(@Param('schemaId', ParseUUIDPipe) schemaId: string) {
+    return this.svc.verifyProductSchema(schemaId);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Delete('schemas/:schemaId')
+  deleteProductSchema(@Param('schemaId', ParseUUIDPipe) schemaId: string) {
+    return this.svc.deleteProductSchema(schemaId);
+  }
+
+  @RequirePermissions('qc.read')
+  @Post('schemas/:schemaId/parts')
+  addSchemaPart(
+    @Param('schemaId', ParseUUIDPipe) schemaId: string,
+    @Body()
+    body: {
+      partCode: string;
+      partName: string;
+      coordX: number;
+      coordY: number;
+      targetX?: number | null;
+      targetY?: number | null;
+      isSalvageable?: boolean;
+      parentPartId?: string | null;
+    },
+  ) {
+    return this.svc.addSchemaPart(schemaId, body);
+  }
+
+  @RequirePermissions('qc.read')
+  @Patch('schema-parts/:partId')
+  updateSchemaPart(
+    @Param('partId', ParseUUIDPipe) partId: string,
+    @Body() body: { partName?: string; coordX?: number; coordY?: number; targetX?: number | null; targetY?: number | null; isSalvageable?: boolean },
+  ) {
+    return this.svc.updateSchemaPart(partId, body);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Delete('schema-parts/:partId')
+  deleteSchemaPart(@Param('partId', ParseUUIDPipe) partId: string) {
+    return this.svc.deleteSchemaPart(partId);
+  }
+
+  @RequirePermissions('qc.read')
+  @Get('schema-parts/:partId/suggest-compatible')
+  suggestCompatibleParts(@Param('partId', ParseUUIDPipe) partId: string) {
+    return this.svc.suggestCompatibleParts(partId);
+  }
+
+  @RequirePermissions('qc.read')
+  @Get('spare-parts')
+  listSparePartsAndDeficiencies() {
+    return this.svc.listSparePartsAndDeficiencies();
+  }
+
+  @RequirePermissions('qc.read')
+  @Post('salvage')
+  salvagePartsFromUnit(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Body() body: { unitId: string; schemaPartIds: string[]; warehouseLocation?: string; grade?: string },
+  ) {
+    return this.svc.salvagePartsFromUnit(user, ctx, body);
+  }
+
+  @RequirePermissions('qc.read')
+  @Post('deficiencies')
+  reportPartDeficiency(
+    @Body() body: { unitId: string; productId: string; missingSchemaPartId: string; note?: string },
+  ) {
+    return this.svc.reportPartDeficiency(body);
+  }
+
+  @RequirePermissions('qc.read')
+  @Post('deficiencies/:id/fulfill')
+  fulfillPartDeficiency(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.svc.fulfillPartDeficiency(user, ctx, id);
+  }
+
+  @RequirePermissions('qc.read')
+  @Get('compatibility-groups')
+  listCompatibilityGroups() {
+    return this.svc.listCompatibilityGroups();
+  }
+
+  @RequirePermissions('qc.manage')
+  @Post('compatibility-groups')
+  createCompatibilityGroup(@Body() body: { groupName: string }) {
+    return this.svc.createCompatibilityGroup(body.groupName);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Post('compatibility-groups/:groupId/link-part')
+  linkPartToCompatibilityGroup(
+    @Param('groupId', ParseUUIDPipe) groupId: string,
+    @Body() body: { schemaPartId: string },
+  ) {
+    return this.svc.linkPartToCompatibilityGroup(groupId, body.schemaPartId);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Delete('compatibility-groups/:groupId/unlink-part/:schemaPartId')
+  unlinkPartFromCompatibilityGroup(
+    @Param('groupId', ParseUUIDPipe) groupId: string,
+    @Param('schemaPartId', ParseUUIDPipe) schemaPartId: string,
+  ) {
+    return this.svc.unlinkPartFromCompatibilityGroup(groupId, schemaPartId);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Patch('spare-parts/:stockId/cost')
+  updateSparePartCost(
+    @Param('stockId', ParseUUIDPipe) stockId: string,
+    @Body() body: { unitValue: number },
+  ) {
+    return this.svc.updateSparePartCost(stockId, body.unitValue);
+  }
+
+  @RequirePermissions('qc.read')
+  @Get('returns')
+  listReturnsToWarehouse() {
+    return this.svc.listReturnsToWarehouse();
+  }
+
+  @RequirePermissions('qc.read')
+  @Post('returns')
+  createReturnToWarehouse(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Body() body: { toUserId: string; unitIds: string[]; note?: string },
+  ) {
+    return this.svc.createReturnToWarehouse(user, ctx, body);
+  }
+
+  @RequirePermissions('warehouse.handover')
+  @Post('returns/:id/accept')
+  acceptReturnToWarehouse(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.svc.acceptReturnToWarehouse(user, ctx, id);
   }
 
   @RequirePermissions('qc.read')

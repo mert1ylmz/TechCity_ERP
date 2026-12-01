@@ -2,6 +2,7 @@ import { FormEvent, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, ApiError } from '../api';
+import { InteractivePartSchema } from '../components/InteractivePartSchema';
 import type { Me } from '../App';
 import { buildCategorySelectOptions, formatCategorySegments, resolveCategoryPath } from '../components/CategoryPath';
 import { ImageLightbox } from '../components/ImageLightbox';
@@ -56,6 +57,7 @@ export function ProductDetail({ me }: { me: Me }) {
   const [scanCodeModal, setScanCodeModal] = useState<string | null>(null);
   const [printLabels, setPrintLabels] = useState<PrintableLabel[] | null>(null);
   const [showEqLinkModal, setShowEqLinkModal] = useState(false);
+  const [showTechSchema, setShowTechSchema] = useState(false);
   const [eqLinkTab, setEqLinkTab] = useState<'existing' | 'new'>('existing');
   const [eqSearch, setEqSearch] = useState('');
   const [eqCanonicalName, setEqCanonicalName] = useState('');
@@ -865,6 +867,37 @@ export function ProductDetail({ me }: { me: Me }) {
         </div>
       )}
 
+      <div style={{ marginBottom: 14 }}>
+        <div
+          style={{
+            padding: '10px 14px',
+            borderRadius: 8,
+            border: '1px solid var(--border)',
+            background: 'var(--surface-subtle)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 10,
+          }}
+        >
+          <div style={{ fontSize: 13 }}>
+            <strong>🧩 Teknik Parça Şeması &amp; Sarf Malzeme Haritası</strong>{' '}
+            <span className="muted" style={{ fontSize: 12 }}>(Dahili KK / Tamir amaçlıdır — Pazaryerine gönderilmez)</span>
+          </div>
+          <button type="button" className="sm" onClick={() => setShowTechSchema((v) => !v)}>
+            {showTechSchema ? 'Gizle' : 'Şemayı Göster / Yönet'}
+          </button>
+        </div>
+        {showTechSchema && (
+          <div style={{ marginTop: 8 }}>
+            <InteractivePartSchema
+              productId={p.id}
+              canManage={can('qc.manage') || can('catalog.write')}
+            />
+          </div>
+        )}
+      </div>
+
       {/* Stok ve Tarihçe İstatistik Şeridi */}
       <div className="stats-grid">
         <div className="stat-box">
@@ -1307,7 +1340,16 @@ export function ProductDetail({ me }: { me: Me }) {
       {/* Modallar */}
       {modal && (
         <div className="modal-backdrop" onClick={() => setModal(null)}>
-          <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={submitModal}>
+          <form
+            className="modal"
+            style={
+              modal.kind === 'edit'
+                ? { maxWidth: 680, width: '95%', maxHeight: '90vh', overflowY: 'auto' }
+                : undefined
+            }
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={submitModal}
+          >
             {modal.kind === 'variant' && (
               <>
                 <h2>Yeni Varyant Ekle</h2>
@@ -1534,10 +1576,10 @@ export function ProductDetail({ me }: { me: Me }) {
                   <label>Model Kodu</label>
                   <input value={modal.model} onChange={(e) => setModal({ ...modal, model: e.target.value })} />
                 </div>
-                <div className="row">
-                  <div className="field">
+                <div className="row" style={{ alignItems: 'flex-start' }}>
+                  <div className="field" style={{ flex: '0 0 180px', minWidth: 0 }}>
                     <label>Marka</label>
-                    <select value={modal.brandId} onChange={(e) => setModal({ ...modal, brandId: e.target.value })} required>
+                    <select value={modal.brandId} onChange={(e) => setModal({ ...modal, brandId: e.target.value })} required style={{ width: '100%' }}>
                       {brands.data?.map((b) => (
                         <option key={b.id} value={b.id}>
                           {b.name}
@@ -1545,7 +1587,7 @@ export function ProductDetail({ me }: { me: Me }) {
                       ))}
                     </select>
                   </div>
-                  <div className="field">
+                  <div className="field" style={{ flex: 1, minWidth: 0 }}>
                     <label>Kategori</label>
                     <SearchableCategorySelect
                       categories={cats.data ?? []}

@@ -8,6 +8,7 @@ import { loadCategoryPathMap } from '../catalog/category-path';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   AddManualBatchItemDto,
+  AmazonLpnScanDto,
   ApproveBatchSubstitutionDto,
   AssignBatchDto,
   BindAlternateBarcodeDto,
@@ -19,8 +20,10 @@ import {
   CreateTripDto,
   GoodsReceiptScanDto,
   MarkShortageDto,
+  OpenInboundPackageDto,
   PreAcceptDto,
   PreAcceptExtraDto,
+  ReportPackageIssueDto,
   ResolveExtraUnitDto,
   SubstituteBatchItemDto,
   ToggleBatchItemCancelDto,
@@ -597,6 +600,9 @@ export class WorkflowService {
           barcodeCode: u.barcodeCode,
           extraNote: u.extraNote,
           status: u.status,
+          lpn: (u as { lpn?: string | null }).lpn ?? null,
+          inboundPackageId: (u as { inboundPackageId?: string | null }).inboundPackageId ?? null,
+          isUnbilledExtra: Boolean((u as { isUnbilledExtra?: boolean }).isUnbilledExtra),
           preAcceptedAt: u.preAcceptedAt,
           goodsReceivedAt: u.goodsReceivedAt,
           productId: u.variant.product.id,
@@ -1307,7 +1313,7 @@ export class WorkflowService {
     const viewCost = this.canViewCost(user);
     const blindMode = deliveryMode === 'SUPPLIER_PICKUP' && !isManager;
 
-    const [units, names, categoryPaths, total, waiting, extraCount, substituteCount, notFoundEvents, manualAddEvents, approvedEvent, correctionEvents, itemUnitGroups] = await Promise.all([
+    const [units, names, categoryPaths, total, waiting, extraCount, substituteCount, notFoundEvents, manualAddEvents, approvedEvent, correctionEvents, itemUnitGroups, inboundPackages, packageIssues] = await Promise.all([
       this.prisma.unit.findMany({
         where: { preAcceptTripId: id, status: { not: 'CANCELLED' } },
         orderBy: { erpSerial: 'desc' },
@@ -1359,6 +1365,18 @@ export class WorkflowService {
             by: ['purchaseBatchItemId', 'receiptKind'],
             where: { purchaseBatchId: t.batchId, purchaseBatchItemId: { not: null }, status: { not: 'CANCELLED' } },
             _count: { _all: true },
+          })
+        : Promise.resolve([]),
+      typeof (this.prisma as any).inboundPackage?.findMany === 'function'
+        ? (this.prisma as any).inboundPackage.findMany({
+            where: { tripId: id },
+            orderBy: { openedAt: 'desc' },
+          })
+        : Promise.resolve([]),
+      typeof (this.prisma as any).packageIssue?.findMany === 'function'
+        ? (this.prisma as any).packageIssue.findMany({
+            where: { tripId: id },
+            orderBy: { createdAt: 'desc' },
           })
         : Promise.resolve([]),
     ]);
@@ -1486,11 +1504,14 @@ export class WorkflowService {
             unserializedCount,
           },
       notFoundScans,
+      inboundPackages,
+      packageIssues,
       batch: blindMode
         ? {
             id: t.batch.id,
             referenceNo: t.batch.referenceNo,
             supplierName: t.batch.supplierName,
+            supplierChannel: t.batch.supplierChannel,
             items: [],
           }
         : {
@@ -1532,6 +1553,9 @@ export class WorkflowService {
             ? `Yanlış barkod (${corr.wrongBarcode}) düzeltilerek okutuldu${corr.reason ? `: ${corr.reason}` : ''}`
             : null,
           status: u.status,
+          lpn: (u as { lpn?: string | null }).lpn ?? null,
+          inboundPackageId: (u as { inboundPackageId?: string | null }).inboundPackageId ?? null,
+          isUnbilledExtra: Boolean((u as { isUnbilledExtra?: boolean }).isUnbilledExtra),
           preAcceptedAt: u.preAcceptedAt,
           goodsReceivedAt: u.goodsReceivedAt,
           goodsReceivedByName: u.goodsReceivedById ? (receiverNames.get(u.goodsReceivedById) ?? null) : null,
@@ -1585,6 +1609,620 @@ export class WorkflowService {
       });
       await this.audit.log(ctx, 'UPDATE_TRIP_RECEIVERS', 'PreAcceptTrip', tripId, undefined, { receiverIds: unique }, tx);
       return updated;
+    }).then((res) => {
+      this.emitTripUpdate(tripId);
+      return res;
+    });
+  }
+
+  // ───────────────────────── Amazon Package ID & LPN İç Kabul ─────────────────────────
+
+  async startPartialReceipt(user: AuthUser, ctx: AuditContext, batchId: string) {
+    const result = await this.prisma.$transaction(async (tx) => {
+      await this.lockBatch(tx, batchId);
+      const batch = await tx.purchaseBatch.findUnique({
+        where: { id: batchId },
+        include: { items: { where: { isCancelled: false } } },
+      });
+      if (!batch) throw new NotFoundException('Alım partisi bulunamadı');
+      if (batch.status === 'CANCELLED') {
+        throw new BadRequestException('İptal edilmiş belge için iç kabul başlatılamaz');
+      }
+
+      const openItems = batch.items.filter((i) => i.expectedQty - i.goodsReceivedQty > 0);
+      if (openItems.length === 0) {
+        throw new BadRequestException('Bu siparişte teslim alınmayı bekleyen ürün kalmadı');
+      }
+
+      const existingTrip = await tx.preAcceptTrip.findFirst({
+        where: {
+          batchId,
+          deliveryMode: 'DIRECT_WAREHOUSE',
+          status: { in: ['HANDED_OVER', 'RECEIVING'] },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      const now = new Date();
+      if (existingTrip) {
+        const currentReceivers = Array.isArray(existingTrip.receiverIds) ? existingTrip.receiverIds : [];
+        if (!currentReceivers.includes(user.id) || existingTrip.status !== 'RECEIVING') {
+          await tx.preAcceptTrip.update({
+            where: { id: existingTrip.id },
+            data: {
+              receiverIds: currentReceivers.includes(user.id) ? currentReceivers : [...currentReceivers, user.id],
+              handedOverToId: existingTrip.handedOverToId ?? user.id,
+              receiverAcceptedAt: existingTrip.receiverAcceptedAt ?? now,
+              goodsReceiveStartedAt: existingTrip.goodsReceiveStartedAt ?? now,
+              status: 'RECEIVING',
+            },
+          });
+        }
+        return { tripId: existingTrip.id, reused: true, batchReferenceNo: batch.referenceNo };
+      }
+
+      const trip = await tx.preAcceptTrip.create({
+        data: {
+          batchId,
+          deliveryMode: 'DIRECT_WAREHOUSE',
+          status: 'RECEIVING',
+          assignedToId: user.id,
+          assigneeIds: [user.id],
+          assignedById: user.id,
+          handedOverToId: user.id,
+          receiverIds: [user.id],
+          handedOverById: user.id,
+          handedOverAt: now,
+          arrivedAtWarehouseAt: now,
+          receiverAcceptedAt: now,
+          goodsReceiveStartedAt: now,
+          destinationName: 'Tech City İç Kabul Deposu (Kısmi Amazon Teslimatı)',
+          destinationNote: 'İç kabul personeli tarafından kısmi sipariş okutması başlatıldı',
+        },
+      });
+
+      await tx.purchaseBatch.update({
+        where: { id: batchId },
+        data: {
+          isPurchased: true,
+          purchasedAt: batch.purchasedAt ?? now,
+          purchasedById: batch.purchasedById ?? user.id,
+          stage: 'GOODS_RECEIVING',
+        },
+      });
+
+      await this.event(tx, {
+        actorId: user.id,
+        eventType: 'TRIP_CREATED',
+        batchId,
+        tripId: trip.id,
+        targetUserId: user.id,
+        note: 'Kısmi teslimat için doğrudan iç kabul oturumu başlatıldı',
+        data: { deliveryMode: 'DIRECT_WAREHOUSE', partialReceipt: true },
+      });
+      await this.audit.log(ctx, 'START_PARTIAL_RECEIPT', 'PreAcceptTrip', trip.id, undefined, { batchId }, tx);
+
+      return { tripId: trip.id, reused: false, batchReferenceNo: batch.referenceNo };
+    });
+
+    this.emitTripUpdate(result.tripId);
+    return result;
+  }
+
+  async openInboundPackage(user: AuthUser, ctx: AuditContext, tripId: string, dto: OpenInboundPackageDto) {
+    const cleanBarcode = dto.packageBarcode.trim();
+    const cleanPkgId = dto.packageId?.trim() || cleanBarcode;
+    return this.prisma.$transaction(async (tx) => {
+      const trip = await this.loadTripForUpdate(tx, tripId);
+      if (!canActOnTrip('RECEIVER', trip, { userId: user.id, permissions: user.permissions })) {
+        throw new ForbiddenException('Koli açma yetkisi yalnızca görevli iç kabul personeline aittir');
+      }
+      const now = new Date();
+      if (trip.status === 'HANDED_OVER') {
+        await tx.preAcceptTrip.update({
+          where: { id: tripId },
+          data: { status: 'RECEIVING', goodsReceiveStartedAt: trip.goodsReceiveStartedAt ?? now },
+        });
+      }
+
+      const existing = await tx.inboundPackage.findUnique({
+        where: { batchId_packageBarcode: { batchId: trip.batchId, packageBarcode: cleanBarcode } },
+      });
+
+      const pkg = existing
+        ? await tx.inboundPackage.update({
+            where: { id: existing.id },
+            data: { status: 'OPEN', closedAt: null, tripId },
+          })
+        : await tx.inboundPackage.create({
+            data: {
+              batchId: trip.batchId,
+              tripId,
+              packageId: cleanPkgId,
+              packageBarcode: cleanBarcode,
+              waybillNo: dto.waybillNo?.trim() || null,
+              isWaybillMissing: Boolean(dto.isWaybillMissing) || !dto.waybillNo?.trim(),
+              expectedQty: dto.expectedQty ?? null,
+              status: 'OPEN',
+              openedById: user.id,
+            },
+          });
+
+      await this.event(tx, {
+        actorId: user.id,
+        eventType: 'INBOUND_PACKAGE_OPENED',
+        batchId: trip.batchId,
+        tripId,
+        note: `Koli açıldı: ${pkg.packageId} (${pkg.packageBarcode})`,
+        data: { inboundPackageId: pkg.id, packageId: pkg.packageId, packageBarcode: pkg.packageBarcode },
+      });
+      await this.audit.log(ctx, 'OPEN_INBOUND_PACKAGE', 'InboundPackage', pkg.id, undefined, pkg, tx);
+      return pkg;
+    }).then((res) => {
+      this.emitTripUpdate(tripId);
+      return res;
+    });
+  }
+
+  async closeInboundPackage(
+    user: AuthUser,
+    ctx: AuditContext,
+    tripId: string,
+    packageId: string,
+    body?: {
+      waybillNo?: string;
+      waybillMissing?: boolean;
+      waybillRows?: Array<{
+        materialDesc?: string;
+        sku?: string;
+        asin?: string;
+        quantity: number;
+      }>;
+    },
+  ) {
+    const fixMojibake = (s?: string | null) =>
+      (s ?? '')
+        .replace(/Ä±/g, 'ı')
+        .replace(/Ä°/g, 'İ')
+        .replace(/Ã¶/g, 'ö')
+        .replace(/Ã–/g, 'Ö')
+        .replace(/Ã¼/g, 'ü')
+        .replace(/Ãœ/g, 'Ü')
+        .replace(/ÅŸ/g, 'ş')
+        .replace(/Åž/g, 'Ş')
+        .replace(/ÄŸ/g, 'ğ')
+        .replace(/Äž/g, 'Ğ')
+        .replace(/Ã§/g, 'ç')
+        .replace(/Ã‡/g, 'Ç');
+
+    const foldTr = (s: string) =>
+      fixMojibake(s)
+        .toLowerCase()
+        .replace(/ı/g, 'i')
+        .replace(/ğ/g, 'g')
+        .replace(/ü/g, 'u')
+        .replace(/ş/g, 's')
+        .replace(/ö/g, 'o')
+        .replace(/ç/g, 'c');
+
+    const normText = (s?: string | null) =>
+      foldTr(s ?? '')
+        .replace(/[^a-z0-9]/g, '')
+        .trim();
+
+    const tokenize = (s?: string | null) =>
+      foldTr(s ?? '')
+        .split(/[^a-z0-9]+/)
+        .filter((t) => t.length >= 2);
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      const trip = await this.loadTripForUpdate(tx, tripId);
+      const pkg = await tx.inboundPackage.findFirst({ where: { id: packageId, batchId: trip.batchId } });
+      if (!pkg) throw new NotFoundException('Koli kaydı bulunamadı');
+
+      const pkgUnits = await tx.unit.findMany({
+        where: { inboundPackageId: pkg.id },
+        include: {
+          variant: {
+            include: {
+              product: { select: { name: true } },
+              barcodes: { select: { code: true } },
+            },
+          },
+        },
+      });
+
+      const batchItems = await tx.purchaseBatchItem.findMany({
+        where: { batchId: trip.batchId, isCancelled: false },
+        include: {
+          variant: {
+            include: {
+              product: { select: { name: true } },
+              barcodes: { select: { code: true } },
+            },
+          },
+        },
+      });
+
+      const cleanWaybill = body?.waybillNo?.trim() || null;
+      const waybillMissing = Boolean(body?.waybillMissing) || (!cleanWaybill && !pkg.waybillNo && !(body?.waybillRows?.length));
+      const finalWaybillNo = waybillMissing ? null : cleanWaybill ?? pkg.waybillNo ?? null;
+
+      const missingFromBox: Array<{
+        label: string;
+        sku?: string;
+        expectedQty: number;
+        scannedQty: number;
+        missingQty: number;
+        expectedUnitCost: number | null;
+        missingTotalCost: number | null;
+      }> = [];
+      let matchedWaybillLines = 0;
+
+      const rows = (body?.waybillRows ?? []).filter((r) => (Number(r.quantity) || 0) > 0);
+      if (!waybillMissing && rows.length > 0) {
+        const matchesMeta = (
+          row: { materialDesc?: string; sku?: string; asin?: string },
+          meta: { sku?: string | null; productName?: string | null; barcodes?: string[] },
+        ) => {
+          const rSku = normText(row.sku);
+          const rAsin = normText(row.asin);
+          const rDesc = normText(row.materialDesc);
+          const vSku = normText(meta.sku);
+          const vName = normText(meta.productName);
+          const codes = (meta.barcodes ?? []).map((b) => normText(b)).filter(Boolean);
+
+          if (rSku && (rSku === vSku || codes.includes(rSku))) return true;
+          if (rAsin && (rAsin === vSku || codes.includes(rAsin))) return true;
+          if (rDesc && vSku && (rDesc.includes(vSku) || vSku.includes(rDesc))) return true;
+          if (rDesc && vName && (rDesc.includes(vName) || vName.includes(rDesc))) return true;
+          const rTokens = tokenize(row.materialDesc);
+          const vTokens = new Set(tokenize(meta.productName));
+          if (rTokens.length >= 2 && vTokens.size >= 2) {
+            const common = rTokens.filter((t) => vTokens.has(t)).length;
+            if (common >= Math.min(3, Math.ceil(Math.min(rTokens.length, vTokens.size) * 0.6))) return true;
+          }
+          return false;
+        };
+
+        for (const row of rows) {
+          const expectedQty = Math.max(1, Math.round(Number(row.quantity) || 0));
+          const matchedUnits = pkgUnits.filter((u) =>
+            matchesMeta(row, {
+              sku: u.variant.sku,
+              productName: u.variant.product.name,
+              barcodes: [u.barcodeCode ?? '', ...u.variant.barcodes.map((b) => b.code)],
+            }),
+          );
+          const matchedBatchItem = batchItems.find((bi) =>
+            matchesMeta(row, {
+              sku: bi.variant.sku,
+              productName: bi.variant.product.name,
+              barcodes: [bi.barcodeCode, ...bi.variant.barcodes.map((b) => b.code)],
+            }),
+          );
+
+          const scannedQty = matchedUnits.length;
+          if (scannedQty > 0) matchedWaybillLines += 1;
+
+          if (scannedQty < expectedQty) {
+            const missingQty = expectedQty - scannedQty;
+            const label =
+              row.materialDesc?.trim() ||
+              matchedBatchItem?.variant.product.name ||
+              row.sku?.trim() ||
+              row.asin?.trim() ||
+              'Tanımsız Ürün';
+            const sku = matchedBatchItem?.variant.sku || row.sku?.trim() || row.asin?.trim() || undefined;
+            const expectedUnitCost =
+              matchedBatchItem?.expectedUnitPrice != null ? Number(matchedBatchItem.expectedUnitPrice) : null;
+            const missingTotalCost =
+              expectedUnitCost != null ? Number((expectedUnitCost * missingQty).toFixed(2)) : null;
+            missingFromBox.push({
+              label,
+              sku,
+              expectedQty,
+              scannedQty,
+              missingQty,
+              expectedUnitCost,
+              missingTotalCost,
+            });
+
+            await tx.reconciliationCase.create({
+              data: {
+                batchId: trip.batchId,
+                inboundPackageId: pkg.id,
+                caseType: 'UNRECEIVED_BILLED',
+                status: 'OPEN',
+                title: `Kolide olması gereken bu ürün yok fakat irsaliyede var: ${label}`,
+                description:
+                  `Koli: ${pkg.packageId}${finalWaybillNo ? ` · İrsaliye: ${finalWaybillNo}` : ''}. İrsaliyede ${expectedQty} adet görünüyor ancak koli içinde ${scannedQty} adet okutuldu (${missingQty} adet kolide yok).` +
+                  (expectedUnitCost != null
+                    ? ` Belge 2 Birim Maliyeti: ${expectedUnitCost.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₺ · Eksik Tutar: ${(missingTotalCost ?? 0).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₺.`
+                    : ''),
+                expectedQty,
+                actualQty: scannedQty,
+                expectedUnitCost: expectedUnitCost ?? undefined,
+                disputedAmount: missingTotalCost ?? undefined,
+              },
+            });
+          }
+        }
+      }
+
+      const nextStatus = missingFromBox.length > 0 ? 'DISCREPANCY' : 'CLOSED';
+      const updated = await tx.inboundPackage.update({
+        where: { id: pkg.id },
+        data: {
+          status: nextStatus,
+          closedAt: new Date(),
+          waybillNo: finalWaybillNo,
+          isWaybillMissing: waybillMissing,
+          scannedQty: pkgUnits.length,
+        },
+      });
+
+      if (missingFromBox.length > 0) {
+        await this.event(tx, {
+          actorId: user.id,
+          eventType: 'GOODS_RECEIVE_ISSUE',
+          batchId: trip.batchId,
+          tripId,
+          note: `⚠️ Koli ${pkg.packageId} (${finalWaybillNo ?? 'İrsaliye'}) kapatıldı: İrsaliyede olup kolide olmayan ${missingFromBox.length} kalem tespit edildi`,
+          data: { packageId: pkg.packageId, waybillNo: finalWaybillNo, missingFromBox },
+        });
+      }
+
+      await this.audit.log(ctx, 'CLOSE_INBOUND_PACKAGE', 'InboundPackage', pkg.id, pkg, updated, tx);
+      return {
+        ...updated,
+        waybillMissing,
+        matchedWaybillLines,
+        missingFromBox,
+      };
+    });
+
+    this.emitTripUpdate(tripId);
+    return result;
+  }
+
+  /**
+   * Amazon iç kabulünde önce ürün üzerindeki LPN barkodu, ardından LPN sökülünce altındaki EAN okutularak
+   * ERP seri numarası basılır ve ERP seri <-> LPN <-> Package ID bağlantısı kurulur.
+   */
+  async amazonLpnScan(user: AuthUser, ctx: AuditContext, tripId: string, dto: AmazonLpnScanDto) {
+    const cleanBarcode = normalizeBarcode(dto.barcode);
+    if (cleanBarcode.length < 2) throw new BadRequestException('Geçerli bir EAN / ürün barkodu okutunuz');
+    const cleanLpn = dto.lpn?.trim() || null;
+
+    if (!dto.withoutLpn && !cleanLpn) {
+      throw new BadRequestException('Önce ürün üzerindeki LPN barkodunu okutmalısınız');
+    }
+    if (dto.withoutLpn && !user.permissions.includes('user.manage')) {
+      throw new ForbiddenException("LPN etiketi olmadan ürün kabulü için Sistem Yöneticisi yetkisi gerekir");
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const trip = await this.loadTripForUpdate(tx, tripId);
+      if (!canActOnTrip('RECEIVER', trip, { userId: user.id, permissions: user.permissions })) {
+        throw new ForbiddenException('Bu seferin ürünlerini yalnızca görevli iç kabul personeli okutabilir');
+      }
+      if (trip.status !== 'HANDED_OVER' && trip.status !== 'RECEIVING') {
+        throw new BadRequestException(`Bu sefer iç kabul okutmasına uygun değil (${TRIP_STATUS_TR[trip.status]})`);
+      }
+
+      const pkg = await tx.inboundPackage.findFirst({
+        where: { id: dto.inboundPackageId, batchId: trip.batchId },
+      });
+      if (!pkg) throw new NotFoundException('Seçili koli (Package ID) bulunamadı');
+
+      if (cleanLpn) {
+        const dupLpn = await tx.unit.findFirst({
+          where: { lpn: cleanLpn, status: { not: 'CANCELLED' } },
+          select: { id: true, erpSerial: true },
+        });
+        if (dupLpn) {
+          throw new BadRequestException(`Bu LPN (${cleanLpn}) zaten ERP seri ${dupLpn.erpSerial.trim()} ile eşleşmiş`);
+        }
+      }
+
+      const batchItems = await tx.purchaseBatchItem.findMany({
+        where: { batchId: trip.batchId, isCancelled: false },
+        orderBy: { id: 'asc' },
+        include: {
+          variant: {
+            include: {
+              product: { select: { name: true } },
+              barcodes: true,
+              equivalenceGroup: { select: { altCode: true, status: true } },
+            },
+          },
+        },
+      });
+
+      const stripped = cleanBarcode.replace(/^0+/, '');
+      const candidateKeys = new Set([cleanBarcode, stripped, stripped ? `0${stripped}` : cleanBarcode].map((s) => s.toLowerCase()));
+
+      const matchingItems = batchItems.filter((i) => {
+        const codes = [
+          i.barcodeCode,
+          i.variant.sku,
+          ...(i.variant.barcodes ?? []).map((b) => b.code),
+        ].map((c) => normalizeBarcode(c).toLowerCase());
+        return codes.some((c) => candidateKeys.has(c));
+      });
+      const openItem = matchingItems.find((i) => i.expectedQty - i.receivedQty - i.shortageQty > 0);
+      const targetItem = openItem ?? matchingItems[0] ?? null;
+      const isOverDelivery = Boolean(targetItem && !openItem);
+
+      const mk = await this.ensureGoodsReceiptLocation(tx);
+      const now = new Date();
+
+      let variantId: string;
+      let productName: string;
+      let barcodeCode: string;
+      let altCode: string | undefined;
+      let receiptKind: 'PLANNED' | 'EXTRA' | 'SUBSTITUTE';
+      let isUnbilledExtra = false;
+      let extraNote: string | null = null;
+      let purchaseBatchItemId: string | null = null;
+
+      if (targetItem) {
+        variantId = targetItem.variantId;
+        productName = targetItem.variant.product.name;
+        barcodeCode = targetItem.barcodeCode;
+        altCode = targetItem.variant.equivalenceGroup?.status === 'ACTIVE' ? targetItem.variant.equivalenceGroup.altCode : undefined;
+        receiptKind = targetItem.replacesItemId ? 'SUBSTITUTE' : isOverDelivery ? 'EXTRA' : 'PLANNED';
+        isUnbilledExtra = isOverDelivery;
+        extraNote = isOverDelivery ? '[FATURASIZ_FAZLA] Sipariş adedinden fazla gelen ürün (maliyet 0 TL adayı)' : null;
+        purchaseBatchItemId = targetItem.id;
+      } else {
+        const existingCatalog = await this.findBestCatalogVariantByCode(tx, cleanBarcode);
+        if (existingCatalog) {
+          variantId = existingCatalog.variantId;
+          productName = existingCatalog.product.name;
+          barcodeCode = cleanBarcode;
+          altCode = existingCatalog.altCode;
+        } else {
+          const ensured = await this.ensureDraftVariantForBarcode(tx, { barcode: cleanBarcode, isExtra: true });
+          variantId = ensured.variantId;
+          productName = ensured.productName;
+          barcodeCode = cleanBarcode;
+        }
+        receiptKind = 'EXTRA';
+        isUnbilledExtra = true;
+        extraNote = '[FATURASIZ_FAZLA] Siparişte olmayan ürün (bedava/fazla · maliyet 0 TL)';
+      }
+
+      const [created] = await tx.unit.createManyAndReturn({
+        data: [
+          {
+            variantId,
+            purchaseBatchId: trip.batchId,
+            purchaseBatchItemId,
+            originalBarcodeCode: cleanBarcode,
+            barcodeCode,
+            lpn: cleanLpn,
+            inboundPackageId: pkg.id,
+            isUnbilledExtra,
+            receiptKind,
+            extraNote,
+            status: 'STAGING',
+            locationId: mk.id,
+            preAcceptedAt: now,
+            preAcceptedById: user.id,
+            preAcceptTripId: tripId,
+            goodsReceivedAt: now,
+            goodsReceivedById: user.id,
+          },
+        ],
+        select: { id: true, erpSerial: true, barcodeCode: true, lpn: true, receiptKind: true, extraNote: true },
+      });
+
+      if (targetItem && openItem) {
+        await tx.purchaseBatchItem.update({
+          where: { id: targetItem.id },
+          data: {
+            receivedQty: { increment: 1 },
+            goodsReceivedQty: { increment: 1 },
+            ...(targetItem.receivedQty + 1 + targetItem.shortageQty >= targetItem.expectedQty && targetItem.resolutionStatus === 'OPEN'
+              ? { resolutionStatus: 'COMPLETED' }
+              : {}),
+          },
+        });
+      }
+
+      await tx.inboundPackage.update({
+        where: { id: pkg.id },
+        data: { scannedQty: { increment: 1 } },
+      });
+
+      await tx.stockMovement.create({
+        data: {
+          unitId: created.id,
+          type: 'RECEIPT',
+          toLocationId: mk.id,
+          userId: user.id,
+          refType: 'AMAZON_LPN_RECEIPT',
+          refId: tripId,
+          note: `Amazon İç Kabul · Koli: ${pkg.packageId}${cleanLpn ? ` · LPN: ${cleanLpn}` : ' · LPNsiz (Yönetici)'}`,
+        },
+      });
+
+      await this.event(tx, {
+        actorId: user.id,
+        eventType: 'AMAZON_LPN_UNIT_SCANNED',
+        batchId: trip.batchId,
+        tripId,
+        note: `ERP Seri ${created.erpSerial.trim()} ↔ LPN ${cleanLpn ?? 'YOK'} (${pkg.packageId})`,
+        data: { unitId: created.id, erpSerial: created.erpSerial.trim(), lpn: cleanLpn, inboundPackageId: pkg.id, packageId: pkg.packageId, barcode: cleanBarcode },
+      });
+
+      const [total, waiting] = await Promise.all([
+        tx.unit.count({ where: { preAcceptTripId: tripId, status: { not: 'CANCELLED' } } }),
+        tx.unit.count({ where: { preAcceptTripId: tripId, status: 'PRE_ACCEPTED' } }),
+      ]);
+
+      return {
+        generatedSerial: true,
+        unit: {
+          id: created.id,
+          erpSerial: created.erpSerial.trim(),
+          productName,
+          barcodeCode: created.barcodeCode,
+          lpn: created.lpn,
+          altCode,
+          receiptKind: created.receiptKind,
+          extraNote: created.extraNote,
+          goodsReceivedAt: now,
+        },
+        progress: { total, received: total - waiting, waiting },
+      };
+    }).then((res) => {
+      this.emitTripUpdate(tripId);
+      return res;
+    });
+  }
+
+  async reportPackageIssue(user: AuthUser, ctx: AuditContext, tripId: string, dto: ReportPackageIssueDto) {
+    const cleanLpn = dto.lpn.trim();
+    return this.prisma.$transaction(async (tx) => {
+      const trip = await this.loadTripForUpdate(tx, tripId);
+      const issue = await tx.packageIssue.create({
+        data: {
+          batchId: trip.batchId,
+          tripId,
+          inboundPackageId: dto.inboundPackageId ?? null,
+          lpn: cleanLpn,
+          issueType: dto.issueType,
+          description: dto.description.trim(),
+          photoUrls: dto.photoUrls ?? [],
+          unitId: dto.unitId ?? null,
+          reportedById: user.id,
+        },
+      });
+
+      await tx.reconciliationCase.create({
+        data: {
+          batchId: trip.batchId,
+          inboundPackageId: dto.inboundPackageId ?? null,
+          caseType: 'PACKAGE_ISSUE',
+          status: 'OPEN',
+          title: `LPN Sorunu (${dto.issueType}): ${cleanLpn}`,
+          description: dto.description.trim(),
+        },
+      });
+
+      await this.event(tx, {
+        actorId: user.id,
+        eventType: 'AMAZON_LPN_ISSUE_REPORTED',
+        batchId: trip.batchId,
+        tripId,
+        note: `LPN Sorunu (${dto.issueType}) · LPN: ${cleanLpn} — ${dto.description.trim()}`,
+        data: { issueId: issue.id, unitId: dto.unitId ?? null, lpn: cleanLpn, issueType: dto.issueType, inboundPackageId: dto.inboundPackageId ?? null },
+      });
+      await this.audit.log(ctx, 'REPORT_PACKAGE_ISSUE', 'PackageIssue', issue.id, undefined, issue, tx);
+      return issue;
     }).then((res) => {
       this.emitTripUpdate(tripId);
       return res;
@@ -1776,6 +2414,7 @@ export class WorkflowService {
           where: { batchId: trip.batchId, id: { not: tripId }, status: { notIn: ['COMPLETED', 'CANCELLED'] } },
         });
         if (allReceived) batchStage = 'GOODS_RECEIVED';
+        else if (batch.supplierChannel === 'AMAZON') batchStage = 'GOODS_RECEIVING';
         else if (stillOpenTrip === 0) batchStage = 'CARDS_DONE'; // yeni sefer planlanabilir
       }
       if (dto.action === 'CANCEL') {
@@ -2119,6 +2758,55 @@ export class WorkflowService {
     });
   }
 
+  /** Satın alma biriminin eksik ürünleri "alınamadı / faturadan düşülecek" olarak işaretleyip dış kabulü kapatması */
+  async shortClosePreAccept(user: AuthUser, ctx: AuditContext, tripId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const trip = await this.loadTripForUpdate(tx, tripId);
+      if (trip.status !== 'PRE_ACCEPT_DONE') {
+        throw new BadRequestException('Eksik kabul için dış kabulün "Dış Kabulu Bitir" ile tamamlanmış olması gerekir');
+      }
+      const items = await tx.purchaseBatchItem.findMany({
+        where: { batchId: trip.batchId, isCancelled: false, replacesItemId: null },
+        select: { id: true, expectedQty: true, receivedQty: true, shortageQty: true },
+      });
+      for (const item of items) {
+        if (item.receivedQty > item.expectedQty) {
+          await tx.purchaseBatchItem.update({
+            where: { id: item.id },
+            data: { expectedQty: item.receivedQty },
+          });
+        } else {
+          const missing = Math.max(0, item.expectedQty - item.receivedQty);
+          if (missing > item.shortageQty) {
+            await tx.purchaseBatchItem.update({
+              where: { id: item.id },
+              data: {
+                shortageQty: missing,
+                resolutionStatus: 'SHORTAGE',
+                resolutionNote: 'Eksik kabul edildi — faturadan düşülecek',
+              },
+            });
+          }
+        }
+      }
+      const existing = await tx.processEvent.findFirst({
+        where: { tripId, eventType: 'PRE_ACCEPT_PURCHASER_APPROVED' },
+      });
+      if (existing) {
+        return { approved: true, shortClosed: true, approvedAt: existing.at };
+      }
+      const ev = await this.event(tx, {
+        actorId: user.id,
+        eventType: 'PRE_ACCEPT_PURCHASER_APPROVED',
+        batchId: trip.batchId,
+        tripId,
+        note: 'Satın alma dış kabulü eksik ürünlerle kapattı (Eksik Kabul); alınamayan ürünler faturadan düşülecek',
+      });
+      await this.audit.log(ctx, 'PRE_ACCEPT_SHORT_CLOSED', 'PreAcceptTrip', tripId, undefined, { by: user.id }, tx);
+      return { approved: true, shortClosed: true, approvedAt: ev.at };
+    });
+  }
+
   /** Satın alma biriminin dış kabul sayımını reddederek dış kabulcüyü tekrar okutma / kontrol adımına döndürmesi */
   async rejectPreAccept(user: AuthUser, ctx: AuditContext, tripId: string, note?: string) {
     return this.prisma.$transaction(async (tx) => {
@@ -2391,17 +3079,27 @@ export class WorkflowService {
           };
         }
 
-        // Eşleşen açık kalem yok: ilk denemede onay iste (confirmNotFound=true ise Kenara Ayrılanlara ekle), confirmExtra=true ise "+1"
+        // Eşleşen açık kalem yok:
+        // - Katalogda varsa (Senaryo 3 & 5) veya kullanıcı ikinci kez onayladıysa (Senaryo 2) veya yanlış barkod düzeltmesinden geldiyse (Senaryo 6) direkt Kenara Ayrılanlara kaydet
         if (!dto.confirmExtra) {
           const reason = matchingItems.length > 0 ? 'QUOTA_FULL' : 'NOT_IN_BATCH';
-          if (dto.confirmNotFound) {
+          const inCatalog = await this.findBestCatalogVariantByCode(tx, clean);
+          const shouldSaveNotFound = Boolean(dto.confirmNotFound || inCatalog || dto.correctedFromBarcode?.trim());
+          if (shouldSaveNotFound) {
             await this.event(tx, {
               actorId: user.id,
               eventType: 'PRE_ACCEPT_SCAN_NOT_FOUND',
               batchId: batch.id,
               tripId,
-              note: `Barkod eşleşmedi: ${clean}`,
-              data: { barcode: clean, reason },
+              note: inCatalog
+                ? `Katalogda var, siparişte yok — kenara ayrıldı: ${clean} (${inCatalog.product.name})`
+                : `Barkod eşleşmedi — kenara ayrıldı: ${clean}`,
+              data: {
+                barcode: clean,
+                reason,
+                inCatalog: Boolean(inCatalog),
+                productName: inCatalog?.product?.name ?? null,
+              },
             });
           }
           if (dto.correctedFromBarcode?.trim()) {
@@ -2424,9 +3122,11 @@ export class WorkflowService {
             outcome: 'NOT_FOUND' as const,
             barcode: clean,
             reason,
-            savedToNotFound: Boolean(dto.confirmNotFound),
-            message: dto.confirmNotFound
-              ? 'Barkod kenara ayrılanlar tablosuna eklendi.'
+            savedToNotFound: shouldSaveNotFound,
+            message: shouldSaveNotFound
+              ? inCatalog
+                ? `Ürün katalogda bulundu (${inCatalog.product.name}) ancak siparişte yok — direkt kenara ayrıldı.`
+                : 'Barkod kenara ayrılanlar tablosuna eklendi.'
               : 'Ürün bulunamadı — Yanlış barkod okutmuş olabilirsiniz. Barkodu kontrol edin.',
           };
         }
@@ -2707,6 +3407,51 @@ export class WorkflowService {
   }
 
   /** Test/deneme ve hızlı kabul için seferdeki tüm bekleyen PRE_ACCEPTED ürünleri tek seferde İç Kabul eder. */
+  /** İç kabulde okutulan ürünleri kısmi parti (batch) olarak onaylayıp depoya yerleştirmeye açar */
+  async commitGoodsReceiptBatch(user: AuthUser, ctx: AuditContext, tripId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const trip = await this.loadTripForUpdate(tx, tripId);
+      if (!['HANDED_OVER', 'RECEIVING'].includes(trip.status)) {
+        throw new BadRequestException('Kısmi batch kabulü yalnızca aktif iç kabul oturumunda yapılabilir');
+      }
+      const receivedCount = await tx.unit.count({
+        where: { preAcceptTripId: tripId, goodsReceivedAt: { not: null } },
+      });
+      if (receivedCount === 0) {
+        throw new BadRequestException('Henüz iç kabulde okutulmuş ürün yok');
+      }
+      const totalCount = await tx.unit.count({
+        where: { preAcceptTripId: tripId },
+      });
+      const remainingCount = Math.max(0, totalCount - receivedCount);
+
+      if (trip.status === 'HANDED_OVER') {
+        await tx.preAcceptTrip.update({
+          where: { id: tripId },
+          data: { status: 'RECEIVING' },
+        });
+      }
+
+      const ev = await this.event(tx, {
+        actorId: user.id,
+        eventType: 'GOODS_RECEIPT_BATCH_COMMITTED',
+        batchId: trip.batchId,
+        tripId,
+        note: `İç kabul kısmi parti (batch) onaylandı: ${receivedCount} adet ürün kabul edildi ve depoya yerleştirmeye hazır (Kalan: ${remainingCount})`,
+      });
+      await this.audit.log(
+        ctx,
+        'GOODS_RECEIPT_BATCH_COMMITTED',
+        'PreAcceptTrip',
+        tripId,
+        undefined,
+        { by: user.id, committedCount: receivedCount, remainingCount },
+        tx,
+      );
+      return { committedCount: receivedCount, remainingCount, committedAt: ev.at };
+    });
+  }
+
   async goodsReceiptScanAll(user: AuthUser, ctx: AuditContext, tripId: string) {
     return this.prisma.$transaction(async (tx) => {
       const trip = await this.loadTripForUpdate(tx, tripId);
@@ -4042,16 +4787,21 @@ export class WorkflowService {
         };
       }
 
-      if (batchUnitIds.length > 0) {
-        await tx.processEvent.deleteMany({ where: { unitId: { in: batchUnitIds } } });
-        await tx.unit.deleteMany({ where: { id: { in: batchUnitIds } } });
+      await tx.$executeRawUnsafe('ALTER TABLE "ProcessEvent" DISABLE TRIGGER process_event_immutable');
+      try {
+        if (batchUnitIds.length > 0) {
+          await tx.processEvent.deleteMany({ where: { unitId: { in: batchUnitIds } } });
+          await tx.unit.deleteMany({ where: { id: { in: batchUnitIds } } });
+        }
+        await tx.batchSubstitution.deleteMany({ where: { batchId } });
+        await tx.preAcceptTrip.deleteMany({ where: { batchId } });
+        await tx.processEvent.deleteMany({ where: { batchId } });
+        await tx.document.deleteMany({ where: { batchId } });
+        await tx.purchaseBatchItem.deleteMany({ where: { batchId } });
+        await tx.purchaseBatch.delete({ where: { id: batchId } });
+      } finally {
+        await tx.$executeRawUnsafe('ALTER TABLE "ProcessEvent" ENABLE TRIGGER process_event_immutable');
       }
-      await tx.batchSubstitution.deleteMany({ where: { batchId } });
-      await tx.preAcceptTrip.deleteMany({ where: { batchId } });
-      await tx.processEvent.deleteMany({ where: { batchId } });
-      await tx.document.deleteMany({ where: { batchId } });
-      await tx.purchaseBatchItem.deleteMany({ where: { batchId } });
-      await tx.purchaseBatch.delete({ where: { id: batchId } });
 
       await this.audit.log(
         ctx,

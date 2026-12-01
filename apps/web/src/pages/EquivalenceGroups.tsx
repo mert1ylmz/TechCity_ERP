@@ -863,7 +863,8 @@ export function EquivalenceGroups({ me }: { me: Me }) {
                     <div>
                       <div style={{ fontWeight: 600 }}>{s.left.productName}</div>
                       <div className="muted" style={{ fontSize: 12 }}>
-                        {s.left.sourceChannel ? SUPPLIER_CHANNEL_TR[s.left.sourceChannel] : 'Kaynak Belirtilmemiş'} · Barkod:{' '}
+                        {s.left.sourceChannel ? SUPPLIER_CHANNEL_TR[s.left.sourceChannel] : 'Kaynak Belirtilmemiş'} · SKU:{' '}
+                        <span className="mono">{s.left.sku}</span> · Barkod:{' '}
                         <span className="mono">{s.left.primaryBarcode}</span>
                         {s.left.altCode && <> · Çatı: <strong>{s.left.altCode}</strong></>}
                       </div>
@@ -871,7 +872,8 @@ export function EquivalenceGroups({ me }: { me: Me }) {
                     <div>
                       <div style={{ fontWeight: 600 }}>{s.right.productName}</div>
                       <div className="muted" style={{ fontSize: 12 }}>
-                        {s.right.sourceChannel ? SUPPLIER_CHANNEL_TR[s.right.sourceChannel] : 'Kaynak Belirtilmemiş'} · Barkod:{' '}
+                        {s.right.sourceChannel ? SUPPLIER_CHANNEL_TR[s.right.sourceChannel] : 'Kaynak Belirtilmemiş'} · SKU:{' '}
+                        <span className="mono">{s.right.sku}</span> · Barkod:{' '}
                         <span className="mono">{s.right.primaryBarcode}</span>
                         {s.right.altCode && <> · Çatı: <strong>{s.right.altCode}</strong></>}
                       </div>
@@ -957,7 +959,7 @@ export function EquivalenceGroups({ me }: { me: Me }) {
                             <div style={{ fontWeight: 600, fontSize: 13 }}>{p.name}</div>
                             <div className="muted" style={{ fontSize: 11.5 }}>
                               {v.sourceChannel ? `${SUPPLIER_CHANNEL_TR[v.sourceChannel]} · ` : ''}
-                              Barkod: <span className="mono">{v.barcodes[0]?.code ?? v.sku}</span> · Stok: {v.stock?.physical ?? 0}
+                              SKU: <span className="mono">{v.sku}</span> · Barkod: <span className="mono">{v.barcodes[0]?.code ?? v.sku}</span> · Stok: {v.stock?.physical ?? 0}
                               {inGroup && <> · <strong>Zaten {inGroup} grubunda</strong></>}
                             </div>
                           </div>

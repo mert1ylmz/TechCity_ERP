@@ -1,7 +1,9 @@
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
-import { json, urlencoded, Request, Response, NextFunction } from 'express';
+import { json, urlencoded, static as expressStatic, Request, Response, NextFunction } from 'express';
+import * as path from 'path';
+import * as fs from 'fs';
 import helmet from 'helmet';
 import { gzip } from 'zlib';
 import { AppModule } from './app.module';
@@ -37,10 +39,13 @@ async function bootstrap() {
   const bodyLimit = process.env.BODY_LIMIT ?? '25mb';
   app.use(json({ limit: bodyLimit }));
   app.use(urlencoded({ extended: true, limit: bodyLimit }));
-  app.use(helmet());
+  app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   app.use(gzipMiddleware);
   app.enableCors({ origin: process.env.WEB_ORIGIN, credentials: true });
   app.setGlobalPrefix('api');
+  const uploadsDir = path.join(process.cwd(), 'uploads');
+  fs.mkdirSync(path.join(uploadsDir, 'schemas'), { recursive: true });
+  app.use('/api/uploads', expressStatic(uploadsDir));
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
   app.enableShutdownHooks();
   await app.listen(Number(process.env.PORT ?? 3000));

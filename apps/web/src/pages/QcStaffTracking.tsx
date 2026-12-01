@@ -1,0 +1,131 @@
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { api } from '../api';
+import { UNIT_STATUS_TR } from '../types';
+
+interface StaffHolding {
+  staff: { id: string; name: string; email: string };
+  units: {
+    id: string;
+    erpSerial: string;
+    productName: string;
+    barcode: string;
+    status: string;
+    qualityGrade: string | null;
+    inspectionStatus: string | null;
+    locationCode: string | null;
+    acceptedAt: string | null;
+  }[];
+}
+
+export function QcStaffTracking() {
+  const [search, setSearch] = useState('');
+  const q = useQuery({
+    queryKey: ['qc-staff-holdings'],
+    queryFn: () => api<StaffHolding[]>('/qc/staff-holdings'),
+    refetchInterval: 15000,
+  });
+
+  const rows = q.data ?? [];
+  const totalUnits = rows.reduce((s, r) => s + r.units.length, 0);
+
+  return (
+    <div style={{ padding: '0 4px' }}>
+      <div className="page-header">
+        <div>
+          <h1>KK Personel Takip</h1>
+          <p className="page-subtitle">
+            KK personellerinin ve yöneticilerinin elindeki ürünleri, durumlarını ve bulundukları aşamaları canlı izleyin.
+          </p>
+        </div>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <span className="badge ACTIVE">{rows.length} Personel</span>
+          <span className="badge neutral">{totalUnits} Ürün</span>
+          <button type="button" className="sm" onClick={() => q.refetch()}>
+            Yenile
+          </button>
+        </div>
+      </div>
+
+      <div className="toolbar" style={{ marginBottom: 14 }}>
+        <input
+          placeholder="Personel adı, ERP seri veya ürün adı ara…"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          style={{ maxWidth: 360 }}
+        />
+      </div>
+
+      {q.isLoading && <div className="muted">Yükleniyor…</div>}
+      {q.error && <div className="alert error">{(q.error as Error).message}</div>}
+
+      {!q.isLoading && rows.length === 0 && (
+        <div className="card" style={{ padding: 24, textAlign: 'center' }}>
+          <div className="muted">Şu anda hiçbir KK personelinin elinde aktif ürün bulunmuyor.</div>
+        </div>
+      )}
+
+      {rows
+        .filter((r) => {
+          const s = search.trim().toLowerCase();
+          if (!s) return true;
+          return (
+            r.staff.name.toLowerCase().includes(s) ||
+            r.units.some(
+              (u) =>
+                u.erpSerial.toLowerCase().includes(s) ||
+                u.productName.toLowerCase().includes(s) ||
+                u.barcode.toLowerCase().includes(s),
+            )
+          );
+        })
+        .map((r) => (
+          <div key={r.staff.id} className="card flush" style={{ marginBottom: 16 }}>
+            <div className="card-header">
+              <div>
+                <h2 style={{ margin: 0 }}>{r.staff.name}</h2>
+                <span className="muted" style={{ fontSize: 12 }}>{r.staff.email}</span>
+              </div>
+              <span className="badge ACTIVE">{r.units.length} Adet Ürün</span>
+            </div>
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ERP Seri</th>
+                    <th>Ürün</th>
+                    <th>Barkod</th>
+                    <th>Durum</th>
+                    <th>KK Aşaması</th>
+                    <th>Kalite</th>
+                    <th>Raf</th>
+                    <th>Teslim Alma</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {r.units.map((u) => (
+                    <tr key={u.id}>
+                      <td className="mono"><strong>{u.erpSerial}</strong></td>
+                      <td>{u.productName}</td>
+                      <td className="mono">{u.barcode}</td>
+                      <td>
+                        <span className="badge neutral">{UNIT_STATUS_TR[u.status] ?? u.status}</span>
+                      </td>
+                      <td>
+                        <span className="badge ACTIVE">{u.inspectionStatus ?? 'KK Bekliyor'}</span>
+                      </td>
+                      <td>{u.qualityGrade ?? '—'}</td>
+                      <td className="mono">{u.locationCode ?? '—'}</td>
+                      <td style={{ fontSize: 12 }}>
+                        {u.acceptedAt ? new Date(u.acceptedAt).toLocaleString('tr-TR') : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ))}
+    </div>
+  );
+}

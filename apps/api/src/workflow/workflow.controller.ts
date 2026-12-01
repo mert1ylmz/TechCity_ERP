@@ -3,6 +3,7 @@ import { AuditContext } from '../audit/audit.service';
 import { AuditCtx, AuthUser, CurrentUser, Public, RequirePermissions } from '../auth/decorators';
 import {
   AddManualBatchItemDto,
+  AmazonLpnScanDto,
   ApproveBatchSubstitutionDto,
   AssignBatchDto,
   AssignOverageSubstituteDto,
@@ -15,9 +16,11 @@ import {
   CreateTripDto,
   GoodsReceiptScanDto,
   MarkShortageDto,
+  OpenInboundPackageDto,
   PreAcceptDto,
   PreAcceptExtraDto,
   RejectTaskDto,
+  ReportPackageIssueDto,
   ResolveExtraUnitDto,
   SetPurchaserDto,
   SubstituteBatchItemDto,
@@ -318,6 +321,71 @@ export class WorkflowController {
     return this.svc.updateTripReceivers(user, ctx, id, body?.receiverIds ?? []);
   }
 
+  @RequirePermissions('goods_receipt.write')
+  @Post('batches/:id/start-partial-receipt')
+  startPartialReceipt(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.svc.startPartialReceipt(user, ctx, id);
+  }
+
+  @RequirePermissions('goods_receipt.write')
+  @Post('trips/:id/packages/open')
+  openInboundPackage(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: OpenInboundPackageDto,
+  ) {
+    return this.svc.openInboundPackage(user, ctx, id, dto);
+  }
+
+  @RequirePermissions('goods_receipt.write')
+  @Post('trips/:id/packages/:packageId/close')
+  closeInboundPackage(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('packageId', ParseUUIDPipe) packageId: string,
+    @Body()
+    body: {
+      waybillNo?: string;
+      waybillMissing?: boolean;
+      waybillRows?: Array<{
+        materialDesc?: string;
+        sku?: string;
+        asin?: string;
+        quantity: number;
+      }>;
+    },
+  ) {
+    return this.svc.closeInboundPackage(user, ctx, id, packageId, body || {});
+  }
+
+  @RequirePermissions('goods_receipt.write')
+  @Post('trips/:id/amazon-lpn-scan')
+  amazonLpnScan(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: AmazonLpnScanDto,
+  ) {
+    return this.svc.amazonLpnScan(user, ctx, id, dto);
+  }
+
+  @RequirePermissions('goods_receipt.write')
+  @Post('trips/:id/package-issues')
+  reportPackageIssue(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ReportPackageIssueDto,
+  ) {
+    return this.svc.reportPackageIssue(user, ctx, id, dto);
+  }
+
   @RequirePermissions('preaccept.write')
   @Post('trips/:id/pre-accept')
   preAccept(
@@ -376,6 +444,16 @@ export class WorkflowController {
     @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.svc.approvePreAccept(user, ctx, id);
+  }
+
+  @RequirePermissions('batch.assign')
+  @Post('trips/:id/short-close-pre-accept')
+  shortClosePreAccept(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.svc.shortClosePreAccept(user, ctx, id);
   }
 
   @RequirePermissions('batch.assign')
@@ -496,5 +574,15 @@ export class WorkflowController {
     @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.svc.goodsReceiptScanAll(user, ctx, id);
+  }
+
+  @RequirePermissions('goods_receipt.write')
+  @Post('trips/:id/goods-receipt/commit-batch')
+  commitGoodsReceiptBatch(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.svc.commitGoodsReceiptBatch(user, ctx, id);
   }
 }

@@ -179,10 +179,13 @@ model Product {
   createdAt           DateTime         @default(now())
   updatedAt           DateTime         @updatedAt
   version             Int              @default(1)
+  isModular           Boolean          @default(false)
+  qcMethod            String           @default("FUNCTIONAL") // FUNCTIONAL | COMPONENT_BASED | HYBRID
   brand               Brand            @relation(fields: [brandId], references: [id])
   category            Category         @relation(fields: [categoryId], references: [id])
   variants            Variant[]
   qcRequests          QcRequest[]
+  schemas             ProductSchema[]
 
   @@index([status])
   @@index([needsEnrichment])
@@ -326,6 +329,11 @@ model PurchaseBatch {
   trips                     PreAcceptTrip[]
   events                ProcessEvent[]
   documents             Document[]
+  inboundPackages       InboundPackage[]
+  packageIssues         PackageIssue[]
+  supplierInvoices      SupplierInvoice[]
+  amazonReports         AmazonReportImport[]
+  reconciliationCases   ReconciliationCase[]
 
   @@index([status])
   @@index([stage])
@@ -435,12 +443,19 @@ enum QcGrade {
   A
   B
   C
+  D
   D1
   D2
   D3
+  D4
+  D5
+  E
   E1
   E2
   E3
+  E4
+  E5
+  E6
 }
 
 enum ConditionTag {
@@ -498,6 +513,9 @@ model Unit {
   originalBarcodeCode String? // Dış kabulde kutudan okutulan ham orijinal barkod (asla değişmez)
   barcodeCode         String? // Operasyonel barkod (V/K soneki eklenmez)
   manufacturerSerial  String?
+  lpn                 String?         @db.VarChar(120) // Ürün bazlı LPN barkodu (EAN üzerindeki etiket; ERP seri ile birebir eşleşir)
+  inboundPackageId    String?         // Ürünün çıktığı koli (InboundPackage)
+  isUnbilledExtra     Boolean         @default(false) // Faturasız fazla (bedava) ürün (şirket maliyeti 0 TL)
   warrantyNumber      String?         @db.VarChar(120) // Garanti numarası (yalnızca bu ERP seri no'ya özel)
   receiptKind         UnitReceiptKind @default(PLANNED)
   extraNote           String?
@@ -520,6 +538,7 @@ model Unit {
   qcCompletedAt       DateTime? // KK derece + yorum girildiği an
   qcCompletedById     String?
   preAcceptTrip       PreAcceptTrip?  @relation(fields: [preAcceptTripId], references: [id])
+  inboundPackage      InboundPackage? @relation(fields: [inboundPackageId], references: [id])
   movements           StockMovement[]
   inspections         QcInspection[]
   serviceTickets      ServiceTicket[]
@@ -534,6 +553,8 @@ model Unit {
   @@index([status])
   @@index([purchaseBatchId])
   @@index([preAcceptTripId])
+  @@index([lpn])
+  @@index([inboundPackageId])
 }
 
 model QcInspection {
@@ -552,12 +573,46 @@ model QcInspection {
   isCorrection         Boolean      @default(false)
   previousInspectionId String?
   correctionReason     String?
-  createdAt            DateTime     @default(now())
-  unit                 Unit         @relation(fields: [unitId], references: [id], onDelete: Cascade)
+  createdAt            DateTime                 @default(now())
+  unit                 Unit                     @relation(fields: [unitId], references: [id], onDelete: Cascade)
+  checkpoints          QcInspectionCheckpoint[]
 
   @@index([unitId, createdAt])
   @@index([inspectorId, completedAt])
   @@index([completedAt])
+}
+
+model QcCheckpointTemplate {
+  id         String                   @id @default(uuid())
+  title      String
+  productId  String?
+  categoryId String?
+  brandId    String?
+  inputType  String                   @default("BOOLEAN")
+  isRequired Boolean                  @default(true)
+  sortOrder  Int                      @default(0)
+  status     String                   @default("ACTIVE") // DRAFT | ACTIVE
+  isActive   Boolean                  @default(true)
+  createdAt  DateTime                 @default(now())
+  updatedAt  DateTime                 @updatedAt
+  results    QcInspectionCheckpoint[]
+
+  @@index([categoryId, brandId, isActive])
+  @@index([productId, status])
+}
+
+model QcInspectionCheckpoint {
+  id           String                @id @default(uuid())
+  inspectionId String
+  templateId   String?
+  label        String
+  passed       Boolean?
+  value        String?
+  createdAt    DateTime              @default(now())
+  inspection   QcInspection          @relation(fields: [inspectionId], references: [id], onDelete: Cascade)
+  template     QcCheckpointTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
+
+  @@index([inspectionId])
 }
 
 enum QcTransferStatus {
@@ -879,6 +934,8 @@ model PreAcceptTrip {
   units                   Unit[]
   events                  ProcessEvent[]
   documents               Document[]
+  inboundPackages         InboundPackage[]
+  packageIssues           PackageIssue[]
 
   @@index([batchId])
   @@index([assignedToId])
@@ -1395,4 +1452,300 @@ model MarketplaceInvoice {
 
   @@index([orderId])
   @@index([status])
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AMAZON İNBOUND: PACKAGE ID (KOLİ), LPN, İRSALİYE / FATURA MUTABAKATI
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum InboundPackageStatus {
+  OPEN
+  CLOSED
+  RECONCILED
+  DISCREPANCY
+}
+
+enum PackageIssueType {
+  DAMAGED
+  MISSING_ITEM
+  EMPTY_BOX
+  WRONG_ITEM
+}
+
+enum SupplierInvoicePaymentStatus {
+  PENDING
+  APPROVED_FOR_PAY
+  BLOCKED_PRICE_VARIANCE
+  BLOCKED_UNRECEIVED_GOODS
+  PARTIALLY_DISPUTED
+}
+
+enum ReconciliationCaseType {
+  UNRECEIVED_BILLED
+  PRICE_VARIANCE
+  OVERAGE_BILLED
+  OVERAGE_UNBILLED
+  UNMATCHED_ITEM
+  PACKAGE_ISSUE
+  CROSS_WAYBILL_MATCHED
+}
+
+enum ReconciliationCaseStatus {
+  OPEN
+  APPROVED
+  DISPUTED
+  CLOSED
+}
+
+model InboundPackage {
+  id               String               @id @default(uuid())
+  batchId          String
+  tripId           String?
+  packageId        String               @db.VarChar(120)
+  packageBarcode   String               @db.VarChar(160)
+  waybillNo        String?              @db.VarChar(120)
+  isWaybillMissing Boolean              @default(false)
+  status           InboundPackageStatus @default(OPEN)
+  expectedQty      Int?
+  scannedQty       Int                  @default(0)
+  openedById       String?
+  openedAt         DateTime             @default(now())
+  closedAt         DateTime?
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+  batch            PurchaseBatch        @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  trip             PreAcceptTrip?       @relation(fields: [tripId], references: [id])
+  units            Unit[]
+  issues           PackageIssue[]
+  cases            ReconciliationCase[]
+
+  @@unique([batchId, packageBarcode])
+  @@index([tripId])
+  @@index([packageId])
+}
+
+model PackageIssue {
+  id               String           @id @default(uuid())
+  batchId          String
+  tripId           String?
+  inboundPackageId String?
+  lpn              String           @db.VarChar(120)
+  issueType        PackageIssueType
+  description      String
+  photoUrls        String[]         @default([])
+  unitId           String?
+  reportedById     String?
+  resolvedAt       DateTime?
+  resolvedById     String?
+  createdAt        DateTime         @default(now())
+  batch            PurchaseBatch    @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  trip             PreAcceptTrip?   @relation(fields: [tripId], references: [id])
+  inboundPackage   InboundPackage?  @relation(fields: [inboundPackageId], references: [id])
+
+  @@index([batchId])
+  @@index([lpn])
+  @@index([inboundPackageId])
+}
+
+model SupplierInvoice {
+  id                  String                       @id @default(uuid())
+  batchId             String
+  invoiceNo           String                       @db.VarChar(120)
+  invoiceDate         DateTime?
+  fileHash            String?                      @db.VarChar(64)
+  paymentStatus       SupplierInvoicePaymentStatus @default(PENDING)
+  totalBilledAmount   Decimal                      @default(0) @db.Decimal(18, 4)
+  disputedAmount      Decimal                      @default(0) @db.Decimal(18, 4)
+  tolerancePercent    Decimal                      @default(1) @db.Decimal(5, 2)
+  createdById         String?
+  approvedById        String?
+  approvedAt          DateTime?
+  createdAt           DateTime                     @default(now())
+  updatedAt           DateTime                     @updatedAt
+  batch               PurchaseBatch                @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  items               SupplierInvoiceItem[]
+  reconciliationCases ReconciliationCase[]
+
+  @@unique([batchId, invoiceNo])
+  @@index([batchId])
+  @@index([paymentStatus])
+}
+
+model SupplierInvoiceItem {
+  id                  String               @id @default(uuid())
+  invoiceId           String
+  batchItemId         String?
+  barcodeCode         String?              @db.VarChar(120)
+  sku                 String?              @db.VarChar(120)
+  productName         String
+  packageId           String?              @db.VarChar(120)
+  billedQty           Int
+  receivedQty         Int                  @default(0)
+  billedUnitCost      Decimal              @db.Decimal(18, 4)
+  expectedUnitCost    Decimal?             @db.Decimal(18, 4)
+  costVariance        Decimal?             @db.Decimal(18, 4)
+  variancePercent     Decimal?             @db.Decimal(8, 2)
+  isWithinTolerance   Boolean              @default(false)
+  status              String               @default("MATCHED")
+  invoice             SupplierInvoice      @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  reconciliationCases ReconciliationCase[]
+
+  @@index([invoiceId])
+  @@index([batchItemId])
+}
+
+model AmazonReportImport {
+  id             String        @id @default(uuid())
+  batchId        String
+  reportType     String        @db.VarChar(40) // 'WAYBILL' | 'EXCEL_SHIPMENT'
+  fileName       String
+  fileHash       String        @db.VarChar(64)
+  waybillNo      String?       @db.VarChar(120)
+  rowCount       Int           @default(0)
+  matchedCount   Int           @default(0)
+  unmatchedCount Int           @default(0)
+  rawRows        Json          @default("[]")
+  importedById   String?
+  createdAt      DateTime      @default(now())
+  batch          PurchaseBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+
+  @@unique([batchId, fileHash])
+  @@index([batchId])
+}
+
+model ReconciliationCase {
+  id               String                   @id @default(uuid())
+  batchId          String
+  invoiceId        String?
+  invoiceItemId    String?
+  inboundPackageId String?
+  caseType         ReconciliationCaseType
+  status           ReconciliationCaseStatus @default(OPEN)
+  title            String
+  description      String?
+  expectedQty      Int?
+  actualQty        Int?
+  expectedUnitCost Decimal?                 @db.Decimal(18, 4)
+  billedUnitCost   Decimal?                 @db.Decimal(18, 4)
+  disputedAmount   Decimal?                 @db.Decimal(18, 4)
+  resolutionNote   String?
+  decidedById      String?
+  decidedAt        DateTime?
+  createdAt        DateTime                 @default(now())
+  updatedAt        DateTime                 @updatedAt
+  batch            PurchaseBatch            @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  invoice          SupplierInvoice?         @relation(fields: [invoiceId], references: [id])
+  invoiceItem      SupplierInvoiceItem?     @relation(fields: [invoiceItemId], references: [id])
+  inboundPackage   InboundPackage?          @relation(fields: [inboundPackageId], references: [id])
+
+  @@index([batchId])
+  @@index([status])
+  @@index([caseType])
+}
+
+// ─── İnteraktif Parça Şeması, Sarf Stok & E4 Geri Kazanım (Faz 1) ────────────
+
+model ProductSchema {
+  id           String       @id @default(uuid())
+  productId    String
+  version      Int          @default(1)
+  baseImageUrl String
+  sourceType   String       @default("MANUAL") // MANUAL | MANUFACTURER_DOC | AI_GENERATED
+  status       String       @default("DRAFT")  // DRAFT | VERIFIED
+  isActive     Boolean      @default(true)
+  aiMetadata   Json?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+  product      Product      @relation(fields: [productId], references: [id], onDelete: Cascade)
+  parts        SchemaPart[]
+
+  @@unique([productId, version])
+  @@index([productId, isActive])
+}
+
+model SchemaPart {
+  id                 String                    @id @default(uuid())
+  schemaId           String
+  parentPartId       String?
+  partCode           String                    // Örn: A, A1, A2, B1
+  partName           String                    // Örn: Su Haznesi, Pil Kapağı
+  isSalvageable      Boolean                   @default(true)
+  coordX             Decimal                   @db.Decimal(5, 2)
+  coordY             Decimal                   @db.Decimal(5, 2)
+  targetX            Decimal?                  @db.Decimal(5, 2)
+  targetY            Decimal?                  @db.Decimal(5, 2)
+  costWeightRatio    Decimal                   @default(0) @db.Decimal(5, 4)
+  manualOverrideCost Decimal?                  @db.Decimal(12, 2)
+  createdAt          DateTime                  @default(now())
+  schema             ProductSchema             @relation(fields: [schemaId], references: [id], onDelete: Cascade)
+  parent             SchemaPart?               @relation("PartHierarchy", fields: [parentPartId], references: [id], onDelete: SetNull)
+  children           SchemaPart[]              @relation("PartHierarchy")
+  compatibilities    SchemaPartCompatibility[]
+  stocks             SparePartInventory[]
+  deficiencies       UnitPartDeficiency[]
+  transactions       SparePartTransaction[]
+
+  @@unique([schemaId, partCode])
+  @@index([schemaId])
+}
+
+model PartCompatibilityGroup {
+  id        String                    @id @default(uuid())
+  groupName String
+  createdAt DateTime                  @default(now())
+  parts     SchemaPartCompatibility[]
+}
+
+model SchemaPartCompatibility {
+  schemaPartId         String
+  compatibilityGroupId String
+  schemaPart           SchemaPart             @relation(fields: [schemaPartId], references: [id], onDelete: Cascade)
+  group                PartCompatibilityGroup @relation(fields: [compatibilityGroupId], references: [id], onDelete: Cascade)
+
+  @@id([schemaPartId, compatibilityGroupId])
+}
+
+model SparePartInventory {
+  id                String     @id @default(uuid())
+  schemaPartId      String
+  warehouseLocation String     @default("SARF-GENEL")
+  quantityAvailable Int        @default(0)
+  quantityReserved  Int        @default(0)
+  averageUnitValue  Decimal    @default(0) @db.Decimal(12, 2)
+  updatedAt         DateTime   @updatedAt
+  schemaPart        SchemaPart @relation(fields: [schemaPartId], references: [id], onDelete: Cascade)
+
+  @@unique([schemaPartId, warehouseLocation])
+}
+
+model UnitPartDeficiency {
+  id                  String     @id @default(uuid())
+  unitId              String
+  productId           String
+  missingSchemaPartId String
+  status              String     @default("WAITING") // WAITING | RESERVED | FULFILLED | CANCELLED
+  note                String?
+  createdAt           DateTime   @default(now())
+  fulfilledAt         DateTime?
+  missingPart         SchemaPart @relation(fields: [missingSchemaPartId], references: [id], onDelete: Cascade)
+
+  @@index([unitId, status])
+  @@index([missingSchemaPartId, status])
+}
+
+model SparePartTransaction {
+  id               String     @id @default(uuid())
+  schemaPartId     String
+  transactionType  String     // SALVAGE_IN | REPAIR_OUT | ADJUSTMENT
+  quantity         Int
+  sourceUnitId     String?
+  targetUnitId     String?
+  unitValueAtTime  Decimal?   @db.Decimal(12, 2)
+  valuationStatus  String     @default("PENDING_COST") // PENDING_COST | VALUED
+  performedById    String
+  note             String?
+  createdAt        DateTime   @default(now())
+  schemaPart       SchemaPart @relation(fields: [schemaPartId], references: [id], onDelete: Cascade)
+
+  @@index([schemaPartId, createdAt])
 }

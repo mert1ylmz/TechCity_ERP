@@ -306,6 +306,32 @@ function computeCode128Layout(value: string, labelDots = 400): { narrow: number;
 export function buildClientRawLabel(labels: PrintableLabel[], protocol: PrinterProtocol): string {
   return labels
     .map((l) => {
+      if (l.unitId === 'test-label') {
+        if (protocol === 'zpl') {
+          return (
+            [
+              '^XA',
+              '^CI28',
+              '^PW400',
+              '^LL240',
+              '^LH0,0',
+              '^FO10,85^A0N,52,52^FB380,1,0,C^FDTEST ETİKETİ^FS',
+              '^XZ',
+            ].join('\r\n') + '\r\n'
+          );
+        }
+        return (
+          [
+            'SIZE 50 mm, 30 mm',
+            'GAP 2 mm, 0 mm',
+            'DIRECTION 1',
+            'CLS',
+            'TEXT 35,90,"4",0,2,2,"TEST ETIKETI"',
+            'PRINT 1,1',
+          ].join('\r\n') + '\r\n'
+        );
+      }
+
       const barcode = (l.barcodeCode || '-').replace(/[\r\n"^~]+/g, ' ').trim().slice(0, 28);
       const serial = (l.erpSerial || '-').replace(/[\r\n"^~]+/g, ' ').trim();
       const grade = l.grade ? l.grade.trim().toUpperCase().replace(/[\r\n"^~]+/g, ' ') : '';

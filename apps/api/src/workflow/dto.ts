@@ -209,3 +209,28 @@ export class AssignOverageSubstituteDto {
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) qty?: number;
   @IsOptional() @IsString() @MaxLength(500) note?: string;
 }
+
+export class OpenInboundPackageDto {
+  @IsString() @MinLength(2) @MaxLength(160) packageBarcode: string;
+  @IsOptional() @IsString() @MaxLength(120) packageId?: string;
+  @IsOptional() @IsString() @MaxLength(120) waybillNo?: string;
+  @IsOptional() @IsBoolean() isWaybillMissing?: boolean;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) expectedQty?: number;
+}
+
+export class AmazonLpnScanDto {
+  @IsUUID() inboundPackageId: string;
+  @IsOptional() @IsString() @MaxLength(120) lpn?: string;
+  @IsOptional() @IsBoolean() withoutLpn?: boolean;
+  @IsString() @MinLength(2) @MaxLength(120) barcode: string;
+}
+
+export class ReportPackageIssueDto {
+  @IsOptional() @IsUUID() inboundPackageId?: string;
+  @IsString() @MinLength(2) @MaxLength(120) lpn: string;
+  @IsEnum(['DAMAGED', 'MISSING_ITEM', 'EMPTY_BOX', 'WRONG_ITEM'])
+  issueType: 'DAMAGED' | 'MISSING_ITEM' | 'EMPTY_BOX' | 'WRONG_ITEM';
+  @IsString() @MinLength(2) @MaxLength(500) description: string;
+  @IsOptional() @IsArray() @IsString({ each: true }) photoUrls?: string[];
+  @IsOptional() @IsUUID() unitId?: string;
+}
