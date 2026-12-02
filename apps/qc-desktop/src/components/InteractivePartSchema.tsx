@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, resolveMediaUrl } from '../api';
 
@@ -54,7 +54,15 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
   const [partStatusMap, setPartStatusMap] = useState<Record<string, 'SCRATCH' | 'DAMAGED' | 'MISSING'>>({});
   const [magnifierEnabled, setMagnifierEnabled] = useState(false);
   const [magnifierPos, setMagnifierPos] = useState<{ pxX: number; pxY: number; w: number; h: number } | null>(null);
+  const [imgError, setImgError] = useState(false);
   const [showSimilarModal, setShowSimilarModal] = useState(false);
+
+  useEffect(() => {
+    setPartStatusMap({});
+    setSelectedIds([]);
+    setMagnifierPos(null);
+    setImgError(false);
+  }, [unitId, productId]);
   const [selectedSimilarIds, setSelectedSimilarIds] = useState<string[]>([]);
   const [newProdCpTitle, setNewProdCpTitle] = useState('');
   const [previewBranch, setPreviewBranch] = useState<{ q1: boolean; q1Blk: boolean; q2: boolean; q2Blk: boolean; q3: boolean; q4: boolean }>({
@@ -166,7 +174,23 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
   }
 
   if (!schema) {
-    if (!canManage) return null;
+    if (!canManage) {
+      return (
+        <div
+          style={{
+            marginBottom: 8,
+            padding: '10px 14px',
+            borderRadius: 8,
+            border: '1px dashed var(--border-strong)',
+            background: 'var(--surface-subtle)',
+            fontSize: 12.5,
+            color: 'var(--muted)',
+          }}
+        >
+          <strong>🧩 İnteraktif Parça Şeması:</strong> Bu ürün için henüz parça şeması tanımlanmamış. Kutu içeriği ve parça gözlemlerinizi QC yorumuna yazıp 3. adıma geçebilirsiniz.
+        </div>
+      );
+    }
     return (
       <div
         style={{
@@ -212,6 +236,8 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
       </div>
     );
   }
+
+  const resolvedImgUrl = schema ? resolveMediaUrl(schema.baseImageUrl) : '';
 
   return (
     <div style={{ marginBottom: 14, padding: '12px 14px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--surface-subtle)' }}>
@@ -441,7 +467,20 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
             setPendingTarget(null);
           }}
         >
-          <img src={resolveMediaUrl(schema.baseImageUrl)} alt="Parça Şeması" draggable={false} style={{ width: '100%', display: 'block', pointerEvents: 'none' }} />
+          {imgError ? (
+            <div style={{ padding: '24px 16px', textAlign: 'center', color: 'var(--danger)', fontSize: 13 }}>
+              ⚠️ Şema görseli yüklenemedi (<code>{resolvedImgUrl}</code>). Sunucu bağlantısını kontrol edin.
+            </div>
+          ) : (
+            <img
+              src={resolvedImgUrl}
+              alt="Parça Şeması"
+              draggable={false}
+              onError={() => setImgError(true)}
+              onLoad={() => setImgError(false)}
+              style={{ width: '100%', display: 'block', pointerEvents: 'none' }}
+            />
+          )}
           {showPins && (
             <svg
               viewBox="0 0 100 100"
@@ -494,7 +533,9 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
             const n = schema.parts.length;
             const cols = n <= 4 ? 2 : n <= 9 ? 3 : n <= 12 ? 4 : 5;
             const rows = Math.ceil(n / cols);
-            const sortedParts = [...schema.parts].sort((a, b) => (Number(a.partCode) || 0) - (Number(b.partCode) || 0));
+            const sortedParts = [...schema.parts].sort((a, b) =>
+              a.partCode.localeCompare(b.partCode, undefined, { numeric: true, sensitivity: 'base' }),
+            );
             return (
               <div
                 style={{
@@ -630,7 +671,7 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                   borderRadius: '50%',
                   border: '3px solid #0284c7',
                   boxShadow: '0 10px 28px rgba(15, 23, 42, 0.42)',
-                  backgroundImage: `url(${resolveMediaUrl(schema.baseImageUrl)})`,
+                  backgroundImage: `url("${resolvedImgUrl}")`,
                   backgroundRepeat: 'no-repeat',
                   backgroundSize: `${magnifierPos.w * zoom}px ${magnifierPos.h * zoom}px`,
                   backgroundPosition: `${bgX}px ${bgY}px`,
@@ -659,6 +700,73 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
         </div>
 
         <div>
+          {Object.keys(partStatusMap).length > 0 && (
+            <div
+              style={{
+                marginBottom: 10,
+                padding: '8px 10px',
+                borderRadius: 6,
+                background: '#fff',
+                border: '1px solid var(--border)',
+                display: 'flex',
+                gap: 6,
+                flexWrap: 'wrap',
+                alignItems: 'center',
+              }}
+            >
+              <span style={{ fontSize: 12, fontWeight: 700, color: '#0f172a' }}>İşaretli Parçalar:</span>
+              {Object.entries(partStatusMap).map(([partId, st]) => {
+                const pt = schema.parts.find((p) => p.id === partId);
+                if (!pt) return null;
+                const labelTr = st === 'SCRATCH' ? 'Çizik' : st === 'DAMAGED' ? 'Kırık' : 'Yok';
+                const color = st === 'DAMAGED' ? '#dc2626' : st === 'SCRATCH' ? '#d97706' : '#475569';
+                const bg = st === 'DAMAGED' ? '#fef2f2' : st === 'SCRATCH' ? '#fffbeb' : '#f1f5f9';
+                return (
+                  <span
+                    key={partId}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      padding: '2px 8px',
+                      borderRadius: 6,
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      border: `1px solid ${color}`,
+                      background: bg,
+                      color,
+                    }}
+                  >
+                    #{pt.partCode} {pt.partName}: {labelTr}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextMap = { ...partStatusMap };
+                        delete nextMap[partId];
+                        setPartStatusMap(nextMap);
+                        setSelectedIds((prev) => prev.filter((id) => id !== partId));
+                        onPartStatusesChange?.(nextMap);
+                      }}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        color,
+                        cursor: 'pointer',
+                        padding: 0,
+                        marginLeft: 2,
+                        fontWeight: 800,
+                        fontSize: 13,
+                        lineHeight: 1,
+                      }}
+                      title="İşareti kaldır"
+                    >
+                      ×
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
           {pendingTarget && canManage && (
             <div style={{ marginBottom: 8, padding: '6px 10px', borderRadius: 6, background: '#fff7ed', border: '1px solid #fdba74', fontSize: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span>📍 1. nokta (parça üzeri) işaretlendi. Şimdi numaranın duracağı yere tıklayın.</span>

@@ -30,15 +30,20 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
         findMany: jest.fn(),
         findUnique: jest.fn(),
         update: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       },
       qcTransfer: {
         create: jest.fn(),
         findUnique: jest.fn(),
         update: jest.fn(),
       },
+      qcTransferItem: {
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
       qcInspection: {
         create: jest.fn(),
         update: jest.fn(),
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
       },
       qcRelease: {
         create: jest.fn(),
@@ -859,6 +864,93 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
       expect(res.ok).toBe(true);
       expect(res.nextStatus).toBe('SELLABLE');
       expect(marketplaceStock.syncAffectedListings).toHaveBeenCalledWith('var-1', 'grp-1', ctx);
+    });
+  });
+
+  describe('Gün Sonu Depoya İade (createReturnToWarehouse & acceptReturnToWarehouse)', () => {
+    it('acceptReturnToWarehouse: IADE- fişini ACCEPTED yapar, ürünleri STAGING durumuna döndürür ve açık muayeneyi temizler', async () => {
+      const { prisma, tx, audit } = makePrismaMock();
+      tx.qcTransfer.findUnique.mockResolvedValue({
+        id: 'ret-1',
+        transferNo: 'IADE-20261202-0001',
+        status: 'PENDING_ACCEPTANCE',
+        items: [{ unitId: 'u-1' }, { unitId: 'u-2' }],
+      });
+      tx.qcTransfer.update.mockResolvedValue({ id: 'ret-1', status: 'ACCEPTED' });
+      tx.unit.updateMany.mockResolvedValue({ count: 2 });
+
+      const svc = new QcService(prisma, audit as any);
+      const res = await svc.acceptReturnToWarehouse(whManager, ctx, 'ret-1');
+
+      expect(res.accepted).toBe(true);
+      expect(res.count).toBe(2);
+      expect(tx.qcTransfer.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'ret-1' },
+          data: expect.objectContaining({ status: 'ACCEPTED', acceptedById: whManager.id }),
+        }),
+      );
+      expect(tx.unit.updateMany).toHaveBeenCalledWith({
+        where: { id: { in: ['u-1', 'u-2'] }, status: { in: ['QC_PENDING', 'QC_IN_PROGRESS'] } },
+        data: { status: 'STAGING', qcStartedAt: null, qcStartedById: null },
+      });
+      expect(tx.qcInspection.deleteMany).toHaveBeenCalledWith({
+        where: { unitId: { in: ['u-1', 'u-2'] }, completedAt: null },
+      });
+      expect(tx.processEvent.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ eventType: 'QC_RETURN_ACCEPTED', qcTransferId: 'ret-1' }),
+        }),
+      );
+    });
+
+    it('acceptReturnToWarehouse: IADE- olmayan normal KKG transfer fişini reddeder', async () => {
+      const { prisma, tx, audit } = makePrismaMock();
+      tx.qcTransfer.findUnique.mockResolvedValue({
+        id: 'tr-1',
+        transferNo: 'KKG-20261202-0001',
+        status: 'PENDING_ACCEPTANCE',
+        items: [{ unitId: 'u-1' }],
+      });
+
+      const svc = new QcService(prisma, audit as any);
+      await expect(svc.acceptReturnToWarehouse(whManager, ctx, 'tr-1')).rejects.toThrow(BadRequestException);
+    });
+
+    it('acceptTransfer: IADE- gün sonu iade fişini KK teslim alma akışında reddeder', async () => {
+      const { prisma, tx, audit } = makePrismaMock();
+      tx.qcTransfer.findUnique.mockResolvedValue({
+        id: 'ret-1',
+        transferNo: 'IADE-20261202-0001',
+        status: 'PENDING_ACCEPTANCE',
+        items: [],
+      });
+
+      const svc = new QcService(prisma, audit as any);
+      await expect(svc.acceptTransfer(qcManager, ctx, 'ret-1')).rejects.toThrow(BadRequestException);
+    });
+
+    it('createReturnToWarehouse: zaten onay bekleyen IADE- fişindeki ürünü tekrar iadeye eklemez', async () => {
+      const { prisma, tx, audit } = makePrismaMock();
+      prisma.user.findUnique.mockResolvedValue({
+        id: whManager.id,
+        fullName: whManager.fullName,
+        isActive: true,
+        roles: [{ role: { permissions: [{ permission: { code: 'warehouse.handover' } }] } }],
+      });
+      tx.unit.findMany.mockResolvedValue([
+        {
+          id: 'u-1',
+          erpSerial: '1000000001',
+          status: 'QC_PENDING',
+          qcTransferItems: [{ id: 'existing-item' }],
+        },
+      ]);
+
+      const svc = new QcService(prisma, audit as any);
+      await expect(
+        svc.createReturnToWarehouse(qcStaff, ctx, { toUserId: whManager.id, unitIds: ['u-1'] }),
+      ).rejects.toThrow(BadRequestException);
     });
   });
 });

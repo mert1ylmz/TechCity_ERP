@@ -15,7 +15,7 @@ export function resolveMediaUrl(url: string): string {
   if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:')) {
     return url;
   }
-  const base = getApiBaseUrl().replace(/\/api$/, '');
+  const base = getApiBaseUrl().replace(/\/+$/, '').replace(/\/api$/, '');
   return `${base}${url.startsWith('/') ? '' : '/'}${url}`;
 }
 

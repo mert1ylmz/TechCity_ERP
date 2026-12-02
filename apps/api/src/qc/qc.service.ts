@@ -459,7 +459,14 @@ export class QcService {
       this.prisma.unit.findMany({
         where: {
           status: { in: ['STAGING', 'RETURN_QUARANTINE'] },
-          qcTransferItems: { none: { transfer: { status: 'PENDING_ACCEPTANCE' } } },
+          qcTransferItems: {
+            none: {
+              transfer: {
+                status: 'PENDING_ACCEPTANCE',
+                transferNo: { not: { startsWith: 'IADE-' } },
+              },
+            },
+          },
         },
         orderBy: { createdAt: 'desc' },
         take: 300,
@@ -486,6 +493,7 @@ export class QcService {
   async listTransfers() {
     const [transfers, categoryPaths] = await Promise.all([
       this.prisma.qcTransfer.findMany({
+        where: { transferNo: { not: { startsWith: 'IADE-' } } },
         orderBy: { handedOverAt: 'desc' },
         take: 100,
         include: {
@@ -642,7 +650,12 @@ export class QcService {
         where: { id: { in: unitIds } },
         include: {
           qcTransferItems: {
-            where: { transfer: { status: 'PENDING_ACCEPTANCE' } },
+            where: {
+              transfer: {
+                status: 'PENDING_ACCEPTANCE',
+                transferNo: { not: { startsWith: 'IADE-' } },
+              },
+            },
           },
         },
       });
@@ -704,6 +717,11 @@ export class QcService {
         include: { items: { include: { unit: true } } },
       });
       if (!transfer) throw new NotFoundException('Teslim fişi bulunamadı');
+      if (transfer.transferNo.startsWith('IADE-')) {
+        throw new BadRequestException(
+          'Gün sonu iade fişleri bu ekrandan değil, Gün Sonu Depoya İade bölümünden onaylanmalıdır.',
+        );
+      }
       if (transfer.status !== 'PENDING_ACCEPTANCE') {
         throw new BadRequestException(`Bu teslim fişi onay bekleyen durumda değil (${transfer.status})`);
       }
@@ -751,6 +769,11 @@ export class QcService {
     return this.prisma.$transaction(async (tx) => {
       const transfer = await tx.qcTransfer.findUnique({ where: { id: transferId } });
       if (!transfer) throw new NotFoundException('Teslim fişi bulunamadı');
+      if (transfer.transferNo.startsWith('IADE-')) {
+        throw new BadRequestException(
+          'Gün sonu iade fişleri bu ekrandan değil, Gün Sonu Depoya İade bölümünden onaylanmalıdır.',
+        );
+      }
       if (transfer.status !== 'PENDING_ACCEPTANCE') {
         throw new BadRequestException('Yalnızca henüz onaylanmamış teslim fişleri iptal edilebilir');
       }
@@ -780,12 +803,17 @@ export class QcService {
           location: { include: { warehouse: true } },
           variant: {
             include: {
-              product: { select: { id: true, name: true, model: true, categoryId: true, imageUrl: true, description: true } },
+              product: { select: { id: true, name: true, model: true, categoryId: true, brandId: true, imageUrl: true, description: true } },
               barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
             },
           },
           qcTransferItems: {
-            where: { transfer: { status: 'ACCEPTED' } },
+            where: {
+              transfer: {
+                status: 'ACCEPTED',
+                transferNo: { not: { startsWith: 'IADE-' } },
+              },
+            },
             orderBy: { transfer: { acceptedAt: 'desc' } },
             take: 1,
             include: {
@@ -890,13 +918,19 @@ export class QcService {
           location: { include: { warehouse: true } },
           variant: {
             include: {
-              product: { select: { id: true, name: true, model: true, categoryId: true, imageUrl: true, description: true } },
+              product: { select: { id: true, name: true, model: true, categoryId: true, brandId: true, imageUrl: true, description: true } },
               barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
             },
           },
           inspections: { orderBy: { createdAt: 'desc' }, take: 5 },
           qcTransferItems: {
-            orderBy: { transfer: { createdAt: 'desc' } },
+            where: {
+              transfer: {
+                status: 'ACCEPTED',
+                transferNo: { not: { startsWith: 'IADE-' } },
+              },
+            },
+            orderBy: { transfer: { acceptedAt: 'desc' } },
             take: 1,
             include: { transfer: true },
           },
@@ -919,7 +953,13 @@ export class QcService {
       }
 
       const latestTransferItem = await tx.qcTransferItem.findFirst({
-        where: { unitId: unit.id, transfer: { status: 'ACCEPTED' } },
+        where: {
+          unitId: unit.id,
+          transfer: {
+            status: 'ACCEPTED',
+            transferNo: { not: { startsWith: 'IADE-' } },
+          },
+        },
         orderBy: { transfer: { acceptedAt: 'desc' } },
         include: { transfer: { select: { handedOverToId: true } } },
       });
@@ -949,13 +989,19 @@ export class QcService {
             location: { include: { warehouse: true } },
             variant: {
               include: {
-                product: { select: { id: true, name: true, model: true, categoryId: true, imageUrl: true, description: true } },
+                product: { select: { id: true, name: true, model: true, categoryId: true, brandId: true, imageUrl: true, description: true } },
                 barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
               },
             },
             inspections: { orderBy: { createdAt: 'desc' }, take: 5 },
             qcTransferItems: {
-              orderBy: { transfer: { createdAt: 'desc' } },
+              where: {
+                transfer: {
+                  status: 'ACCEPTED',
+                  transferNo: { not: { startsWith: 'IADE-' } },
+                },
+              },
+              orderBy: { transfer: { acceptedAt: 'desc' } },
               take: 1,
               include: { transfer: true },
             },
@@ -980,6 +1026,22 @@ export class QcService {
           tx,
         );
 
+        const tr = updated.qcTransferItems?.[0]?.transfer;
+        const trNames = tr
+          ? await this.resolveUserNames([tr.handedOverById, tr.acceptedById, tr.handedOverToId])
+          : new Map<string, string>();
+        const latestTransfer = tr
+          ? {
+            id: tr.id,
+            transferNo: tr.transferNo,
+            acceptedAt: tr.acceptedAt,
+            handedOverAt: tr.handedOverAt,
+            handedOverByName: tr.handedOverById ? trNames.get(tr.handedOverById) ?? 'Depo' : null,
+            acceptedByName: (tr.acceptedById ? trNames.get(tr.acceptedById) : null) ??
+              (tr.handedOverToId ? trNames.get(tr.handedOverToId) : null) ?? 'KK',
+          }
+          : null;
+
         const updatedCatPath = categoryPaths.get(updated.variant.product.categoryId) ?? [];
         return {
           ...updated,
@@ -987,6 +1049,7 @@ export class QcService {
           categoryPath: updatedCatPath,
           warrantyRequired: isWarrantyNumberRequired(updated.variant.product.name, updatedCatPath),
           inspectorName,
+          latestTransfer,
           handoverChain,
         };
       }
@@ -997,6 +1060,22 @@ export class QcService {
         tx,
       );
 
+      const tr = unit.qcTransferItems?.[0]?.transfer;
+      const trNames = tr
+        ? await this.resolveUserNames([tr.handedOverById, tr.acceptedById, tr.handedOverToId])
+        : new Map<string, string>();
+      const latestTransfer = tr
+        ? {
+          id: tr.id,
+          transferNo: tr.transferNo,
+          acceptedAt: tr.acceptedAt,
+          handedOverAt: tr.handedOverAt,
+          handedOverByName: tr.handedOverById ? trNames.get(tr.handedOverById) ?? 'Depo' : null,
+          acceptedByName: (tr.acceptedById ? trNames.get(tr.acceptedById) : null) ??
+            (tr.handedOverToId ? trNames.get(tr.handedOverToId) : null) ?? 'KK',
+        }
+        : null;
+
       const unitCatPath = categoryPaths.get(unit.variant.product.categoryId) ?? [];
       return {
         ...unit,
@@ -1004,6 +1083,7 @@ export class QcService {
         categoryPath: unitCatPath,
         warrantyRequired: isWarrantyNumberRequired(unit.variant.product.name, unitCatPath),
         inspectorName,
+        latestTransfer,
         handoverChain,
       };
     });
@@ -1119,6 +1199,7 @@ export class QcService {
             },
           },
           qcTransferItems: {
+            where: { transfer: { transferNo: { not: { startsWith: 'IADE-' } } } },
             orderBy: { transfer: { createdAt: 'desc' } },
             take: 1,
             include: { transfer: true },
@@ -1371,6 +1452,7 @@ export class QcService {
             },
           },
           qcTransferItems: {
+            where: { transfer: { transferNo: { not: { startsWith: 'IADE-' } } } },
             orderBy: { transfer: { createdAt: 'desc' } },
             take: 1,
             include: { transfer: true },
@@ -1599,6 +1681,7 @@ export class QcService {
           },
           inspections: { orderBy: { createdAt: 'desc' }, take: 5 },
           qcTransferItems: {
+            where: { transfer: { transferNo: { not: { startsWith: 'IADE-' } } } },
             orderBy: { transfer: { createdAt: 'desc' } },
             take: 1,
             include: { transfer: true },
@@ -1773,7 +1856,7 @@ export class QcService {
           qcReleaseItems: { where: { release: { status: 'PENDING_ACCEPTANCE' } } },
           qcTransferItems: {
             where: {
-              transfer: { status: 'ACCEPTED' },
+              transfer: { status: 'ACCEPTED', transferNo: { not: { startsWith: 'IADE-' } } },
               releaseItem: null,
             },
             orderBy: { transfer: { acceptedAt: 'desc' } },
@@ -3862,7 +3945,7 @@ Sadece geçerli JSON döndür:
   /** KK Yöneticisi için: KK personellerinin elindeki ürünleri ve durumlarını listeler */
   async getStaffHoldings() {
     const transfers = await this.prisma.qcTransfer.findMany({
-      where: { status: 'ACCEPTED' },
+      where: { status: 'ACCEPTED', transferNo: { not: { startsWith: 'IADE-' } } },
       orderBy: { acceptedAt: 'desc' },
       include: {
         items: {
@@ -3975,7 +4058,13 @@ Sadece geçerli JSON döndür:
         },
       },
     });
-    const userIds = [...new Set(transfers.flatMap((t) => [t.handedOverById, t.handedOverToId]).filter(Boolean))];
+    const userIds = [
+      ...new Set(
+        transfers
+          .flatMap((t) => [t.handedOverById, t.handedOverToId, t.acceptedById])
+          .filter(Boolean) as string[],
+      ),
+    ];
     const users = userIds.length
       ? await this.prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, fullName: true } })
       : [];
@@ -3987,11 +4076,15 @@ Sadece geçerli JSON döndür:
       note: t.note,
       createdAt: t.createdAt,
       acceptedAt: t.acceptedAt,
+      fromUserId: t.handedOverById,
+      toUserId: t.handedOverToId,
+      acceptedById: t.acceptedById,
       fromName: uMap.get(t.handedOverById) ?? 'KK Personeli',
       toName: uMap.get(t.handedOverToId) ?? 'Depo Yöneticisi',
       items: t.items.map((i) => ({
         unitId: i.unit.id,
-        erpSerial: i.unit.erpSerial,
+        erpSerial: i.unit.erpSerial.trim(),
+        unitStatus: i.unit.status,
         productName: i.unit.variant?.product?.name ?? 'Ürün',
         locationCode: i.unit.location?.code ?? null,
       })),
@@ -4013,29 +4106,55 @@ Sadece geçerli JSON döndür:
     return this.prisma.$transaction(async (tx) => {
       const units = await tx.unit.findMany({
         where: { id: { in: unitIds } },
-        select: { id: true, erpSerial: true, status: true },
+        select: {
+          id: true,
+          erpSerial: true,
+          status: true,
+          qcTransferItems: {
+            where: {
+              transfer: {
+                status: 'PENDING_ACCEPTANCE',
+                transferNo: { startsWith: 'IADE-' },
+              },
+            },
+            select: { id: true },
+          },
+        },
       });
       if (units.length !== unitIds.length) {
         throw new BadRequestException('Seçilen ürünlerden bazıları bulunamadı');
       }
       for (const u of units) {
+        const cleanSerial = u.erpSerial.trim();
         if (!['QC_PENDING', 'QC_IN_PROGRESS'].includes(u.status)) {
-          throw new BadRequestException(`${u.erpSerial} depoya iade edilemez (Durum: ${u.status})`);
+          throw new BadRequestException(`${cleanSerial} depoya iade edilemez (Durum: ${u.status})`);
+        }
+        if (u.qcTransferItems && u.qcTransferItems.length > 0) {
+          throw new BadRequestException(`${cleanSerial} için zaten onay bekleyen bir gün sonu iade fişi mevcut`);
         }
       }
-      const transferNo = `IADE-${Date.now().toString().slice(-6)}`;
+      const transferNo = makeDocNo('IADE');
+      const note = dto.note?.trim() || `Gün sonu depoya iade (${units.length} adet)`;
       const created = await tx.qcTransfer.create({
         data: {
           transferNo,
           status: 'PENDING_ACCEPTANCE',
           handedOverById: user.id,
           handedOverToId: dto.toUserId,
-          note: dto.note?.trim() || `Gün sonu depoya iade (${units.length} adet)`,
+          note,
           items: { create: unitIds.map((unitId) => ({ unitId })) },
         },
         include: {
           items: { select: { unitId: true } },
         },
+      });
+      await this.event(tx, {
+        actorId: user.id,
+        targetUserId: dto.toUserId,
+        eventType: 'QC_RETURN_CREATED',
+        qcTransferId: created.id,
+        note,
+        data: { transferNo, count: unitIds.length },
       });
       await this.audit.log(ctx, 'QC_RETURN_CREATED', 'QcTransfer', created.id, undefined, { transferNo, count: unitIds.length }, tx);
       return created;
@@ -4050,6 +4169,9 @@ Sadece geçerli JSON döndür:
         include: { items: { select: { unitId: true } } },
       });
       if (!transfer) throw new NotFoundException('İade fişi bulunamadı');
+      if (!transfer.transferNo.startsWith('IADE-')) {
+        throw new BadRequestException('Bu belge bir gün sonu iade fişi değildir');
+      }
       if (transfer.status !== 'PENDING_ACCEPTANCE') {
         throw new BadRequestException('Bu iade fişi onay bekleyen durumda değil');
       }
@@ -4060,11 +4182,23 @@ Sadece geçerli JSON döndür:
       });
       const unitIds = transfer.items.map((i) => i.unitId);
       await tx.unit.updateMany({
-        where: { id: { in: unitIds } },
-        data: { status: 'QC_PENDING' },
+        where: { id: { in: unitIds }, status: { in: ['QC_PENDING', 'QC_IN_PROGRESS'] } },
+        data: { status: 'STAGING', qcStartedAt: null, qcStartedById: null },
+      });
+      if (typeof (tx as any).qcInspection?.deleteMany === 'function') {
+        await tx.qcInspection.deleteMany({
+          where: { unitId: { in: unitIds }, completedAt: null },
+        });
+      }
+      await this.event(tx, {
+        actorId: user.id,
+        eventType: 'QC_RETURN_ACCEPTED',
+        qcTransferId: transferId,
+        note: `${transfer.transferNo} gün sonu iade fişi depo tarafından teslim alındı (${unitIds.length} adet ürün İç Kabul Deposuna döndü)`,
+        data: { transferNo: transfer.transferNo, unitIds },
       });
       await this.audit.log(ctx, 'QC_RETURN_ACCEPTED', 'QcTransfer', transferId, undefined, { count: unitIds.length }, tx);
-      return { accepted: true, count: unitIds.length, acceptedAt: now };
+      return { accepted: true, transferNo: transfer.transferNo, count: unitIds.length, acceptedAt: now };
     });
   }
 
@@ -4085,6 +4219,7 @@ Sadece geçerli JSON döndür:
               },
             },
             qcTransferItems: {
+              where: { transfer: { transferNo: { not: { startsWith: 'IADE-' } } } },
               take: 1,
               orderBy: { transfer: { createdAt: 'desc' } },
               include: {
@@ -4181,6 +4316,7 @@ Sadece geçerli JSON döndür:
             orderBy: { createdAt: 'desc' },
           },
           qcTransferItems: {
+            where: { transfer: { transferNo: { not: { startsWith: 'IADE-' } } } },
             orderBy: { transfer: { createdAt: 'desc' } },
             take: 1,
             include: { transfer: true },

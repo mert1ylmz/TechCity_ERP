@@ -449,7 +449,7 @@ export function QualityControl({ me }: { me: Me }) {
   const whManagersQ = useQuery({
     queryKey: ['staff-wh-handover'],
     queryFn: () => api<StaffMember[]>('/workflow/staff?permission=warehouse.handover'),
-    enabled: canManageQc || canHandover,
+    enabled: canManageQc || canHandover || canWriteQc,
   });
 
   const returnsQ = useQuery({
@@ -920,6 +920,20 @@ export function QualityControl({ me }: { me: Me }) {
       });
       playBeep(true);
       setActiveUnit(unit);
+      setQcStep(1);
+      setBoxStatus(null);
+      setSchemaPartStatuses({});
+      setScratchLevel('LIGHT');
+      setQcTree({
+        contentsComplete: true,
+        missingPartNote: '',
+        missingBlocksFunction: false,
+        hasDamage: false,
+        damagedPartNote: '',
+        damageBlocksFunction: false,
+        powersOn: true,
+        functionsProperly: true,
+      });
       setGrade(unit.qcGrade || 'A');
       setNotes(unit.qcNotes || '');
       setWarrantyNumber(unit.warrantyNumber || '');
@@ -1272,6 +1286,30 @@ export function QualityControl({ me }: { me: Me }) {
       setSuccess(`${rel.releaseNo} çıkış fişi onaylandı. Cihazlar rafa yerleştirme / servis kuyruğuna aktarıldı.`);
       invalidateAll();
     } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAcceptReturn = async (r: { id: string; transferNo: string }) => {
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      await api(`/qc/returns/${r.id}/accept`, { method: 'POST' });
+      playBeep(true);
+      setReturnScanMap((prev) => {
+        const next = { ...prev };
+        delete next[r.id];
+        return next;
+      });
+      setSuccess(`✓ ${r.transferNo} iade fişindeki tüm ürünler okutuldu ve İç Kabul Deposuna (STAGING) geri alındı!`);
+      qc.invalidateQueries({ queryKey: ['qc-returns'] });
+      qc.invalidateQueries({ queryKey: ['qc-staff-holdings'] });
+      invalidateAll();
+    } catch (err) {
+      playBeep(false);
       setError((err as Error).message);
     } finally {
       setBusy(false);
@@ -2538,6 +2576,7 @@ export function QualityControl({ me }: { me: Me }) {
                             </div>
                             {prodId && (
                               <InteractivePartSchema
+                                key={`${activeUnit.id}-${prodId}`}
                                 productId={prodId}
                                 unitId={activeUnit.id}
                                 unitGrade={activeUnit.qcGrade ?? grade}
@@ -3135,6 +3174,7 @@ export function QualityControl({ me }: { me: Me }) {
                       setReturnUnits([]);
                       setSuccess('✓ Gün sonu depoya iade fişi oluşturuldu. Depo Yöneticisi okutarak teslim alabilir.');
                       qc.invalidateQueries({ queryKey: ['qc-returns'] });
+                      invalidateAll();
                     } catch (err) {
                       setError((err as Error).message);
                     } finally {
@@ -3179,13 +3219,36 @@ export function QualityControl({ me }: { me: Me }) {
                     <tbody>
                       {(returnsQ.data ?? []).map((r) => {
                         const scanned = returnScanMap[r.id] ?? [];
+                        const allScanned = r.items.length > 0 && scanned.length >= r.items.length;
                         return (
                           <tr key={r.id}>
                             <td className="mono"><strong>{r.transferNo}</strong></td>
                             <td>{r.fromName}</td>
                             <td>{r.toName}</td>
                             <td style={{ fontSize: 12 }}>
-                              {r.items.map((it) => `${it.erpSerial}${it.locationCode ? ` (${it.locationCode})` : ''}`).join(', ')}
+                              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                                {r.items.map((it) => {
+                                  const cleanSerial = it.erpSerial.trim();
+                                  const isDone =
+                                    r.status === 'ACCEPTED' ||
+                                    scanned.some((s) => s.trim().toUpperCase() === cleanSerial.toUpperCase());
+                                  return (
+                                    <span
+                                      key={it.unitId}
+                                      className="code-pill"
+                                      style={{
+                                        background: isDone ? '#dcfce7' : '#f1f5f9',
+                                        color: isDone ? '#166534' : '#334155',
+                                        borderColor: isDone ? '#86efac' : '#cbd5e1',
+                                      }}
+                                    >
+                                      {isDone ? '✓ ' : ''}
+                                      {cleanSerial}
+                                      {it.locationCode ? ` (${it.locationCode})` : ''}
+                                    </span>
+                                  );
+                                })}
+                              </div>
                             </td>
                             <td>
                               <span className={`badge ${r.status === 'ACCEPTED' ? 'ACTIVE' : 'DRAFT'}`}>
@@ -3197,32 +3260,33 @@ export function QualityControl({ me }: { me: Me }) {
                                 <form
                                   onSubmit={async (e) => {
                                     e.preventDefault();
-                                    const code = (returnAcceptInput[r.id] ?? '').trim();
+                                    const code = (returnAcceptInput[r.id] ?? '').trim().toUpperCase();
                                     if (!code) return;
-                                    const matched = r.items.find((it) => it.erpSerial.trim() === code);
+                                    const matched = r.items.find(
+                                      (it) => it.erpSerial.trim().toUpperCase() === code,
+                                    );
                                     if (!matched) {
+                                      playBeep(false);
                                       setError(`"${code}" bu iade fişinde yer almıyor!`);
                                       return;
                                     }
+                                    const cleanSerial = matched.erpSerial.trim();
+                                    if (scanned.some((s) => s.trim().toUpperCase() === cleanSerial.toUpperCase())) {
+                                      playBeep(false);
+                                      setError(`${cleanSerial} zaten okutuldu.`);
+                                      setReturnAcceptInput((prev) => ({ ...prev, [r.id]: '' }));
+                                      return;
+                                    }
+                                    playBeep(true);
                                     setError('');
-                                    const next = scanned.includes(matched.erpSerial) ? scanned : [...scanned, matched.erpSerial];
+                                    const next = [...scanned, cleanSerial];
                                     setReturnScanMap((prev) => ({ ...prev, [r.id]: next }));
                                     setReturnAcceptInput((prev) => ({ ...prev, [r.id]: '' }));
                                     if (next.length >= r.items.length) {
-                                      setBusy(true);
-                                      try {
-                                        await api(`/qc/returns/${r.id}/accept`, { method: 'POST' });
-                                        setSuccess(`✓ ${r.transferNo} iade fişindeki tüm ürünler okutuldu ve eski raflarına geri alındı!`);
-                                        qc.invalidateQueries({ queryKey: ['qc-returns'] });
-                                        qc.invalidateQueries({ queryKey: ['qc-staff-holdings'] });
-                                      } catch (err) {
-                                        setError((err as Error).message);
-                                      } finally {
-                                        setBusy(false);
-                                      }
+                                      await handleAcceptReturn(r);
                                     }
                                   }}
-                                  style={{ display: 'flex', gap: 6, alignItems: 'center' }}
+                                  style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}
                                 >
                                   <input
                                     placeholder="ERP seri okutun…"
@@ -3232,6 +3296,19 @@ export function QualityControl({ me }: { me: Me }) {
                                   />
                                   <button type="submit" className="sm primary" disabled={busy}>
                                     Okut
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="sm primary"
+                                    disabled={busy || !allScanned}
+                                    onClick={() => handleAcceptReturn(r)}
+                                    title={
+                                      allScanned
+                                        ? 'Tüm ERP serileri okutuldu, depoya geri kabul et'
+                                        : `Önce fişteki tüm ERP serilerini okutun (${scanned.length}/${r.items.length})`
+                                    }
+                                  >
+                                    İadeyi Onayla ({scanned.length}/{r.items.length})
                                   </button>
                                 </form>
                               ) : (
