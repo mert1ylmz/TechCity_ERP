@@ -64,11 +64,15 @@ export function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // 3-step inspection state
+  // 3-step inspection state (matching ERP Aktif QC Muayenesi)
   const [scanInput, setScanInput] = useState('');
   const [activeUnit, setActiveUnit] = useState<QueueUnit | null>(null);
-  const [step, setStep] = useState<1 | 2 | 3>(1);
-  const [grade, setGrade] = useState<'A' | 'B' | 'C' | 'D' | 'E'>('A');
+  const [openStep, setOpenStep] = useState<1 | 2 | 3>(1);
+  const [boxCondition, setBoxCondition] = useState<'NONE' | 'MINT' | 'DAMAGED' | 'NO_BOX'>('NONE');
+  const [partsCondition, setPartsCondition] = useState<'NONE' | 'COMPLETE' | 'DEFECTIVE'>('NONE');
+  const [powerOn, setPowerOn] = useState<'NONE' | 'YES' | 'NO'>('NONE');
+  const [mainFunction, setMainFunction] = useState<'NONE' | 'YES' | 'NO'>('NONE');
+  const [grade, setGrade] = useState<'A' | 'B' | 'C' | 'D' | 'E' | 'E1'>('A');
   const [notes, setNotes] = useState('');
   const [warrantyNumber, setWarrantyNumber] = useState('');
 
@@ -228,7 +232,12 @@ export function App() {
       });
       const scannedUnit = 'unit' in res && res.unit ? res.unit : (res as QueueUnit);
       setActiveUnit(scannedUnit);
-      setStep(2);
+      setOpenStep(1);
+      setBoxCondition('NONE');
+      setPartsCondition('NONE');
+      setPowerOn('NONE');
+      setMainFunction('NONE');
+      setGrade('A');
       setNotes(scannedUnit.qcNotes ?? '');
       setWarrantyNumber(scannedUnit.warrantyNumber ?? '');
       setScanInput('');
@@ -256,7 +265,7 @@ export function App() {
       });
       setNotice(`${activeUnit.erpSerial} için Derece ${grade} kaydedildi.`);
       setActiveUnit(null);
-      setStep(1);
+      setOpenStep(1);
       setNotes('');
       setWarrantyNumber('');
       await loadData();
@@ -292,7 +301,24 @@ export function App() {
   }
 
   if (!me) {
-    return (
+    // Auto-calculate recommended grade from 3-step answers
+  useEffect(() => {
+    if (powerOn === 'NO') {
+      setGrade('E1');
+    } else if (mainFunction === 'NO') {
+      setGrade('E');
+    } else if (partsCondition === 'DEFECTIVE') {
+      setGrade('D');
+    } else if (boxCondition === 'DAMAGED' || boxCondition === 'NO_BOX') {
+      setGrade('C');
+    } else if (boxCondition === 'MINT' && partsCondition === 'COMPLETE' && powerOn === 'YES' && mainFunction === 'YES') {
+      setGrade('A');
+    }
+  }, [boxCondition, partsCondition, powerOn, mainFunction]);
+
+  const wordCount = notes.trim() ? notes.trim().split(/\s+/).length : 0;
+
+  return (
       <div className="container" style={{ maxWidth: 440, marginTop: 60 }}>
         <div className="card">
           <h2 style={{ marginTop: 0 }}>TechCity Kalite Kontrol</h2>
@@ -321,6 +347,23 @@ export function App() {
       </div>
     );
   }
+
+  // Auto-calculate recommended grade from 3-step answers
+  useEffect(() => {
+    if (powerOn === 'NO') {
+      setGrade('E1');
+    } else if (mainFunction === 'NO') {
+      setGrade('E');
+    } else if (partsCondition === 'DEFECTIVE') {
+      setGrade('D');
+    } else if (boxCondition === 'DAMAGED' || boxCondition === 'NO_BOX') {
+      setGrade('C');
+    } else if (boxCondition === 'MINT' && partsCondition === 'COMPLETE' && powerOn === 'YES' && mainFunction === 'YES') {
+      setGrade('A');
+    }
+  }, [boxCondition, partsCondition, powerOn, mainFunction]);
+
+  const wordCount = notes.trim() ? notes.trim().split(/\s+/).length : 0;
 
   return (
     <div>
@@ -428,7 +471,24 @@ export function App() {
                 {myPendingTransfers.map((tr) => {
                   const scannedList = handoverScans[tr.id] ?? [];
                   const allScanned = tr.items.length > 0 && scannedList.length >= tr.items.length;
-                  return (
+                  // Auto-calculate recommended grade from 3-step answers
+  useEffect(() => {
+    if (powerOn === 'NO') {
+      setGrade('E1');
+    } else if (mainFunction === 'NO') {
+      setGrade('E');
+    } else if (partsCondition === 'DEFECTIVE') {
+      setGrade('D');
+    } else if (boxCondition === 'DAMAGED' || boxCondition === 'NO_BOX') {
+      setGrade('C');
+    } else if (boxCondition === 'MINT' && partsCondition === 'COMPLETE' && powerOn === 'YES' && mainFunction === 'YES') {
+      setGrade('A');
+    }
+  }, [boxCondition, partsCondition, powerOn, mainFunction]);
+
+  const wordCount = notes.trim() ? notes.trim().split(/\s+/).length : 0;
+
+  return (
                     <div
                       key={tr.id}
                       style={{
@@ -495,7 +555,24 @@ export function App() {
                         <tbody>
                           {tr.items.map((it) => {
                             const ok = scannedList.includes(it.erpSerial);
-                            return (
+                            // Auto-calculate recommended grade from 3-step answers
+  useEffect(() => {
+    if (powerOn === 'NO') {
+      setGrade('E1');
+    } else if (mainFunction === 'NO') {
+      setGrade('E');
+    } else if (partsCondition === 'DEFECTIVE') {
+      setGrade('D');
+    } else if (boxCondition === 'DAMAGED' || boxCondition === 'NO_BOX') {
+      setGrade('C');
+    } else if (boxCondition === 'MINT' && partsCondition === 'COMPLETE' && powerOn === 'YES' && mainFunction === 'YES') {
+      setGrade('A');
+    }
+  }, [boxCondition, partsCondition, powerOn, mainFunction]);
+
+  const wordCount = notes.trim() ? notes.trim().split(/\s+/).length : 0;
+
+  return (
                               <tr key={it.id} style={ok ? { background: '#ecfdf3' } : undefined}>
                                 <td><strong>{it.erpSerial}</strong></td>
                                 <td>{it.productName}</td>
@@ -520,104 +597,259 @@ export function App() {
         {tab === 'inspect' && (
           <div>
             <div className="card">
-              <div className="stepper">
-                <div className={`step-box ${step === 1 ? 'active' : ''}`}>Adım 1: Barkod / ERP Seri Okut</div>
-                <div className={`step-box ${step === 2 ? 'active' : ''}`}>Adım 2: Kontrol &amp; Notlar</div>
-                <div className={`step-box ${step === 3 ? 'active' : ''}`}>Adım 3: Derece Belirle &amp; Bitir</div>
+              <div style={{ display: 'flex', gap: 8, marginBottom: activeUnit ? 14 : 0 }}>
+                <input
+                  autoFocus
+                  placeholder="ERP seri numarası okutun..."
+                  value={scanInput}
+                  onChange={(e) => setScanInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleScanForQc();
+                  }}
+                />
+                <button type="button" className="btn primary" disabled={busy} onClick={() => handleScanForQc()}>
+                  Teslim Al &amp; Başlat
+                </button>
               </div>
 
-              {step === 1 && (
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <input
-                    autoFocus
-                    placeholder="ERP seri numarası okutun..."
-                    value={scanInput}
-                    onChange={(e) => setScanInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') handleScanForQc();
-                    }}
-                  />
-                  <button type="button" className="btn primary" disabled={busy} onClick={() => handleScanForQc()}>
-                    Muayeneyi Başlat
-                  </button>
-                </div>
-              )}
-
-              {step === 2 && activeUnit && (
-                <div style={{ display: 'grid', gap: 12 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <strong>Seçili Cihaz:</strong> {activeUnit.erpSerial} — {activeUnit.variant.product.name}
-                    {activeUnit.isPriorityQc && (
-                      <span className="badge priority">SİPARİŞİ VAR — ÖNCELİKLİ KK</span>
-                    )}
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 12, fontWeight: 600 }}>Garanti Numarası (Varsa)</label>
-                    <input value={warrantyNumber} onChange={(e) => setWarrantyNumber(e.target.value)} />
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 12, fontWeight: 600 }}>Muayene Notları</label>
-                    <textarea rows={3} value={notes} onChange={(e) => setNotes(e.target.value)} />
-                  </div>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button type="button" className="btn" onClick={() => setStep(1)}>
-                      Geri
-                    </button>
-                    <button type="button" className="btn primary" onClick={() => setStep(3)}>
-                      Derece Seçimine Geç
+              {activeUnit && (
+                <div style={{ display: 'grid', gap: 14, borderTop: '1px solid #eaecf0', paddingTop: 14 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 15 }}>Aktif QC Muayenesi — {activeUnit.erpSerial}</strong>
+                      {activeUnit.isPriorityQc && (
+                        <span className="badge priority">SİPARİŞİ VAR — ÖNCELİKLİ KK</span>
+                      )}
+                    </div>
+                    <button type="button" className="btn" onClick={() => setActiveUnit(null)}>
+                      Kapat
                     </button>
                   </div>
-                </div>
-              )}
 
-              {step === 3 && activeUnit && (
-                <div style={{ display: 'grid', gap: 12 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <strong>Cihaz:</strong> {activeUnit.erpSerial} — {activeUnit.variant.product.name}
-                    {activeUnit.isPriorityQc && (
-                      <span className="badge priority">SİPARİŞİ VAR — ÖNCELİKLİ KK</span>
-                    )}
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 8 }}>
-                      Kalite Derecesi Seçin
-                    </label>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, minmax(0, 1fr))', gap: 8 }}>
-                      {(
-                        [
-                          ['A', 'Sıfır / Kusursuz'],
-                          ['B', 'Çok İyi'],
-                          ['C', 'Outlet / Kozmetik'],
-                          ['D', 'Yetkili Onaylı'],
-                          ['E', 'Arızalı / Hurda'],
-                        ] as const
-                      ).map(([g, desc]) => (
-                        <button
-                          key={g}
-                          type="button"
-                          onClick={() => setGrade(g)}
-                          style={{
-                            padding: '10px 8px',
-                            borderRadius: 8,
-                            border: grade === g ? '2px solid #1d4ed8' : '1px solid #d0d5dd',
-                            background: grade === g ? '#eff6ff' : '#ffffff',
-                            color: grade === g ? '#1d4ed8' : '#344054',
-                            cursor: 'pointer',
-                            textAlign: 'center',
-                          }}
-                        >
-                          <div style={{ fontSize: 18, fontWeight: 800 }}>{g}</div>
-                          <div style={{ fontSize: 11 }}>{desc}</div>
-                        </button>
-                      ))}
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 12, fontSize: 13 }}>
+                    <div>
+                      <div style={{ fontSize: 11, color: '#667085' }}>Ürün Adı</div>
+                      <strong>{activeUnit.variant.product.name}</strong>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 11, color: '#667085' }}>SKU / Barkod</div>
+                      <strong>{activeUnit.barcodeCode ?? activeUnit.variant.barcodes[0]?.code ?? activeUnit.variant.sku}</strong>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 11, color: '#667085' }}>Muayeneyi Yapan KK Personeli</div>
+                      <strong>{me.fullName}</strong>
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button type="button" className="btn" onClick={() => setStep(2)}>
-                      Geri
-                    </button>
-                    <button type="button" className="btn primary" disabled={busy} onClick={handleCompleteQc}>
-                      Muayeneyi Tamamla
+
+                  {/* 1. Kutu İncelemesi */}
+                  <div style={{ border: '1px solid #eaecf0', borderRadius: 10, padding: 12 }}>
+                    <div
+                      onClick={() => setOpenStep(1)}
+                      style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }}
+                    >
+                      <strong>1. Kutu İncelemesi</strong>
+                      <span className="badge">
+                        {boxCondition === 'NONE'
+                          ? 'Bekliyor'
+                          : boxCondition === 'MINT'
+                            ? 'Sıfır Kutu'
+                            : boxCondition === 'DAMAGED'
+                              ? 'Hasarlı Kutu'
+                              : 'Kutusuz'}
+                      </span>
+                    </div>
+                    {openStep === 1 && (
+                      <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className={`btn ${boxCondition === 'MINT' ? 'primary' : ''}`}
+                          onClick={() => {
+                            setBoxCondition('MINT');
+                            setOpenStep(2);
+                          }}
+                        >
+                          Sıfır Kutu
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn ${boxCondition === 'DAMAGED' ? 'primary' : ''}`}
+                          onClick={() => {
+                            setBoxCondition('DAMAGED');
+                            setOpenStep(2);
+                          }}
+                        >
+                          Hasarlı Kutu
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn ${boxCondition === 'NO_BOX' ? 'primary' : ''}`}
+                          onClick={() => {
+                            setBoxCondition('NO_BOX');
+                            setOpenStep(2);
+                          }}
+                        >
+                          Kutusuz
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 2. Ürün İçeriği & Parça İncelemesi */}
+                  <div style={{ border: '1px solid #eaecf0', borderRadius: 10, padding: 12 }}>
+                    <div
+                      onClick={() => setOpenStep(2)}
+                      style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }}
+                    >
+                      <strong>2. Ürün İçeriği &amp; Parça İncelemesi</strong>
+                      <span className="badge">
+                        {partsCondition === 'NONE'
+                          ? 'Bekliyor'
+                          : partsCondition === 'COMPLETE'
+                            ? 'Tüm Parçalar Tam / Sağlam'
+                            : 'Eksik / Kırık Parça'}
+                      </span>
+                    </div>
+                    {openStep === 2 && (
+                      <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className={`btn ${partsCondition === 'COMPLETE' ? 'primary' : ''}`}
+                          onClick={() => {
+                            setPartsCondition('COMPLETE');
+                            setOpenStep(3);
+                          }}
+                        >
+                          Tüm Parçalar Tam / Sağlam
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn ${partsCondition === 'DEFECTIVE' ? 'danger' : ''}`}
+                          onClick={() => {
+                            setPartsCondition('DEFECTIVE');
+                            setOpenStep(3);
+                          }}
+                        >
+                          Eksik veya Kırık Parça Var
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 3. Fonksiyon Testi & Kalite Derecesi */}
+                  <div style={{ border: '1px solid #eaecf0', borderRadius: 10, padding: 12 }}>
+                    <div
+                      onClick={() => setOpenStep(3)}
+                      style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }}
+                    >
+                      <strong>3. Fonksiyon Testi &amp; Kalite Derecesi</strong>
+                      <span className="badge">Önerilen Derece: {grade}</span>
+                    </div>
+                    {openStep === 3 && (
+                      <div style={{ display: 'grid', gap: 10, marginTop: 10 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span>Ürün elektrik alıyor ve açılıyor mu?</span>
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <button
+                              type="button"
+                              className={`btn ${powerOn === 'YES' ? 'primary' : ''}`}
+                              onClick={() => setPowerOn('YES')}
+                            >
+                              Evet
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn ${powerOn === 'NO' ? 'danger' : ''}`}
+                              onClick={() => setPowerOn('NO')}
+                            >
+                              Hayır (E1)
+                            </button>
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span>Ürün ana işlevini yerine getiriyor mu?</span>
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <button
+                              type="button"
+                              className={`btn ${mainFunction === 'YES' ? 'primary' : ''}`}
+                              onClick={() => setMainFunction('YES')}
+                            >
+                              Evet
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn ${mainFunction === 'NO' ? 'danger' : ''}`}
+                              onClick={() => setMainFunction('NO')}
+                            >
+                              Hayır (E)
+                            </button>
+                          </div>
+                        </div>
+
+                        <div
+                          style={{
+                            padding: '8px 12px',
+                            borderRadius: 8,
+                            background: '#ecfdf3',
+                            border: '1px solid #abefc6',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            fontWeight: 700,
+                            color: '#067647',
+                          }}
+                        >
+                          <span>Hesaplanan Kalite Derecesi:</span>
+                          <span>{grade}</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Alt alan: Kalite Derecesi, QC Yorumu, Garanti Numarası */}
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                    <div>
+                      <label style={{ fontSize: 12, fontWeight: 600 }}>Kalite Derecesi *</label>
+                      <select
+                        value={grade}
+                        onChange={(e) => setGrade(e.target.value as 'A' | 'B' | 'C' | 'D' | 'E' | 'E1')}
+                      >
+                        <option value="A">A — Sıfır kutu, her şey sıfır</option>
+                        <option value="B">B — Çok İyi</option>
+                        <option value="C">C — Outlet / Kozmetik kusurlu</option>
+                        <option value="D">D — Eksik parça / Yetkili onaylı</option>
+                        <option value="E">E — Arızalı / Hurda</option>
+                        <option value="E1">E1 — Elektrik almıyor</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label style={{ fontSize: 12, fontWeight: 600 }}>
+                        QC Yorumu * (En fazla 30 kelime — {wordCount}/30)
+                      </label>
+                      <input
+                        placeholder="Kozmetik, kutu, aksesuar veya arıza/servis gözlemi..."
+                        value={notes}
+                        onChange={(e) => setNotes(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 12, alignItems: 'end' }}>
+                    <div>
+                      <label style={{ fontSize: 12, fontWeight: 600 }}>Garanti Numarası (Opsiyonel)</label>
+                      <input
+                        placeholder="Varsa garanti numarasını girin..."
+                        value={warrantyNumber}
+                        onChange={(e) => setWarrantyNumber(e.target.value)}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={busy || wordCount > 30}
+                      onClick={handleCompleteQc}
+                    >
+                      QC Tamamla &amp; Derece {grade} Kaydet
                     </button>
                   </div>
                 </div>
@@ -693,7 +925,24 @@ export function App() {
               <tbody>
                 {myReleaseQueue.map((u) => {
                   const checked = selectedReleaseIds.includes(u.id);
-                  return (
+                  // Auto-calculate recommended grade from 3-step answers
+  useEffect(() => {
+    if (powerOn === 'NO') {
+      setGrade('E1');
+    } else if (mainFunction === 'NO') {
+      setGrade('E');
+    } else if (partsCondition === 'DEFECTIVE') {
+      setGrade('D');
+    } else if (boxCondition === 'DAMAGED' || boxCondition === 'NO_BOX') {
+      setGrade('C');
+    } else if (boxCondition === 'MINT' && partsCondition === 'COMPLETE' && powerOn === 'YES' && mainFunction === 'YES') {
+      setGrade('A');
+    }
+  }, [boxCondition, partsCondition, powerOn, mainFunction]);
+
+  const wordCount = notes.trim() ? notes.trim().split(/\s+/).length : 0;
+
+  return (
                     <tr key={u.id}>
                       <td>
                         <input
