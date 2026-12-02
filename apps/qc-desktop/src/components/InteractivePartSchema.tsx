@@ -115,6 +115,16 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
   });
 
   const schema = schemaQ.data;
+  const resolvedImgUrl = schema ? resolveMediaUrl(schema.baseImageUrl) : '';
+
+  useEffect(() => {
+    setImgLoaded(false);
+    setImgError(false);
+    const el = imgRef.current;
+    if (el && el.complete && el.naturalWidth > 0) {
+      setImgLoaded(true);
+    }
+  }, [resolvedImgUrl]);
 
   const handleGenerateAi = async (forceNewVersion = false) => {
     setGeneratingAi(true);
@@ -239,17 +249,6 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
       </div>
     );
   }
-
-  const resolvedImgUrl = schema ? resolveMediaUrl(schema.baseImageUrl) : '';
-
-  useEffect(() => {
-    setImgLoaded(false);
-    setImgError(false);
-    const el = imgRef.current;
-    if (el && el.complete && el.naturalWidth > 0) {
-      setImgLoaded(true);
-    }
-  }, [resolvedImgUrl]);
 
   return (
     <div style={{ marginBottom: 14, padding: '12px 14px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--surface-subtle)' }}>
