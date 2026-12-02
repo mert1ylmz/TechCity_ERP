@@ -5668,4 +5668,30 @@ Sadece geçerli JSON döndür:
       return { usedCount: validItems.length };
     });
   }
+
+  /**
+   * Giriş yapan KK personelinin kendi ortalama muayene süresini genel KK personel ortalamasıyla karşılaştırır.
+   * Diğer personellere ait hiçbir kişisel bilgi döndürmez.
+   */
+  async getMyQcBenchmark(userId: string) {
+    const [myAgg, teamAgg] = await Promise.all([
+      this.prisma.qcInspection.aggregate({
+        where: { inspectorId: userId, completedAt: { not: null }, durationSeconds: { not: null } },
+        _avg: { durationSeconds: true },
+        _count: { _all: true },
+      }),
+      this.prisma.qcInspection.aggregate({
+        where: { completedAt: { not: null }, durationSeconds: { not: null } },
+        _avg: { durationSeconds: true },
+        _count: { _all: true },
+      }),
+    ]);
+
+    return {
+      myAvgSeconds: Math.round(myAgg._avg.durationSeconds ?? 0),
+      myCompletedCount: myAgg._count._all,
+      teamAvgSeconds: Math.round(teamAgg._avg.durationSeconds ?? 0),
+      teamCompletedCount: teamAgg._count._all,
+    };
+  }
 }

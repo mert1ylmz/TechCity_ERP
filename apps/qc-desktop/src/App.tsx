@@ -35,6 +35,20 @@ interface QueueUnit {
 
 type TabKey = 'handover' | 'inspect' | 'release';
 
+interface QcBenchmark {
+  myAvgSeconds: number;
+  myCompletedCount: number;
+  teamAvgSeconds: number;
+  teamCompletedCount: number;
+}
+
+function formatDuration(sec: number): string {
+  if (!sec || sec <= 0) return '—';
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m > 0 ? `${m} dk ${s} sn` : `${s} sn`;
+}
+
 export function App() {
   const [me, setMe] = useState<AuthMe | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -45,6 +59,7 @@ export function App() {
 
   const [transfers, setTransfers] = useState<TransferRow[]>([]);
   const [queue, setQueue] = useState<QueueUnit[]>([]);
+  const [benchmark, setBenchmark] = useState<QcBenchmark | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -62,12 +77,14 @@ export function App() {
 
   const loadData = async () => {
     try {
-      const [trRes, qRes] = await Promise.all([
+      const [trRes, qRes, bmRes] = await Promise.all([
         api<TransferRow[]>('/qc/transfers'),
         api<QueueUnit[]>('/qc/queue'),
+        api<QcBenchmark>('/qc/my-benchmark').catch(() => null),
       ]);
       setTransfers(trRes);
       setQueue(qRes);
+      if (bmRes) setBenchmark(bmRes);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Veriler yüklenemedi');
     }
@@ -287,6 +304,57 @@ export function App() {
       <div className="container">
         {notice && <div className="banner-ok">{notice}</div>}
         {error && <div className="banner-err">{error}</div>}
+
+        {benchmark && (
+          <div
+            className="card"
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+              gap: 12,
+              padding: '12px 16px',
+              marginBottom: 14,
+            }}
+          >
+            <div>
+              <div style={{ fontSize: 11.5, color: '#667085', fontWeight: 600 }}>Kendi Ortalaman</div>
+              <div style={{ fontSize: 16, fontWeight: 700, color: '#101828', marginTop: 2 }}>
+                {formatDuration(benchmark.myAvgSeconds)}{' '}
+                <span style={{ fontSize: 12, fontWeight: 500, color: '#667085' }}>
+                  ({benchmark.myCompletedCount} ürün)
+                </span>
+              </div>
+            </div>
+            <div>
+              <div style={{ fontSize: 11.5, color: '#667085', fontWeight: 600 }}>KK Personel Ortalaması</div>
+              <div style={{ fontSize: 16, fontWeight: 700, color: '#101828', marginTop: 2 }}>
+                {formatDuration(benchmark.teamAvgSeconds)}
+              </div>
+            </div>
+            <div>
+              <div style={{ fontSize: 11.5, color: '#667085', fontWeight: 600 }}>Karşılaştırma</div>
+              <div
+                style={{
+                  fontSize: 14,
+                  fontWeight: 700,
+                  marginTop: 4,
+                  color:
+                    benchmark.myAvgSeconds > 0 && benchmark.teamAvgSeconds > 0
+                      ? benchmark.myAvgSeconds <= benchmark.teamAvgSeconds
+                        ? '#067647'
+                        : '#b42318'
+                      : '#475467',
+                }}
+              >
+                {benchmark.myAvgSeconds > 0 && benchmark.teamAvgSeconds > 0
+                  ? benchmark.myAvgSeconds <= benchmark.teamAvgSeconds
+                    ? `Ortalamadan %${Math.round(((benchmark.teamAvgSeconds - benchmark.myAvgSeconds) / benchmark.teamAvgSeconds) * 100)} daha hızlı`
+                    : `Ortalamadan %${Math.round(((benchmark.myAvgSeconds - benchmark.teamAvgSeconds) / benchmark.teamAvgSeconds) * 100)} daha yavaş`
+                  : 'Karşılaştırma için veri bekleniyor'}
+              </div>
+            </div>
+          </div>
+        )}
 
         <div className="tabs">
           <button

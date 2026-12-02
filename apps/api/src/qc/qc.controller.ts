@@ -383,6 +383,12 @@ export class QcController {
   }
 
   @RequirePermissions('qc.read')
+  @Get('my-benchmark')
+  getMyBenchmark(@CurrentUser() user: AuthUser) {
+    return this.svc.getMyQcBenchmark(user.id);
+  }
+
+  @RequirePermissions('qc.read')
   @Get('units/:identifier/card')
   getUnitQcCard(@Param('identifier') identifier: string) {
     return this.svc.getUnitQcCard(identifier);
