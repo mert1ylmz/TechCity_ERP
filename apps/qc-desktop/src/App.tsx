@@ -167,14 +167,15 @@ export function App() {
     setError(null);
     setNotice(null);
     try {
-      const res = await api<{ unit: QueueUnit }>('/qc/scan', {
+      const res = await api<QueueUnit | { unit: QueueUnit }>('/qc/scan', {
         method: 'POST',
         body: JSON.stringify({ erpSerial: code }),
       });
-      setActiveUnit(res.unit);
+      const scannedUnit = 'unit' in res && res.unit ? res.unit : (res as QueueUnit);
+      setActiveUnit(scannedUnit);
       setStep(2);
-      setNotes(res.unit.qcNotes ?? '');
-      setWarrantyNumber(res.unit.warrantyNumber ?? '');
+      setNotes(scannedUnit.qcNotes ?? '');
+      setWarrantyNumber(scannedUnit.warrantyNumber ?? '');
       setScanInput('');
       await loadData();
     } catch (err) {
