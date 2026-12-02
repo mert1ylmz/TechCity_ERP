@@ -88,7 +88,7 @@ export class QcController {
     return this.svc.createTransfer(user, ctx, dto);
   }
 
-  @RequirePermissions('qc.manage')
+  @RequirePermissions('qc.write')
   @Post('transfers/:id/accept')
   acceptTransfer(
     @CurrentUser() user: AuthUser,
@@ -446,7 +446,7 @@ export class QcController {
     return this.svc.listReleases();
   }
 
-  @RequirePermissions('qc.manage')
+  @RequirePermissions('qc.write')
   @Post('releases')
   createRelease(
     @CurrentUser() user: AuthUser,
