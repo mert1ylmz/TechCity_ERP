@@ -1,8 +1,9 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { LocationType, QcGrade, UnitStatus } from '@prisma/client';
+import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { LocationType, MarketplaceListingStatus, QcGrade, UnitStatus } from '@prisma/client';
 import { AuditContext, AuditService } from '../../audit/audit.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterRegistryService } from '../core/adapter-registry.service';
+import { MarketplaceEventsService } from '../events/marketplace-events.service';
 import { MarketplacePricingService } from './marketplace-pricing.service';
 
 export interface ComputedListingStock {
@@ -20,6 +21,7 @@ export class MarketplaceStockService {
     private readonly registry: AdapterRegistryService,
     private readonly pricing: MarketplacePricingService,
     private readonly audit: AuditService,
+    @Optional() private readonly events?: MarketplaceEventsService,
   ) {}
 
   async computeListingStock(listingId: string): Promise<ComputedListingStock> {
@@ -38,7 +40,7 @@ export class MarketplaceStockService {
     const allowedGrades: QcGrade[] =
       listing.allowedGrades.length > 0 ? listing.allowedGrades : ['A', 'B'];
 
-    const poolQty = await this.prisma.unit.count({
+    const physicalPoolQty = await this.prisma.unit.count({
       where: {
         status: UnitStatus.SELLABLE,
         qcGrade: { in: allowedGrades },
@@ -48,6 +50,19 @@ export class MarketplaceStockService {
           : { variantId: listing.variantId ?? '__none__' }),
       },
     });
+
+    let dummyQty = 0;
+    if (listing.equivalenceGroupId) {
+      const agg = await this.prisma.variant.aggregate({
+        where: { equivalenceGroupId: listing.equivalenceGroupId, dummyStockBalance: { lt: 0 } },
+        _sum: { dummyStockBalance: true },
+      });
+      dummyQty = Math.abs(agg._sum.dummyStockBalance ?? 0);
+    } else if (listing.variant?.dummyStockBalance && listing.variant.dummyStockBalance < 0) {
+      dummyQty = Math.abs(listing.variant.dummyStockBalance);
+    }
+
+    const poolQty = physicalPoolQty + dummyQty;
 
     if (listing.account.isKillSwitchOn || !listing.account.isActive) {
       return {
@@ -133,23 +148,45 @@ export class MarketplaceStockService {
       throw new BadRequestException('Stok batch gönderimi başarısız oldu; API loglarını inceleyin.');
     }
 
+    const autoClosed = stock.publishableQty === 0;
     await this.prisma.marketplaceListing.update({
       where: { id: listing.id },
       data: {
         lastSyncedStock: stock.publishableQty,
         lastSyncedAt: new Date(),
         lastError: stock.blockedReason ?? null,
+        ...(autoClosed
+          ? {
+              listingStatus: MarketplaceListingStatus.PAUSED,
+              isEnabled: false,
+            }
+          : {}),
       },
     });
 
     await this.audit.log(auditCtx, 'MARKETPLACE_STOCK_SYNC', 'MarketplaceListing', listing.id, undefined, {
       poolQty: stock.poolQty,
       publishableQty: stock.publishableQty,
+      autoClosed,
+      ...(autoClosed ? { reason: 'AUTO_CLOSED_OUT_OF_STOCK' } : {}),
       stockVersion: updatedVersion.stockVersion,
       syncJobId: res.syncJobId,
     });
 
-    return { ...stock, stockVersion: updatedVersion.stockVersion, batchResult: res };
+    if (autoClosed) {
+      this.events?.emit({
+        type: 'AUTO_CLOSED_OUT_OF_STOCK',
+        channel: listing.account.channel,
+        accountId: listing.accountId,
+        storeName: listing.account.storeName,
+        listingId: listing.id,
+        remainingStock: 0,
+        title: 'Stok 0 — Satışa Kapatıldı',
+        message: `${sku} ürününde satılabilir stok 0'a düştüğü için ${listing.account.storeName} (${listing.account.channel}) kanalında satışa kapatıldı ve listeden kaldırıldı.`,
+      });
+    }
+
+    return { ...stock, autoClosed, stockVersion: updatedVersion.stockVersion, batchResult: res };
   }
 
   /** Bir varyant veya eşdeğerlik grubundaki stok değiştiğinde tüm aktif listelemeleri günceller. */

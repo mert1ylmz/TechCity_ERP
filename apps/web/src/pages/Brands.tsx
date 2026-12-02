@@ -1,7 +1,8 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import type { Me } from '../App';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 import type { Brand } from '../types';
 
 interface BrandFormState {
@@ -33,11 +34,21 @@ const emptyForm = (): BrandFormState => ({
 
 export function Brands({ me }: { me: Me }) {
   const qc = useQueryClient();
+  const { confirm } = useUiFeedback();
   const canWrite = me.permissions.includes('catalog.write');
   const [search, setSearch] = useState('');
   const [modal, setModal] = useState<BrandFormState | null>(null);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
+
+  useEffect(() => {
+    if (!modal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setModal(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [modal]);
 
   const q = useQuery({
     queryKey: ['brands'],
@@ -155,6 +166,11 @@ export function Brands({ me }: { me: Me }) {
             onChange={(e) => setSearch(e.target.value)}
             style={{ width: 320, maxWidth: '100%' }}
           />
+          {search.trim() && (
+            <button type="button" className="sm" onClick={() => setSearch('')}>
+              Temizle
+            </button>
+          )}
           <span className="muted" style={{ fontSize: 13 }}>
             Toplam <strong>{brands.length}</strong> marka
           </span>
@@ -162,6 +178,7 @@ export function Brands({ me }: { me: Me }) {
       </div>
 
       <div className="card flush">
+        <div className="table-scroll">
         <table>
           <thead>
             <tr>
@@ -254,8 +271,13 @@ export function Brands({ me }: { me: Me }) {
                           type="button"
                           className="sm"
                           disabled={applyMut.isPending}
-                          onClick={() => {
-                            if (confirm(`"${b.name}" marka varsayılanları mevcut ${b._count?.products} ürüne uygulansın mı?`)) {
+                          onClick={async () => {
+                            const ok = await confirm({
+                              title: 'Marka Varsayılanlarını Uygula',
+                              message: `"${b.name}" marka varsayılanları mevcut ${b._count?.products} ürüne uygulansın mı?`,
+                              confirmLabel: 'Uygula',
+                            });
+                            if (ok) {
                               applyMut.mutate(b);
                             }
                           }}
@@ -284,6 +306,7 @@ export function Brands({ me }: { me: Me }) {
             )}
           </tbody>
         </table>
+        </div>
       </div>
 
       {modal && (

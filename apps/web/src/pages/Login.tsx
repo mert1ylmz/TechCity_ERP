@@ -5,6 +5,7 @@ import { DEMO_ACCOUNTS, DEMO_PASSWORD } from '../demo-accounts';
 export function Login({ onDone }: { onDone: () => void }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -62,7 +63,32 @@ export function Login({ onDone }: { onDone: () => void }) {
           </div>
           <div className="field">
             <label htmlFor="pw">Parola</label>
-            <input id="pw" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+            <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+              <input
+                id="pw"
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+                style={{ paddingRight: 64 }}
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((v) => !v)}
+                style={{
+                  position: 'absolute',
+                  right: 6,
+                  padding: '3px 8px',
+                  fontSize: 11.5,
+                  borderRadius: 6,
+                  border: '1px solid var(--border)',
+                  background: 'var(--surface-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                {showPassword ? 'Gizle' : 'Göster'}
+              </button>
+            </div>
           </div>
           <button className="primary" disabled={busy} style={{ width: '100%', padding: '9px 14px' }}>
             {busy ? 'Doğrulanıyor…' : 'Oturum Aç'}

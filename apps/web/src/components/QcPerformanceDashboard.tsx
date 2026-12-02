@@ -139,6 +139,24 @@ export function QcPerformanceDashboard({
     refetchInterval: 30_000,
   });
 
+  const returnsAnalysisQ = useQuery({
+    queryKey: ['qc-returns-analysis'],
+    queryFn: () =>
+      api<
+        {
+          unitId: string;
+          erpSerial: string;
+          productName: string;
+          status: string;
+          qcGrade: string | null;
+          inspectorName: string;
+          returnReason: string;
+          blameType: 'CUSTOMER_PREFERENCE' | 'QC_OVERSIGHT' | 'OTHER';
+          returnedAt: string;
+        }[]
+      >('/qc/returns-analysis'),
+  });
+
   const saveTargetMut = useMutation({
     mutationFn: ({ catId, minutes }: { catId: string; minutes: number | null }) =>
       api(`/qc/analytics/category-targets/${catId}`, {
@@ -190,22 +208,34 @@ export function QcPerformanceDashboard({
   };
 
   return (
-    <div style={{ display: 'grid', gap: 16 }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 16, minWidth: 0, width: '100%' }}>
       {/* Üst Filtre Çubuğu */}
-      <div className="card" style={{ padding: '12px 16px' }}>
+      <div className="card" style={{ padding: '12px 16px', marginBottom: 0 }}>
         <div className="toolbar" style={{ marginBottom: 0, flexWrap: 'wrap', gap: 8 }}>
-          <select value={days} onChange={(e) => setDays(e.target.value)} aria-label="Tarih Dönemi">
-            <option value="7">Son 7 Gün</option>
-            <option value="30">Son 30 Gün</option>
-            <option value="90">Son 90 Gün</option>
-            <option value="0">Tüm Zamanlar</option>
-          </select>
+          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+            {[
+              { val: '1', label: 'Bugün' },
+              { val: '7', label: '7 Gün' },
+              { val: '30', label: '30 Gün' },
+              { val: '90', label: '90 Gün' },
+              { val: '0', label: 'Tümü' },
+            ].map((p) => (
+              <button
+                key={p.val}
+                type="button"
+                className={days === p.val ? 'sm primary' : 'sm'}
+                onClick={() => setDays(p.val)}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
 
           <select
             value={categoryId}
             onChange={(e) => setCategoryId(e.target.value)}
             aria-label="Kategori Filtresi"
-            style={{ minWidth: 220 }}
+            style={{ flex: '1 1 200px', minWidth: 0, maxWidth: 300 }}
           >
             <option value="">Tüm Kategoriler</option>
             {(data?.filterOptions.categories ?? []).map((c) => (
@@ -220,7 +250,7 @@ export function QcPerformanceDashboard({
             value={inspectorId}
             onChange={(e) => setInspectorId(e.target.value)}
             aria-label="Personel Filtresi"
-            style={{ minWidth: 180 }}
+            style={{ flex: '1 1 160px', minWidth: 0, maxWidth: 240 }}
           >
             <option value="">Tüm KK Personeli</option>
             {(data?.filterOptions.inspectors ?? []).map((u) => (
@@ -261,7 +291,7 @@ export function QcPerformanceDashboard({
         <div className="stat-box">
           <div className="stat-label">Şu An Eldeki Cihazlar</div>
           <div className="stat-value">{data?.summary.inProgressCount ?? 0}</div>
-          <div className="muted" style={{ fontSize: 12 }}>QC_IN_PROGRESS aşamasında</div>
+          <div className="muted" style={{ fontSize: 12 }}>Muayene aşamasında</div>
         </div>
         <div
           className="stat-box"
@@ -496,9 +526,72 @@ export function QcPerformanceDashboard({
         );
       })()}
 
+      {/* Personel vs Kategori Ortalaması Karşılaştırma Grafiği */}
+      {(() => {
+        const cats = data?.categories ?? [];
+        const selectedCat = cats.find((c) => c.categoryId === categoryId) ?? cats[0] ?? null;
+        const staffRows = (data?.staff ?? [])
+          .filter((st) => !inspectorId || st.inspectorId === inspectorId)
+          .map((st) => {
+            const catMatch = selectedCat ? st.byCategory.find((b) => b.categoryId === selectedCat.categoryId) : null;
+            const staffAvg = catMatch ? catMatch.avgDurationSeconds : st.avgDurationSeconds;
+            const count = catMatch ? catMatch.completedCount : st.completedCount;
+            return { id: st.inspectorId, name: st.inspectorName, avg: staffAvg, count };
+          })
+          .filter((r) => r.count > 0);
+        const refAvg = selectedCat ? selectedCat.avgDurationSeconds : (data?.summary.overallAvgDurationSeconds ?? 0);
+        const maxVal = Math.max(refAvg, ...staffRows.map((r) => r.avg), 1);
+        if (staffRows.length === 0) return null;
+        return (
+          <div className="card" style={{ padding: '14px 18px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 15 }}>📊 Personel vs Kategori Süre Ortalaması</h2>
+                <div className="muted" style={{ fontSize: 12 }}>
+                  Referans ({selectedCat ? selectedCat.categoryName : 'Genel'} Ortalaması):{' '}
+                  <strong>{formatDuration(refAvg)}</strong>
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 6, fontSize: 11.5 }}>
+                <span className="badge ACTIVE">● Ortalamanın Altında (Hızlı)</span>
+                <span className="badge" style={{ background: '#fee2e2', color: '#991b1b' }}>● Ortalamanın Üstünde (Yavaş)</span>
+              </div>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {staffRows.map((r) => {
+                const isFaster = r.avg <= refAvg;
+                const diffPct = refAvg > 0 ? Math.round(((r.avg - refAvg) / refAvg) * 100) : 0;
+                const barW = Math.min(100, Math.max(6, Math.round((r.avg / maxVal) * 100)));
+                return (
+                  <div key={r.id} style={{ display: 'grid', gridTemplateColumns: 'minmax(100px, 145px) minmax(0, 1fr) minmax(90px, 115px)', alignItems: 'center', gap: 10 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {r.name} ({r.count})
+                    </div>
+                    <div style={{ background: '#f1f5f9', borderRadius: 6, height: 18, position: 'relative', overflow: 'hidden' }}>
+                      <div
+                        style={{
+                          width: `${barW}%`,
+                          height: '100%',
+                          background: isFaster ? '#16a34a' : '#dc2626',
+                          borderRadius: 6,
+                          transition: 'width 0.3s ease',
+                        }}
+                      />
+                    </div>
+                    <div className="mono" style={{ fontSize: 12, textAlign: 'right', color: isFaster ? '#15803d' : '#b91c1c', fontWeight: 700 }}>
+                      {formatDuration(r.avg)} ({diffPct > 0 ? `+${diffPct}%` : `${diffPct}%`})
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Bölüm 1: Anlık Elde Bekleyen / Geciken Ürünler */}
-      <div className="card flush">
-        <div className="card-header">
+      <div className="card flush" style={{ minWidth: 0 }}>
+        <div className="card-header" style={{ flexWrap: 'wrap' }}>
           <div>
             <h2>Anlık Denetim — Eldeki / Geciken Ürünler</h2>
             <div className="muted" style={{ fontSize: 12 }}>
@@ -509,7 +602,7 @@ export function QcPerformanceDashboard({
             <span className="badge danger">{data?.summary.overdueCount} Geciken Cihaz</span>
           )}
         </div>
-        <table>
+        <table className="qc-perf-table">
           <thead>
             <tr>
               <th>Durum</th>
@@ -604,15 +697,15 @@ export function QcPerformanceDashboard({
       </div>
 
       {/* Bölüm 2: Kategori Bazlı Yenileme Süreleri & Hedef Süre (SLA) */}
-      <div className="card flush">
+      <div className="card flush" style={{ minWidth: 0 }}>
         <div className="card-header" style={{ flexWrap: 'wrap', gap: 12 }}>
-          <div>
+          <div style={{ minWidth: 0, flex: '1 1 260px' }}>
             <h2>Kategori Bazlı Ortalama Yenileme Süreleri</h2>
             <div className="muted" style={{ fontSize: 12 }}>
               Her kategori için ortalama yenileme süresi (Teslim alma → Tamamlama) ve KK toplam çıkış süresi (Giriş fişi onayı → Tamamlama).
             </div>
           </div>
-          <form onSubmit={handleAssignNewTarget} style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <form onSubmit={handleAssignNewTarget} style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', maxWidth: '100%' }}>
             <select
               value={newTargetCategoryId}
               onChange={(e) => {
@@ -621,7 +714,7 @@ export function QcPerformanceDashboard({
                 const found = (data?.filterOptions.categories ?? []).find((c) => c.id === id);
                 setNewTargetMinutes(found?.qcTargetMinutes ? String(found.qcTargetMinutes) : '');
               }}
-              style={{ maxWidth: 230 }}
+              style={{ minWidth: 0, maxWidth: 220 }}
             >
               <option value="">Hedef atanacak kategori seç…</option>
               {(data?.filterOptions.categories ?? []).map((c) => (
@@ -637,7 +730,7 @@ export function QcPerformanceDashboard({
               placeholder="Hedef (dk)"
               value={newTargetMinutes}
               onChange={(e) => setNewTargetMinutes(e.target.value)}
-              style={{ width: 105 }}
+              style={{ width: 95 }}
             />
             <button
               type="submit"
@@ -648,16 +741,16 @@ export function QcPerformanceDashboard({
             </button>
           </form>
         </div>
-        <table>
+        <table className="qc-perf-table">
           <thead>
             <tr>
               <th>Kategori</th>
               <th>Tamamlanan</th>
-              <th style={{ minWidth: 190 }}>Ort. Yenileme Süresi</th>
-              <th>Medyan / Min–Max</th>
-              <th>KK Çıkış (Teslim→Bitiş)</th>
+              <th>Ort. Yenileme Süresi</th>
+              <th>Min–Max</th>
+              <th>KK Çıkış</th>
               <th>Eldeki / Geciken</th>
-              <th>Hedef Süre (dk SLA)</th>
+              <th>Hedef (dk SLA)</th>
             </tr>
           </thead>
           <tbody>
@@ -706,7 +799,7 @@ export function QcPerformanceDashboard({
                     </div>
                   </td>
                   <td style={{ fontSize: 12.5 }}>
-                    <div>Medyan: {formatDuration(c.medianDurationSeconds)}</div>
+                    {/* Medyan kaldırıldı */}
                     <div className="muted" style={{ fontSize: 11 }}>
                       {formatDuration(c.minDurationSeconds)} – {formatDuration(c.maxDurationSeconds)}
                     </div>
@@ -767,8 +860,8 @@ export function QcPerformanceDashboard({
       </div>
 
       {/* Bölüm 3: Personel Bazlı Ortalama Yenileme Süreleri & Kategori Kırılımı */}
-      <div className="card flush">
-        <div className="card-header">
+      <div className="card flush" style={{ minWidth: 0 }}>
+        <div className="card-header" style={{ flexWrap: 'wrap' }}>
           <div>
             <h2>Personel Bazlı Ortalama Yenileme Süreleri</h2>
             <div className="muted" style={{ fontSize: 12 }}>
@@ -776,14 +869,14 @@ export function QcPerformanceDashboard({
             </div>
           </div>
         </div>
-        <table>
+        <table className="qc-perf-table">
           <thead>
             <tr>
               <th>KK Personeli</th>
               <th>Tamamlanan</th>
               <th>Ort. Yenileme Süresi</th>
               <th>Genel Ort. Farkı</th>
-              <th>Medyan / Min–Max</th>
+              <th>Min–Max</th>
               <th>Eldeki / Geciken</th>
             </tr>
           </thead>
@@ -818,7 +911,7 @@ export function QcPerformanceDashboard({
                       </span>
                     </td>
                     <td style={{ fontSize: 12.5 }}>
-                      <div>Medyan: {formatDuration(st.medianDurationSeconds)}</div>
+                      {/* Medyan kaldırıldı */}
                       <div className="muted" style={{ fontSize: 11 }}>
                         {formatDuration(st.minDurationSeconds)} – {formatDuration(st.maxDurationSeconds)}
                       </div>
@@ -894,6 +987,96 @@ export function QcPerformanceDashboard({
             )}
           </tbody>
         </table>
+      </div>
+
+      {/* Bölüm 4: İade Gelen Ürünler & KK Personel Sorumluluk Analizi */}
+      <div className="card flush" style={{ minWidth: 0 }}>
+        <div className="card-header" style={{ flexWrap: 'wrap' }}>
+          <div>
+            <h2>↩️ İade Gelen Ürünler &amp; Personel Sorumluluk Analizi ({returnsAnalysisQ.data?.length ?? 0})</h2>
+            <span className="muted" style={{ fontSize: 12 }}>
+              İade edilen ürünün hangi KK personeli tarafından yenilendiğini ve iadenin müşteri kaynaklı mı yoksa satışta belirtilmeyen kusur (personel hatası) kaynaklı mı olduğunu takip edin.
+            </span>
+          </div>
+        </div>
+        <div className="table-scroll" style={{ maxHeight: 420, overflowY: 'auto' }}>
+          <table className="qc-perf-table">
+            <thead>
+              <tr>
+                <th>ERP Seri</th>
+                <th>Ürün</th>
+                <th>Yenileyen KK Personeli</th>
+                <th>Kalite</th>
+                <th>İade Nedeni / Not</th>
+                <th>Sorumluluk</th>
+                <th>Sınıflandır</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(returnsAnalysisQ.data ?? []).map((r) => (
+                <tr key={r.unitId}>
+                  <td className="mono"><strong>{r.erpSerial}</strong></td>
+                  <td>{r.productName}</td>
+                  <td><strong>{r.inspectorName}</strong></td>
+                  <td>{r.qcGrade ?? '—'}</td>
+                  <td style={{ fontSize: 12 }}>{r.returnReason}</td>
+                  <td>
+                    <span
+                      className={`badge ${
+                        r.blameType === 'QC_OVERSIGHT'
+                          ? 'DRAFT'
+                          : r.blameType === 'CUSTOMER_PREFERENCE'
+                            ? 'ACTIVE'
+                            : 'neutral'
+                      }`}
+                    >
+                      {r.blameType === 'QC_OVERSIGHT'
+                        ? '⚠️ Personel Hatası (Belirtilmeyen Kusur)'
+                        : r.blameType === 'CUSTOMER_PREFERENCE'
+                          ? '👤 Müşteri Beğenmedi'
+                          : 'Belirlenmedi'}
+                    </span>
+                  </td>
+                  <td>
+                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="sm"
+                        onClick={async () => {
+                          await api(`/qc/returns-analysis/${r.unitId}/classify`, {
+                            method: 'PATCH',
+                            body: JSON.stringify({ blameType: 'CUSTOMER_PREFERENCE' }),
+                          });
+                          qc.invalidateQueries({ queryKey: ['qc-returns-analysis'] });
+                        }}
+                      >
+                        Müşteri
+                      </button>
+                      <button
+                        type="button"
+                        className="sm danger"
+                        onClick={async () => {
+                          await api(`/qc/returns-analysis/${r.unitId}/classify`, {
+                            method: 'PATCH',
+                            body: JSON.stringify({ blameType: 'QC_OVERSIGHT' }),
+                          });
+                          qc.invalidateQueries({ queryKey: ['qc-returns-analysis'] });
+                        }}
+                      >
+                        Personel Hatası
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {(returnsAnalysisQ.data ?? []).length === 0 && (
+                <tr>
+                  <td colSpan={7} className="muted">Henüz iade kaydı bulunmuyor.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );

@@ -65,18 +65,11 @@ export class TrendyolAdapter
     const creds = await this.loadCredentials(accountId);
     const sid = encodeURIComponent(creds.supplierId);
 
-    let res = await this.requestJson<Record<string, unknown>>(
+    const res = await this.requestJson<Record<string, unknown>>(
       accountId,
       'GET',
-      `/integration/product/sellers/${sid}/products?page=0&size=1`,
+      `/integration/product/sellers/${sid}/products/approved?page=0&size=1`,
     );
-    if (!res.ok && res.status === 404) {
-      res = await this.requestJson<Record<string, unknown>>(
-        accountId,
-        'GET',
-        `/integration/product/sellers/${sid}/products/approved?page=0&size=1`,
-      );
-    }
 
     if (res.ok) {
       const total =
@@ -113,18 +106,11 @@ export class TrendyolAdapter
     const page = Math.max(0, params.page ?? 0);
     const size = Math.min(Math.max(params.size ?? 20, 1), 100);
 
-    let res = await this.requestJson<Record<string, unknown>>(
+    const res = await this.requestJson<Record<string, unknown>>(
       accountId,
       'GET',
-      `/integration/product/sellers/${sid}/products?page=${page}&size=${size}`,
+      `/integration/product/sellers/${sid}/products/approved?page=${page}&size=${size}`,
     );
-    if (!res.ok && res.status === 404) {
-      res = await this.requestJson<Record<string, unknown>>(
-        accountId,
-        'GET',
-        `/integration/product/sellers/${sid}/products/approved?page=${page}&size=${size}`,
-      );
-    }
 
     if (!res.ok) {
       throw new BadRequestException(

@@ -15,6 +15,7 @@ export interface PriceRuleConfig {
   fixedCargoCost?: number;
   extraMarkupPct?: number;
   manualOverridePrice?: number;
+  manualOverrideListPrice?: number;
   maxDropPercent?: number;
 }
 
@@ -33,7 +34,7 @@ export class MarketplacePricingService {
     private readonly prisma: PrismaService,
     private readonly registry: AdapterRegistryService,
     private readonly audit: AuditService,
-  ) {}
+  ) { }
 
   computeListingPrice(listing: {
     priceRuleJson?: Prisma.JsonValue | null;
@@ -64,7 +65,10 @@ export class MarketplacePricingService {
     }
 
     computedPrice = Number(Math.max(0, computedPrice).toFixed(2));
-    const rawListPrice = Number(listing.variant?.listPrice ?? 0) || computedPrice;
+    const rawListPrice =
+      (typeof rule.manualOverrideListPrice === 'number' && rule.manualOverrideListPrice > 0
+        ? rule.manualOverrideListPrice
+        : Number(listing.variant?.listPrice ?? 0)) || computedPrice;
     const listPrice = Number(Math.max(computedPrice, rawListPrice).toFixed(2));
 
     if (computedPrice <= 0) {

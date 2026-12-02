@@ -1,6 +1,6 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Post, Put, Query } from '@nestjs/common';
-import { MarketplaceChannel, MarketplaceInvoiceStatus } from '@prisma/client';
-import { AuditCtx, RequirePermissions } from '../auth/decorators';
+import { Body, Controller, Get, Optional, Param, ParseUUIDPipe, Patch, Post, Put, Query, Sse } from '@nestjs/common';
+import { MarketplaceChannel, MarketplaceInvoiceStatus, MarketplacePublishMode, QcGrade } from '@prisma/client';
+import { AuditCtx, AuthUser, CurrentUser, RequirePermissions } from '../auth/decorators';
 import { AuditContext } from '../audit/audit.service';
 import {
   CancelMarketplaceOrderDto,
@@ -31,6 +31,7 @@ import { MarketplaceInvoiceService } from './invoicing/marketplace-invoice.servi
 import { MarketplaceListingService } from './listings/marketplace-listing.service';
 import { MarketplacePublishService } from './listings/marketplace-publish.service';
 import { MarketplaceMappingService } from './mapping/marketplace-mapping.service';
+import { MarketplaceEventsService } from './events/marketplace-events.service';
 import { MarketplaceService } from './marketplace.service';
 import { MarketplaceOrderService } from './orders/marketplace-order.service';
 import { MarketplaceSchedulerService } from './queues/marketplace-scheduler.service';
@@ -51,6 +52,7 @@ export class MarketplaceController {
     private readonly returnsSvc: MarketplaceReturnService,
     private readonly invoicesSvc: MarketplaceInvoiceService,
     private readonly schedulerSvc: MarketplaceSchedulerService,
+    @Optional() private readonly eventsSvc?: MarketplaceEventsService,
   ) {}
 
   @RequirePermissions('marketplace.read')
@@ -73,8 +75,8 @@ export class MarketplaceController {
 
   @RequirePermissions('marketplace.manage')
   @Post('accounts')
-  createAccount(@Body() dto: CreateMarketplaceAccountDto, @AuditCtx() ctx: AuditContext) {
-    return this.svc.createAccount(dto, ctx);
+  createAccount(@Body() dto: CreateMarketplaceAccountDto, @AuditCtx() ctx: AuditContext, @CurrentUser() user: AuthUser) {
+    return this.svc.createAccount(dto, ctx, user);
   }
 
   @RequirePermissions('marketplace.manage')
@@ -83,8 +85,9 @@ export class MarketplaceController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateMarketplaceAccountDto,
     @AuditCtx() ctx: AuditContext,
+    @CurrentUser() user: AuthUser,
   ) {
-    return this.svc.updateAccount(id, dto, ctx);
+    return this.svc.updateAccount(id, dto, ctx, user);
   }
 
   @RequirePermissions('marketplace.manage')
@@ -154,8 +157,8 @@ export class MarketplaceController {
 
   @RequirePermissions('marketplace.manage')
   @Post('listings')
-  createListing(@Body() dto: CreateMarketplaceListingDto, @AuditCtx() ctx: AuditContext) {
-    return this.listings.createListing(dto, ctx);
+  createListing(@Body() dto: CreateMarketplaceListingDto, @AuditCtx() ctx: AuditContext, @CurrentUser() user: AuthUser) {
+    return this.listings.createListing(dto, ctx, user);
   }
 
   @RequirePermissions('marketplace.manage')
@@ -164,8 +167,9 @@ export class MarketplaceController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateMarketplaceListingDto,
     @AuditCtx() ctx: AuditContext,
+    @CurrentUser() user: AuthUser,
   ) {
-    return this.listings.updateListing(id, dto, ctx);
+    return this.listings.updateListing(id, dto, ctx, user);
   }
 
   @RequirePermissions('marketplace.manage')
@@ -418,5 +422,154 @@ export class MarketplaceController {
   @Get('logs')
   listLogs(@Query() query: ListMarketplaceLogsQueryDto) {
     return this.svc.listLogs(query);
+  }
+
+  // ── Pixa Tarzı Katalog Yönetimi, Düzenleme Çekmecesi & Canlı Olaylar ──
+  @RequirePermissions('marketplace.read')
+  @Get('catalog')
+  getPixaCatalog(
+    @Query('view') view?: string,
+    @Query('status') status?: string,
+    @Query('search') search?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ) {
+    return this.listings.getPixaCatalog({
+      view,
+      status,
+      search,
+      page: page ? Number(page) : undefined,
+      limit: limit ? Number(limit) : undefined,
+    });
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('catalog/bulk-transfer')
+  bulkTransferToCatalogs(
+    @Body()
+    body: {
+      variantIds: string[];
+      targetAccountIds: string[];
+      options?: {
+        copyAll?: boolean;
+        copyTitle?: boolean;
+        copyPrices?: boolean;
+        copyDescription?: boolean;
+        copyImages?: boolean;
+      };
+    },
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.listings.bulkTransferToCatalogs(body, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('catalog/bulk-publish')
+  bulkPublishListings(
+    @Body() body: { listingIds: string[]; softLaunchZeroStock?: boolean },
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.listings.bulkPublishListings(body, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('catalog/bulk-pause')
+  bulkPauseListings(@Body() body: { listingIds: string[] }, @AuditCtx() ctx: AuditContext) {
+    return this.listings.bulkPauseListings(body, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Patch('catalog/inline-price')
+  updateInlinePrice(
+    @Body() body: { variantId?: string; listingId?: string; listPrice?: number; salePrice?: number; syncNow?: boolean },
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.listings.updateInlinePrice(body, ctx);
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('listings/:id/payload')
+  getListingPayloadDetails(@Param('id', ParseUUIDPipe) id: string) {
+    return this.listings.getListingPayloadDetails(id);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Patch('listings/:id/payload')
+  updateListingPayload(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body()
+    body: {
+      title?: string;
+      shortDescription?: string;
+      description?: string;
+      images?: string[];
+      externalSku?: string;
+      externalBarcode?: string;
+      externalProductId?: string;
+      listPrice?: number;
+      salePrice?: number;
+      minAllowedPrice?: number | null;
+      safetyStock?: number;
+      allowedGrades?: QcGrade[];
+      publishMode?: MarketplacePublishMode;
+      autoSyncOnEdit?: boolean;
+    },
+    @AuditCtx() ctx: AuditContext,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.listings.updateListingPayload(id, body, ctx, user);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('listings/:id/sync-now')
+  syncListingNow(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: { syncStock?: boolean; syncPrice?: boolean; syncContent?: boolean },
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.listings.syncListingNow(id, body ?? {}, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Patch('catalog/general-product/:variantId')
+  updateGeneralProductContent(
+    @Param('variantId', ParseUUIDPipe) variantId: string,
+    @Body()
+    body: {
+      title?: string;
+      description?: string;
+      images?: string[];
+      listPrice?: number;
+      salePrice?: number;
+      syncActiveListings?: boolean;
+    },
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.listings.updateGeneralProductContent(variantId, body, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('catalog/dummy-stock')
+  setDummyStock(
+    @Body() body: { variantId: string; quantity: number },
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.listings.setDummyStock(body.variantId, body.quantity, user?.id, ctx);
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('events/recent')
+  getRecentEvents(@Query('limit') limit?: string) {
+    return this.eventsSvc?.getRecent(limit ? Number(limit) : 25) ?? [];
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Sse('events/stream')
+  streamEvents() {
+    if (!this.eventsSvc) {
+      throw new Error('Canlı olay servisi aktif değil.');
+    }
+    return this.eventsSvc.stream();
   }
 }

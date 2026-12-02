@@ -2,17 +2,210 @@ import { FormEvent, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import type { Me } from '../App';
+import { MarketplaceCatalogView } from '../components/MarketplaceCatalogView';
+import { ChannelEmblem } from '../components/MarketplaceEmblems';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 import {
   SendToMarketplaceModal,
   SendToMarketplaceVariantOption,
 } from '../components/SendToMarketplaceModal';
+
+const PIXA_NAVY = '#2c3856';
+
+const pixaTableWrapStyle: React.CSSProperties = {
+  background: '#ffffff',
+  borderRadius: 12,
+  border: '1px solid #eaecf0',
+  boxShadow: '0 1px 3px rgba(16, 24, 40, 0.05)',
+  overflow: 'hidden',
+};
+
+const pixaThStyle: React.CSSProperties = {
+  padding: '12px 14px',
+  fontSize: 12,
+  fontWeight: 600,
+  color: '#475467',
+  background: '#f9fafb',
+  borderBottom: '1px solid #eaecf0',
+  textAlign: 'left',
+};
+
+const pixaTdStyle: React.CSSProperties = {
+  padding: '14px',
+  borderBottom: '1px solid #f2f4f7',
+  verticalAlign: 'top',
+};
+
+const pixaNavyBtnStyle: React.CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 6,
+  padding: '7px 13px',
+  borderRadius: 8,
+  background: PIXA_NAVY,
+  color: '#ffffff',
+  border: `1px solid ${PIXA_NAVY}`,
+  fontWeight: 600,
+  fontSize: 12.5,
+  cursor: 'pointer',
+};
+
+const pixaOutlineBtnStyle: React.CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 6,
+  padding: '7px 12px',
+  borderRadius: 8,
+  background: '#ffffff',
+  color: '#344054',
+  border: '1px solid #d0d5dd',
+  fontWeight: 600,
+  fontSize: 12.5,
+  cursor: 'pointer',
+};
+
+function pixaPillStyle(tone: 'success' | 'warning' | 'danger' | 'neutral' | 'indigo'): React.CSSProperties {
+  const map = {
+    success: { bg: '#ecfdf3', fg: '#027a48' },
+    warning: { bg: '#fffaeb', fg: '#b54708' },
+    danger: { bg: '#fef3f2', fg: '#b42318' },
+    indigo: { bg: '#eef2ff', fg: '#3730a3' },
+    neutral: { bg: '#f2f4f7', fg: '#344054' },
+  }[tone];
+  return {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    padding: '3px 10px',
+    borderRadius: 999,
+    fontSize: 11.5,
+    fontWeight: 600,
+    background: map.bg,
+    color: map.fg,
+  };
+}
+
+function formatOrderStatus(order: { status: string; awaitingQcAllocation?: boolean; items?: Array<{ variant?: unknown | null }> }): {
+  label: string;
+  tone: 'success' | 'warning' | 'danger' | 'neutral' | 'indigo';
+} {
+  if (order.awaitingQcAllocation) {
+    return { label: 'Öncelikli KK Bekliyor', tone: 'warning' };
+  }
+  if (order.status === 'STOCK_SHORTAGE') {
+    const hasUnmatchedProduct = (order.items ?? []).some((it) => !it.variant);
+    if (hasUnmatchedProduct) {
+      return { label: 'Ürün Kartı Eşleşmedi', tone: 'warning' };
+    }
+    return { label: 'Stok Yetersiz', tone: 'danger' };
+  }
+  switch (order.status) {
+    case 'NEW':
+      return { label: 'Yeni Sipariş', tone: 'indigo' };
+    case 'RESERVED':
+      return { label: 'Stok Ayrıldı', tone: 'indigo' };
+    case 'PICKING':
+      return { label: 'Toplanıyor', tone: 'indigo' };
+    case 'PACKED':
+      return { label: 'Paketlendi', tone: 'success' };
+    case 'SHIPPED':
+      return { label: 'Kargolandı', tone: 'success' };
+    case 'CANCELLED':
+      return { label: 'İptal Edildi', tone: 'danger' };
+    default:
+      return { label: order.status, tone: 'neutral' };
+  }
+}
+
+function formatPackageStatus(status: string): string {
+  switch (status) {
+    case 'CREATED':
+      return 'Oluşturuldu';
+    case 'PICKED':
+      return 'Toplandı';
+    case 'PACKED':
+      return 'Paketlendi';
+    case 'SHIPPED':
+      return 'Kargolandı';
+    case 'CANCELLED':
+      return 'İptal Edildi';
+    default:
+      return status;
+  }
+}
+
+function formatReturnStatus(status: string): string {
+  switch (status) {
+    case 'OPEN':
+      return 'Açık';
+    case 'RECEIVED':
+      return 'Teslim Alındı';
+    case 'CLOSED':
+      return 'Kapandı';
+    case 'PENDING':
+      return 'Bekliyor';
+    case 'APPROVED':
+      return 'Onaylandı';
+    case 'REJECTED':
+      return 'Reddedildi';
+    default:
+      return status;
+  }
+}
+
+function formatReturnDecision(decision: string): string {
+  switch (decision) {
+    case 'PENDING':
+      return 'Karar Bekliyor';
+    case 'APPROVED':
+      return 'Onaylandı';
+    case 'REJECTED':
+      return 'Reddedildi';
+    default:
+      return decision;
+  }
+}
+
+function formatInvoiceStatus(status: string): string {
+  switch (status) {
+    case 'PENDING':
+      return 'Bekliyor';
+    case 'ISSUED':
+      return 'Kesildi';
+    case 'SENT':
+      return 'Gönderildi';
+    case 'FAILED':
+      return 'Hatalı';
+    default:
+      return status;
+  }
+}
+
+function formatJobStatus(status: string): string {
+  switch (status) {
+    case 'QUEUED':
+      return 'Sırada';
+    case 'SUBMITTED':
+      return 'Gönderildi';
+    case 'COMPLETED':
+      return 'Tamamlandı';
+    case 'PARTIAL':
+      return 'Kısmi Başarılı';
+    case 'FAILED':
+      return 'Hatalı';
+    case 'DLQ':
+      return 'Başarısız';
+    default:
+      return status;
+  }
+}
 
 type Channel = 'TRENDYOL' | 'HEPSIBURADA' | 'N11' | 'IDEFIX' | 'AMAZON';
 type TabKey = 'overview' | 'products' | 'orders' | 'returns' | 'settings';
 type ProductsSubTab = 'warehouse' | 'listings';
 type OrdersSubTab = 'list' | 'invoices' | 'profitability';
 type SettingsSubTab = 'accounts' | 'mappings' | 'advanced';
-type QcGrade = 'A' | 'B' | 'C' | 'D1' | 'D2' | 'D3';
+type QcGrade = 'A' | 'B' | 'C' | 'D' | 'D1' | 'D2' | 'D3';
 
 interface ProfitabilityRow {
   accountId: string;
@@ -34,6 +227,7 @@ interface PendingInvoiceOrderRow {
   externalOrderId: string;
   externalOrderNumber?: string | null;
   status: string;
+  awaitingQcAllocation?: boolean;
   totalAmount?: string | number | null;
   account: { id: string; channel: Channel; storeName: string };
   packages: Array<{ id: string; externalPackageId: string; status: string; trackingNumber?: string | null }>;
@@ -213,6 +407,7 @@ interface MarketplaceOrderRow {
   externalOrderId: string;
   externalOrderNumber?: string | null;
   status: string;
+  awaitingQcAllocation?: boolean;
   totalAmount?: string | number | null;
   orderedAt?: string | null;
   account: { id: string; channel: Channel; storeName: string };
@@ -312,14 +507,16 @@ interface ApiLogRow {
   createdAt: string;
 }
 
-const ALL_GRADES: QcGrade[] = ['A', 'B', 'C', 'D1', 'D2', 'D3'];
+const ALL_GRADES: QcGrade[] = ['A', 'B', 'C', 'D', 'D1', 'D2', 'D3'];
 
 export function MarketplacePanel({ me }: { me: Me }) {
   const qc = useQueryClient();
+  const { confirm } = useUiFeedback();
   const canManage = me.permissions.includes('marketplace.manage') || me.permissions.includes('user.manage');
+  const canApproveDGrade = me.permissions.includes('user.manage') || me.permissions.includes('qc.manage');
   const canFulfill = canManage || me.permissions.includes('marketplace.fulfill');
   const canDecideReturns = canManage || me.permissions.includes('marketplace.returns_decide');
-  const [tab, setTab] = useState<TabKey>('overview');
+  const [tab, setTab] = useState<TabKey>('products');
   const [productsSubTab, setProductsSubTab] = useState<ProductsSubTab>('warehouse');
   const [ordersSubTab, setOrdersSubTab] = useState<OrdersSubTab>('list');
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('accounts');
@@ -333,6 +530,8 @@ export function MarketplacePanel({ me }: { me: Me }) {
   const [listingAccountFilter, setListingAccountFilter] = useState('');
   const [orderSearch, setOrderSearch] = useState('');
   const [orderStatusFilter, setOrderStatusFilter] = useState('');
+  const [returnSearch, setReturnSearch] = useState('');
+  const [returnDecisionFilter, setReturnDecisionFilter] = useState('');
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
 
@@ -802,8 +1001,8 @@ export function MarketplacePanel({ me }: { me: Me }) {
       setErr('');
       setMsg(
         res.mode === 'PICKER_SWAP'
-          ? `Seri takası yapıldı (${res.swappedFromSerial} → ${res.erpSerial}) ve PICKED olarak işaretlendi.`
-          : `Cihaz (${res.erpSerial}) toplandı (PICKED).`,
+          ? `Seri takası yapıldı (${res.swappedFromSerial} → ${res.erpSerial}) ve toplandı olarak işaretlendi.`
+          : `Cihaz (${res.erpSerial}) toplandı.`,
       );
     },
     onError: (e: Error) => setErr(e.message),
@@ -815,7 +1014,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['mp-orders'] });
       setErr('');
-      setMsg('Paketleme (PACKED) tamamlandı.');
+      setMsg('Paketleme tamamlandı.');
     },
     onError: (e: Error) => setErr(e.message),
   });
@@ -829,7 +1028,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['mp-orders'] });
       setErr('');
-      setMsg('Sevkiyat tamamlandı (SOLD) ve StockMovement işlendi.');
+      setMsg('Sevkiyat tamamlandı ve stok hareketi işlendi.');
     },
     onError: (e: Error) => setErr(e.message),
   });
@@ -851,7 +1050,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['mp-jobs'] });
       setErr('');
-      setMsg('İş tekrar kuyruğa (QUEUED) alındı.');
+      setMsg('İş tekrar sıraya alındı.');
     },
     onError: (e: Error) => setErr(e.message),
   });
@@ -1054,7 +1253,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
       qc.invalidateQueries({ queryKey: ['mp-returns'] });
       setReturnSerialByItem((prev) => ({ ...prev, [vars.returnItemId]: '' }));
       setErr('');
-      setMsg('İade cihaz RETURN_QUARANTINE rafına kabul edildi; KK sürecine hazır.');
+      setMsg('İade cihaz karantina rafına kabul edildi; kalite kontrol sürecine hazır.');
     },
     onError: (e: Error) => setErr(e.message),
   });
@@ -1146,20 +1345,126 @@ export function MarketplacePanel({ me }: { me: Me }) {
 
   return (
     <>
-      <div className="page-header">
-        <div>
-          <h1>Pazaryeri Yönetimi</h1>
-          <p className="page-subtitle">
-            Depodaki satılabilir ürünlerinizi mağazalara açın; sipariş, kargo, fatura ve iadeleri tek yerden yönetin.
-          </p>
-        </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" onClick={() => setShowGuide((v) => !v)}>
-            {showGuide ? 'Rehberi Gizle' : 'ℹ️ Süreç Nasıl İşler?'}
-          </button>
+      <div style={{ display: 'flex', gap: 14, alignItems: 'flex-start' }}>
+        {/* Sol Pixa Navigasyon Menüsü */}
+        <aside
+          style={{
+            width: 190,
+            flexShrink: 0,
+            background: '#ffffff',
+            border: '1px solid #eaecf0',
+            borderRadius: 12,
+            padding: '14px 10px',
+            boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)',
+            position: 'sticky',
+            top: 12,
+            display: 'grid',
+            gap: 4,
+          }}
+        >
+          <div style={{ padding: '4px 10px 8px', fontSize: 11.5, fontWeight: 700, color: '#667085', letterSpacing: '0.03em', textTransform: 'uppercase' }}>
+            Pazaryeri
+          </div>
+
+          {[
+            {
+              key: 'products',
+              label: 'Katalog Yönetimi',
+              icon: '📦',
+              active: tab === 'products',
+              onClick: () => setTab('products'),
+              badge: null as number | null,
+              badgeDanger: false,
+            },
+            {
+              key: 'orders',
+              label: 'Siparişler',
+              icon: '🛒',
+              active: tab === 'orders' && ordersSubTab !== 'profitability',
+              onClick: () => {
+                setTab('orders');
+                if (ordersSubTab === 'profitability') setOrdersSubTab('list');
+              },
+              badge: dash && dash.orders.pendingFulfillment > 0 ? dash.orders.pendingFulfillment : null,
+              badgeDanger: false,
+            },
+            {
+              key: 'returns',
+              label: 'İadeler',
+              icon: '↩️',
+              active: tab === 'returns',
+              onClick: () => setTab('returns'),
+              badge: dash && dash.returns.pendingDecision > 0 ? dash.returns.pendingDecision : null,
+              badgeDanger: false,
+            },
+            {
+              key: 'reports',
+              label: 'Raporlar',
+              icon: '📊',
+              active: tab === 'orders' && ordersSubTab === 'profitability',
+              onClick: () => {
+                setTab('orders');
+                setOrdersSubTab('profitability');
+              },
+              badge: null as number | null,
+              badgeDanger: false,
+            },
+            {
+              key: 'settings',
+              label: 'Mağazalar & Ayarlar',
+              icon: '⚙️',
+              active: tab === 'settings',
+              onClick: () => setTab('settings'),
+              badge: alertJobCount > 0 ? alertJobCount : null,
+              badgeDanger: true,
+            },
+          ].map((nav) => (
+            <button
+              key={nav.key}
+              type="button"
+              onClick={nav.onClick}
+              style={{
+                width: '100%',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                padding: '9px 12px',
+                borderRadius: 8,
+                border: 'none',
+                background: nav.active ? '#eef2ff' : 'transparent',
+                color: nav.active ? '#3730a3' : '#344054',
+                fontWeight: nav.active ? 700 : 500,
+                fontSize: 13,
+                cursor: 'pointer',
+                textAlign: 'left',
+                transition: 'background 0.12s ease',
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <span>{nav.icon}</span>
+                <span>{nav.label}</span>
+              </span>
+              {nav.badge !== null && (
+                <span
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 700,
+                    padding: '1px 7px',
+                    borderRadius: 999,
+                    background: nav.badgeDanger ? '#fef3f2' : '#e0e7ff',
+                    color: nav.badgeDanger ? '#b42318' : '#3730a3',
+                  }}
+                >
+                  {nav.badge}
+                </span>
+              )}
+            </button>
+          ))}
+
           {canManage && tab === 'settings' && settingsSubTab === 'accounts' && (
             <button
-              className="primary"
+              type="button"
               onClick={() => {
                 setErr('');
                 setAccountModal({
@@ -1181,35 +1486,25 @@ export function MarketplacePanel({ me }: { me: Me }) {
                   defaultSafetyStock: '0',
                 });
               }}
+              style={{
+                marginTop: 8,
+                padding: '8px 12px',
+                borderRadius: 8,
+                border: '1px solid #2c3856',
+                background: '#2c3856',
+                color: '#ffffff',
+                fontWeight: 600,
+                fontSize: 12.5,
+                cursor: 'pointer',
+              }}
             >
               + Yeni Mağaza Bağla
             </button>
           )}
-          {canManage && tab === 'products' && productsSubTab === 'listings' && (accountsQ.data?.length ?? 0) > 0 && (
-            <button
-              className="primary"
-              onClick={() => {
-                setErr('');
-                setListingModal({
-                  accountId: accountsQ.data![0].id,
-                  targetType: 'variant',
-                  variantId: '',
-                  equivalenceGroupId: '',
-                  externalSku: '',
-                  externalBarcode: '',
-                  safetyStock: String(accountsQ.data![0].defaultSafetyStock ?? 0),
-                  minAllowedPrice: '',
-                  allowedGrades: ['A', 'B'],
-                  isEnabled: false,
-                });
-              }}
-            >
-              + Manuel Listeleme Ekle
-            </button>
-          )}
+
           {canFulfill && tab === 'returns' && (accountsQ.data?.length ?? 0) > 0 && (
             <button
-              className="primary"
+              type="button"
               onClick={() => {
                 setErr('');
                 setReturnModal({
@@ -1221,209 +1516,114 @@ export function MarketplacePanel({ me }: { me: Me }) {
                   productName: '',
                 });
               }}
+              style={{
+                marginTop: 8,
+                padding: '8px 12px',
+                borderRadius: 8,
+                border: '1px solid #2c3856',
+                background: '#2c3856',
+                color: '#ffffff',
+                fontWeight: 600,
+                fontSize: 12.5,
+                cursor: 'pointer',
+              }}
             >
               + İade Kaydı Aç
             </button>
           )}
-        </div>
-      </div>
+        </aside>
 
-      {dash && (
-        <div className="stats-grid" style={{ marginBottom: 14 }}>
-          <div className="stat-box">
-            <div className="stat-label">Bağlı Mağaza</div>
-            <div className="stat-value">
-              {dash.accounts.validatedOk} / {dash.accounts.total}
-            </div>
-            <div className="muted" style={{ fontSize: 11.5 }}>
-              {dash.accounts.killSwitchOn > 0
-                ? `${dash.accounts.killSwitchOn} acil durdurma aktif`
-                : 'Tümü çalışıyor'}
-            </div>
-          </div>
-          <div className="stat-box">
-            <div className="stat-label">Satışa Açık Ürün</div>
-            <div className="stat-value">
-              {dash.listings.enabled} / {dash.listings.total}
-            </div>
-            <div className="muted" style={{ fontSize: 11.5 }}>
-              {dash.listings.withErrors > 0 ? `${dash.listings.withErrors} hatalı ilan` : 'Stok kontrollü'}
-            </div>
-          </div>
-          <div className="stat-box">
-            <div className="stat-label">Kargo Bekleyen Sipariş</div>
-            <div className="stat-value">{dash.orders.pendingFulfillment}</div>
-            <div className="muted" style={{ fontSize: 11.5 }}>
-              Toplam {dash.orders.total} · {dash.orders.shipped} kargolandı
-            </div>
-          </div>
-          <div className="stat-box">
-            <div className="stat-label">Karar Bekleyen İade</div>
-            <div className="stat-value">{dash.returns.pendingDecision}</div>
-            <div className="muted" style={{ fontSize: 11.5 }}>
-              Toplam {dash.returns.total} iade kaydı
-            </div>
-          </div>
-        </div>
-      )}
-
-      {showGuide && (
-        <div className="mp-help-box">
-          <div style={{ fontWeight: 600, fontSize: 14 }}>3 Adımda Pazaryeri Süreci</div>
-          <div className="mp-help-grid">
-            <div className="mp-help-item">
-              <strong>1. Kurulum (1 Kez Yapılır)</strong>
-              &quot;Mağazalar &amp; Ayarlar&quot; sekmesinden mağazanızı bağlayıp &quot;Bağlantıyı Test Et&quot; deyin. İsterseniz &quot;Mağazadaki Ürünleri Çek &amp; Eşleştir&quot; ile mevcut ilanlarınızı çekebilirsiniz.
-            </div>
-            <div className="mp-help-item">
-              <strong>2. Ürünleri Satışa Açma</strong>
-              &quot;Ürünlerim → Depodaki Satılabilir Ürünler&quot; listesinden raftaki ürünleri seçip &quot;Mağazaya Gönder&quot; deyin. Bundan sonra depoda stok değiştikçe pazaryeri otomatik güncellenir.
-            </div>
-            <div className="mp-help-item">
-              <strong>3. Sipariş &amp; Kargo &amp; Fatura</strong>
-              Gelen siparişlerde cihaz seri no okutulup kargolanır. Fatura gecikmelerinin kargoyu durdurmaması için e-Fatura/e-Arşiv işlemi kargodan sonra &quot;Fatura Bekleyenler&quot; sekmesinden tamamlanır.
-            </div>
-            <div className="mp-help-item">
-              <strong>4. İade &amp; Güvenlik</strong>
-              İadeler önce karantina rafına alınıp Kalite Kontrol sonrası stoğa döner. Sorunlu gönderimler &quot;Mağazalar &amp; Ayarlar → Gelişmiş&quot; altından tek tıkla tekrar denenebilir.
-            </div>
-          </div>
-        </div>
-      )}
-
-      {msg && <div className="success">{msg}</div>}
-      {err && <div className="error">{err}</div>}
-
-      <div className="tabs" style={{ marginBottom: 14 }}>
-        <button className={tab === 'overview' ? 'active' : ''} onClick={() => setTab('overview')}>
-          Özet &amp; Yapılacaklar
-        </button>
-        <button className={tab === 'products' ? 'active' : ''} onClick={() => setTab('products')}>
-          Ürünlerim {dash ? `(${dash.listings.enabled}/${dash.listings.total})` : ''}
-        </button>
-        <button className={tab === 'orders' ? 'active' : ''} onClick={() => setTab('orders')}>
-          Siparişler &amp; Fatura{' '}
-          {dash && dash.orders.pendingFulfillment > 0 ? `(${dash.orders.pendingFulfillment})` : ''}
-        </button>
-        <button className={tab === 'returns' ? 'active' : ''} onClick={() => setTab('returns')}>
-          İadeler {dash && dash.returns.pendingDecision > 0 ? `(${dash.returns.pendingDecision})` : ''}
-        </button>
-        <button className={tab === 'settings' ? 'active' : ''} onClick={() => setTab('settings')}>
-          Mağazalar &amp; Ayarlar{' '}
-          {alertJobCount > 0 && <span className="badge danger" style={{ marginLeft: 4 }}>{alertJobCount}</span>}
-        </button>
-      </div>
-
-      {tab === 'overview' && (
-        <div style={{ display: 'grid', gap: 16 }}>
-          <div className="card" style={{ padding: 16 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-              <div>
-                <h3 style={{ margin: 0 }}>Süreç Nasıl İşler?</h3>
-                <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
-                  1) Mağazayı bağlayın → 2) Depodaki satılabilir ürünü seçip mağazaya gönderin → 3) Siparişleri kargolayıp faturasını kesin.
-                </p>
-              </div>
-              <button
-                type="button"
-                className="primary"
-                onClick={() => {
-                  setTab('products');
-                  setProductsSubTab('warehouse');
-                }}
-              >
-                🛒 Depodaki Ürünleri Mağazaya Gönder
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <h3 style={{ margin: '0 0 10px', fontSize: 15 }}>Şimdi Ne Yapmalıyım?</h3>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
-              <div className="card" style={{ padding: 14, display: 'grid', gap: 8 }}>
-                <div className="muted" style={{ fontSize: 12 }}>1. Kargo Bekleyen Siparişler</div>
-                <div style={{ fontSize: 22, fontWeight: 700 }}>{dash?.orders.pendingFulfillment ?? 0} adet</div>
-                <button
-                  type="button"
-                  className="sm primary"
-                  onClick={() => {
-                    setTab('orders');
-                    setOrdersSubTab('list');
-                  }}
-                >
-                  Siparişlere Git →
-                </button>
-              </div>
-
-              <div className="card" style={{ padding: 14, display: 'grid', gap: 8 }}>
-                <div className="muted" style={{ fontSize: 12 }}>2. Fatura Bekleyen Sevkiyatlar</div>
-                <div style={{ fontSize: 22, fontWeight: 700 }}>{pendingInvoiceCount} adet</div>
-                <button
-                  type="button"
-                  className="sm"
-                  onClick={() => {
-                    setTab('orders');
-                    setOrdersSubTab('invoices');
-                  }}
-                >
-                  Fatura Kesmeye Git →
-                </button>
-              </div>
-
-              <div className="card" style={{ padding: 14, display: 'grid', gap: 8 }}>
-                <div className="muted" style={{ fontSize: 12 }}>3. Karar Bekleyen İadeler</div>
-                <div style={{ fontSize: 22, fontWeight: 700 }}>{dash?.returns.pendingDecision ?? 0} adet</div>
-                <button
-                  type="button"
-                  className="sm"
-                  onClick={() => setTab('returns')}
-                >
-                  İadeleri İncele →
-                </button>
-              </div>
-
-              <div className="card" style={{ padding: 14, display: 'grid', gap: 8 }}>
-                <div className="muted" style={{ fontSize: 12 }}>4. Hatalı Gönderimler</div>
-                <div style={{ fontSize: 22, fontWeight: 700, color: alertJobCount > 0 ? 'var(--danger)' : undefined }}>
-                  {alertJobCount} adet
-                </div>
-                <button
-                  type="button"
-                  className="sm"
-                  onClick={() => {
-                    setTab('settings');
-                    setSettingsSubTab('advanced');
-                  }}
-                >
-                  Gönderim Geçmişine Bak →
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+        {/* Sağ Ana İçerik Alanı */}
+        <div style={{ flex: 1, minWidth: 0 }}>
+          {msg && <div className="success" style={{ marginBottom: 12 }}>{msg}</div>}
+          {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
 
       {tab === 'settings' && (
-        <div className="tabs" style={{ marginBottom: 14 }}>
-          <button
-            className={settingsSubTab === 'accounts' ? 'active' : ''}
-            onClick={() => setSettingsSubTab('accounts')}
-          >
-            Bağlı Mağazalar ({accountsQ.data?.length ?? 0})
-          </button>
-          <button
-            className={settingsSubTab === 'mappings' ? 'active' : ''}
-            onClick={() => setSettingsSubTab('mappings')}
-          >
-            Kategori Eşleştirme
-          </button>
-          <button
-            className={settingsSubTab === 'advanced' ? 'active' : ''}
-            onClick={() => setSettingsSubTab('advanced')}
-          >
-            Gelişmiş: Gönderim Kuyruğu &amp; API Logları{' '}
-            {alertJobCount > 0 && <span className="badge danger" style={{ marginLeft: 4 }}>{alertJobCount}</span>}
-          </button>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
+          <h2 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: '#101828', letterSpacing: '-0.02em' }}>
+            Mağazalar &amp; Ayarlar
+          </h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <div style={{ display: 'inline-flex', gap: 4, padding: 4, borderRadius: 10, background: '#ffffff', border: '1px solid #eaecf0' }}>
+              <button
+                type="button"
+                onClick={() => setSettingsSubTab('accounts')}
+                style={{
+                  padding: '7px 14px',
+                  borderRadius: 7,
+                  border: 'none',
+                  background: settingsSubTab === 'accounts' ? PIXA_NAVY : 'transparent',
+                  color: settingsSubTab === 'accounts' ? '#ffffff' : '#475467',
+                  fontWeight: 600,
+                  fontSize: 13,
+                  cursor: 'pointer',
+                }}
+              >
+                Bağlı Mağazalar ({accountsQ.data?.length ?? 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsSubTab('mappings')}
+                style={{
+                  padding: '7px 14px',
+                  borderRadius: 7,
+                  border: 'none',
+                  background: settingsSubTab === 'mappings' ? PIXA_NAVY : 'transparent',
+                  color: settingsSubTab === 'mappings' ? '#ffffff' : '#475467',
+                  fontWeight: 600,
+                  fontSize: 13,
+                  cursor: 'pointer',
+                }}
+              >
+                Kategori Eşleştirme
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsSubTab('advanced')}
+                style={{
+                  padding: '7px 14px',
+                  borderRadius: 7,
+                  border: 'none',
+                  background: settingsSubTab === 'advanced' ? PIXA_NAVY : 'transparent',
+                  color: settingsSubTab === 'advanced' ? '#ffffff' : '#475467',
+                  fontWeight: 600,
+                  fontSize: 13,
+                  cursor: 'pointer',
+                }}
+              >
+                Kuyruk &amp; API Logları{alertJobCount > 0 ? ` (${alertJobCount})` : ''}
+              </button>
+            </div>
+            {canManage && settingsSubTab === 'accounts' && (
+              <button
+                type="button"
+                style={pixaNavyBtnStyle}
+                onClick={() => {
+                  setErr('');
+                  setAccountModal({
+                    channel: 'N11',
+                    storeName: '',
+                    appKey: '',
+                    appSecret: '',
+                    supplierId: '',
+                    vendorId: '',
+                    apiKey: '',
+                    apiSecret: '',
+                    merchantId: '',
+                    serviceKey: '',
+                    clientId: '',
+                    clientSecret: '',
+                    refreshToken: '',
+                    marketplaceId: 'A33AVAJ2PDY3EV',
+                    userAgent: '',
+                    defaultSafetyStock: '0',
+                  });
+                }}
+              >
+                + Yeni Mağaza Bağla
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1435,67 +1635,72 @@ export function MarketplacePanel({ me }: { me: Me }) {
               <div className="empty-state-icon">🛒</div>
               <div className="empty-state-title">Henüz bağlı pazaryeri mağazası yok</div>
               <div className="empty-state-desc">
-                Trendyol, Hepsiburada, n11 veya Amazon TR mağaza anahtarlarınızı şifreli olarak ekleyip bağlantıyı doğrulayın.
+                Trendyol, Hepsiburada, n11, İdefix veya Amazon TR mağaza anahtarlarınızı şifreli olarak ekleyip bağlantıyı doğrulayın.
               </div>
             </div>
           )}
-          <div className="mp-account-grid">
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 1fr))', gap: 14 }}>
             {(accountsQ.data ?? []).map((acc) => (
-              <div key={acc.id} className="mp-account-card">
-                <div className="mp-account-card-head">
+              <div
+                key={acc.id}
+                style={{
+                  background: '#ffffff',
+                  borderRadius: 12,
+                  border: '1px solid #eaecf0',
+                  boxShadow: '0 1px 3px rgba(16, 24, 40, 0.05)',
+                  padding: 18,
+                  display: 'grid',
+                  gap: 12,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
                   <div>
-                    <span className={`mp-channel-pill ${acc.channel}`}>{acc.channel}</span>
-                    <div style={{ fontWeight: 600, fontSize: 15.5, marginTop: 6 }}>{acc.storeName}</div>
-                    <div style={{ marginTop: 4 }}>
-                      <span className="code-pill">{acc.credentialsHint}</span>
-                    </div>
+                    <ChannelEmblem channel={acc.channel} storeName={acc.storeName} isEnabled={acc.isActive && !acc.isKillSwitchOn} size="md" />
+                    <div style={{ fontWeight: 700, fontSize: 15.5, color: '#101828', marginTop: 8 }}>{acc.storeName}</div>
+                    <div className="mono" style={{ fontSize: 11.5, color: '#667085', marginTop: 2 }}>{acc.credentialsHint}</div>
                   </div>
                   <div style={{ textAlign: 'right' }}>
-                    {acc.isKillSwitchOn ? (
-                      <span className="badge danger">KILL SWITCH AKTİF</span>
-                    ) : acc.isActive ? (
-                      <span className="badge success">Aktif</span>
-                    ) : (
-                      <span className="badge neutral">Pasif</span>
-                    )}
-                    <div className="muted" style={{ fontSize: 11.5, marginTop: 6 }}>
-                      {acc._count?.listings ?? 0} listeleme · {acc._count?.apiLogs ?? 0} API log
+                    <span style={pixaPillStyle(acc.isKillSwitchOn ? 'danger' : acc.isActive ? 'success' : 'neutral')}>
+                      ● {acc.isKillSwitchOn ? 'Acil Durdurma Aktif' : acc.isActive ? 'Aktif' : 'Pasif'}
+                    </span>
+                    <div style={{ fontSize: 11.5, color: '#667085', marginTop: 6 }}>
+                      {acc._count?.listings ?? 0} listeleme · {acc._count?.apiLogs ?? 0} API kaydı
                     </div>
                   </div>
                 </div>
 
-                <div className="mp-account-meta">
+                <div style={{ display: 'flex', gap: 12, padding: '8px 10px', borderRadius: 8, background: '#f9fafb', border: '1px solid #f2f4f7', fontSize: 12.5 }}>
                   <div>
-                    <span className="muted">İzinli QcGrade:</span>{' '}
+                    <span style={{ color: '#667085' }}>İzinli Kalite Derecesi:</span>{' '}
                     <strong>{(acc.defaultAllowedGrades ?? ['A', 'B']).join(', ')}</strong>
                   </div>
                   <div>
-                    <span className="muted">Güvenlik Stoğu:</span>{' '}
+                    <span style={{ color: '#667085' }}>Güvenlik Stoğu:</span>{' '}
                     <strong>{acc.defaultSafetyStock}</strong>
                   </div>
                 </div>
 
-                <div className="mp-account-diag">
+                <div style={{ fontSize: 12 }}>
                   {acc.lastValidatedAt ? (
                     <>
-                      <span className={`badge ${acc.lastValidationOk ? 'success' : 'danger'}`}>
-                        {acc.lastValidationOk ? 'Bağlantı Doğrulandı' : 'Bağlantı Hatası'}
+                      <span style={pixaPillStyle(acc.lastValidationOk ? 'success' : 'danger')}>
+                        ● {acc.lastValidationOk ? 'Bağlantı Doğrulandı' : 'Bağlantı Hatası'}
                       </span>
-                      <div className="muted" style={{ marginTop: 5 }}>
+                      <div style={{ color: '#667085', marginTop: 5 }}>
                         {acc.lastValidationMessage || '—'}
                       </div>
                     </>
                   ) : (
-                    <span className="muted">Henüz canlı bağlantı testi yapılmadı.</span>
+                    <span style={{ color: '#667085' }}>Henüz canlı bağlantı testi yapılmadı.</span>
                   )}
                 </div>
 
-                <div className="mp-action-row">
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', paddingTop: 4, borderTop: '1px solid #f2f4f7' }}>
                   {canManage && (
                     <>
                       <button
                         type="button"
-                        className="sm primary"
+                        style={pixaNavyBtnStyle}
                         disabled={validateMut.isPending}
                         onClick={() => validateMut.mutate(acc.id)}
                       >
@@ -1503,33 +1708,33 @@ export function MarketplacePanel({ me }: { me: Me }) {
                       </button>
                       <button
                         type="button"
-                        className="sm"
+                        style={pixaOutlineBtnStyle}
                         disabled={reconcileMut.isPending}
                         onClick={() => reconcileMut.mutate(acc.id)}
                       >
-                        Mağazadaki Ürünleri Çek &amp; Eşleştir
+                        Ürünleri Çek &amp; Eşleştir
                       </button>
                       <button
                         type="button"
-                        className="sm"
+                        style={pixaOutlineBtnStyle}
                         disabled={syncOrdersMut.isPending}
                         onClick={() => syncOrdersMut.mutate(acc.id)}
                       >
-                        Siparişleri Çek
+                        Sipariş Çek
                       </button>
                       <button
                         type="button"
-                        className="sm"
+                        style={pixaOutlineBtnStyle}
                         disabled={syncReturnsMut.isPending}
                         onClick={() => syncReturnsMut.mutate(acc.id)}
                       >
-                        İadeleri Çek
+                        İade Çek
                       </button>
                     </>
                   )}
                   <button
                     type="button"
-                    className="sm"
+                    style={pixaOutlineBtnStyle}
                     onClick={() => {
                       setPreviewKind('products');
                       setPreviewAccount(acc);
@@ -1539,7 +1744,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                   </button>
                   <button
                     type="button"
-                    className="sm"
+                    style={pixaOutlineBtnStyle}
                     onClick={() => {
                       setPreviewKind('orders');
                       setPreviewAccount(acc);
@@ -1551,7 +1756,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                     <>
                       <button
                         type="button"
-                        className="sm"
+                        style={pixaOutlineBtnStyle}
                         onClick={() => {
                           setErr('');
                           setAccountModal({
@@ -1584,7 +1789,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                           killSwitchMut.mutate({ id: acc.id, enabled: !acc.isKillSwitchOn })
                         }
                       >
-                        {acc.isKillSwitchOn ? 'Kill Switch Kapat' : 'Acil Durdur'}
+                        {acc.isKillSwitchOn ? 'Satışı Yeniden Aç' : 'Acil Durdur'}
                       </button>
                     </>
                   )}
@@ -1596,397 +1801,183 @@ export function MarketplacePanel({ me }: { me: Me }) {
       )}
 
       {tab === 'products' && (
-        <div className="tabs" style={{ marginBottom: 14 }}>
-          <button
-            className={productsSubTab === 'warehouse' ? 'active' : ''}
-            onClick={() => setProductsSubTab('warehouse')}
-          >
-            Depodaki Satılabilir Ürünler ({sellableWarehouseProducts.length})
-          </button>
-          <button
-            className={productsSubTab === 'listings' ? 'active' : ''}
-            onClick={() => setProductsSubTab('listings')}
-          >
-            Pazaryerindeki Listelemeler ({listingsQ.data?.length ?? 0})
-          </button>
+        <MarketplaceCatalogView
+          accounts={accountsQ.data ?? []}
+          canManage={canManage}
+          canApproveDGrade={canApproveDGrade}
+          onNavigateTab={setTab}
+          onNotice={(m) => {
+            setErr('');
+            setMsg(m);
+          }}
+          onError={(e) => {
+            setMsg('');
+            setErr(e);
+          }}
+        />
+      )}
+
+      {tab === 'orders' && ordersSubTab !== 'profitability' && (
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
+          <h2 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: '#101828', letterSpacing: '-0.02em' }}>
+            {ordersSubTab === 'invoices' ? `Faturalar (${invoicesQ.data?.length ?? 0})` : `Siparişler (${ordersQ.data?.length ?? 0})`}
+          </h2>
+          <div style={{ display: 'inline-flex', gap: 4, padding: 4, borderRadius: 10, background: '#ffffff', border: '1px solid #eaecf0' }}>
+            <button
+              type="button"
+              onClick={() => setOrdersSubTab('list')}
+              style={{
+                padding: '7px 14px',
+                borderRadius: 7,
+                border: 'none',
+                background: ordersSubTab === 'list' ? PIXA_NAVY : 'transparent',
+                color: ordersSubTab === 'list' ? '#ffffff' : '#475467',
+                fontWeight: 600,
+                fontSize: 13,
+                cursor: 'pointer',
+              }}
+            >
+              Siparişler &amp; Kargo {dash ? `(${dash.orders.pendingFulfillment})` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={() => setOrdersSubTab('invoices')}
+              style={{
+                padding: '7px 14px',
+                borderRadius: 7,
+                border: 'none',
+                background: ordersSubTab === 'invoices' ? PIXA_NAVY : 'transparent',
+                color: ordersSubTab === 'invoices' ? '#ffffff' : '#475467',
+                fontWeight: 600,
+                fontSize: 13,
+                cursor: 'pointer',
+              }}
+            >
+              Faturalar {pendingInvoiceCount > 0 ? `(${pendingInvoiceCount})` : ''}
+            </button>
+          </div>
         </div>
       )}
 
-      {tab === 'products' && productsSubTab === 'warehouse' && (
-        <>
-          <div className="card" style={{ padding: '12px 16px' }}>
-            <div className="mp-search-bar" style={{ marginBottom: 0 }}>
+      {tab === 'orders' && ordersSubTab === 'list' && (() => {
+        const allOrders = ordersQ.data ?? [];
+        const pendingOrdersCount = allOrders.filter((o) => !['SHIPPED', 'CANCELLED'].includes(o.status)).length;
+        const shippedOrdersCount = allOrders.filter((o) => o.status === 'SHIPPED').length;
+        const problemOrdersCount = allOrders.filter((o) => o.status === 'STOCK_SHORTAGE' || o.status === 'CANCELLED').length;
+        return (
+        <div style={{ display: 'grid', gap: 14 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 12 }}>
+            {[
+              { label: 'Toplam Sipariş', val: allOrders.length, status: '', tone: '#101828' },
+              { label: 'Kargo Bekleyen', val: pendingOrdersCount, status: 'RESERVED', tone: '#3730a3' },
+              { label: 'Kargolanan', val: shippedOrdersCount, status: 'SHIPPED', tone: '#027a48' },
+              { label: 'Eşleşmeyen / İptal', val: problemOrdersCount, status: 'CANCELLED', tone: '#b42318' },
+            ].map((k) => {
+              const active = orderStatusFilter === k.status;
+              return (
+                <button
+                  key={k.label}
+                  type="button"
+                  onClick={() => setOrderStatusFilter(k.status)}
+                  style={{
+                    padding: '14px 16px',
+                    borderRadius: 12,
+                    background: '#ffffff',
+                    border: `1.5px solid ${active ? PIXA_NAVY : '#eaecf0'}`,
+                    boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)',
+                    textAlign: 'left',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <div style={{ fontSize: 12.5, color: '#475467', fontWeight: 500 }}>{k.label}</div>
+                  <div style={{ fontSize: 22, fontWeight: 700, color: k.tone, marginTop: 6 }}>{k.val}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
               <input
-                value={warehouseSearch}
-                onChange={(e) => setWarehouseSearch(e.target.value)}
-                placeholder="Ürün adı, SKU veya barkod ara…"
-                style={{ width: 320, maxWidth: '100%' }}
+                value={orderSearch}
+                onChange={(e) => setOrderSearch(e.target.value)}
+                placeholder="Sipariş no, SKU, barkod veya ürün ara…"
+                style={{ width: 290, maxWidth: '100%', padding: '8px 12px', borderRadius: 8, border: '1px solid #d0d5dd', background: '#ffffff' }}
               />
-              <span className="muted" style={{ fontSize: 12.5 }}>
-                Satılabilir rafta stoğu bulunan: <strong>{sellableWarehouseProducts.length}</strong> ürün
-              </span>
+              <select
+                value={orderStatusFilter}
+                onChange={(e) => setOrderStatusFilter(e.target.value)}
+                style={{ padding: '8px 12px', borderRadius: 8, border: '1px solid #d0d5dd', background: '#ffffff' }}
+              >
+                <option value="">Tüm Durumlar</option>
+                <option value="NEW">Yeni Sipariş</option>
+                <option value="RESERVED">Stok Ayrıldı</option>
+                <option value="PICKING">Toplanıyor</option>
+                <option value="PACKED">Paketlendi</option>
+                <option value="SHIPPED">Kargolandı</option>
+                <option value="STOCK_SHORTAGE">Ürün Kartı / Stok Uyuşmazlığı</option>
+                <option value="CANCELLED">İptal Edildi</option>
+              </select>
             </div>
-          </div>
-          <div className="card flush">
-            <table>
-              <thead>
-                <tr>
-                  <th>Ürün Adı</th>
-                  <th>SKU / Barkod</th>
-                  <th>Raftaki Satılabilir Stok</th>
-                  <th>Satış Fiyatı</th>
-                  <th>Pazaryeri Durumu</th>
-                  {canManage && <th>İşlem</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {sellableWarehouseProducts.map((p) => {
-                  const firstVar = p.variants?.[0];
-                  const firstBarcode =
-                    firstVar?.barcodes?.find((b) => b.verified)?.code ?? firstVar?.barcodes?.[0]?.code;
-                  const linkedListings = p.variants.flatMap((v) => listingsByVariantId.get(v.id) ?? []);
-                  return (
-                    <tr key={p.id}>
-                      <td>
-                        <strong>{p.name}</strong>
-                      </td>
-                      <td style={{ fontSize: 12 }}>
-                        <div>SKU: {firstVar?.sku ?? '—'}</div>
-                        <div className="muted">Barkod: {firstBarcode ?? '—'}</div>
-                      </td>
-                      <td>
-                        <span className="badge success">{p.stock?.sellable ?? 0} adet hazır</span>
-                      </td>
-                      <td>
-                        {firstVar?.salePrice != null ? `${Number(firstVar.salePrice).toFixed(2)} TL` : '—'}
-                      </td>
-                      <td style={{ fontSize: 12 }}>
-                        {linkedListings.length > 0 ? (
-                          linkedListings.map((ll) => (
-                            <span
-                              key={ll.id}
-                              className={`badge ${ll.isEnabled ? 'success' : 'neutral'}`}
-                              style={{ marginRight: 4 }}
-                            >
-                              {ll.account.channel}
-                            </span>
-                          ))
-                        ) : (
-                          <span className="muted">Henüz mağazaya gönderilmedi</span>
-                        )}
-                      </td>
-                      {canManage && (
-                        <td>
-                          <button
-                            type="button"
-                            className="sm primary"
-                            disabled={(p.variants?.length ?? 0) === 0}
-                            onClick={() =>
-                              setSendProductTarget({
-                                productName: p.name,
-                                variants: p.variants.map((v) => ({
-                                  id: v.id,
-                                  sku: v.sku,
-                                  name: v.name,
-                                  salePrice: v.salePrice,
-                                  barcodes: v.barcodes,
-                                })),
-                              })
-                            }
-                          >
-                            🛒 Mağazaya Gönder
-                          </button>
-                        </td>
-                      )}
-                    </tr>
-                  );
-                })}
-                {!warehouseProductsQ.isLoading && sellableWarehouseProducts.length === 0 && (
-                  <tr>
-                    <td colSpan={canManage ? 6 : 5} className="muted" style={{ textAlign: 'center' }}>
-                      {warehouseProductsQ.isLoading
-                        ? 'Depo ürünleri yükleniyor…'
-                        : 'Kriterlere uygun satılabilir raf stoğu olan ürün bulunamadı.'}
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </>
-      )}
-
-      {tab === 'products' && productsSubTab === 'listings' && (
-        <>
-          <div className="card" style={{ padding: '12px 16px' }}>
-            <div className="mp-search-bar" style={{ marginBottom: 0 }}>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', flex: 1 }}>
-                <input
-                  value={listingSearch}
-                  onChange={(e) => setListingSearch(e.target.value)}
-                  placeholder="Ürün adı, SKU, TCH-ALT veya barkod ara…"
-                  style={{ width: 280, maxWidth: '100%' }}
-                />
-                <select
-                  value={listingAccountFilter}
-                  onChange={(e) => setListingAccountFilter(e.target.value)}
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              {canManage && (accountsQ.data ?? []).slice(0, 3).map((acc) => (
+                <button
+                  key={acc.id}
+                  type="button"
+                  style={pixaOutlineBtnStyle}
+                  disabled={syncOrdersMut.isPending}
+                  onClick={() => syncOrdersMut.mutate(acc.id)}
                 >
-                  <option value="">Tüm Mağazalar</option>
-                  {(accountsQ.data ?? []).map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.channel} — {a.storeName}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <span className="muted" style={{ fontSize: 12.5 }}>
-                Gösterilen: <strong>{filteredListings.length}</strong> / {listingsQ.data?.length ?? 0}
-              </span>
-            </div>
-          </div>
-          <div className="card flush">
-            <table>
-              <thead>
-                <tr>
-                  <th>Ürün / Grup</th>
-                  <th>Mağaza &amp; SKU</th>
-                  <th>QcGrade &amp; Stok</th>
-                  <th>Hesaplanan Fiyat &amp; Guardrail</th>
-                  <th>Yayın Durumu</th>
-                  {canManage && <th style={{ width: 280 }}>İşlemler</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {filteredListings.map((l) => (
-                <tr key={l.id}>
-                  <td>
-                    {l.equivalenceGroup ? (
-                      <>
-                        <div style={{ fontWeight: 600 }}>{l.equivalenceGroup.canonicalName}</div>
-                        <span className="code-pill">{l.equivalenceGroup.altCode}</span>
-                      </>
-                    ) : (
-                      <>
-                        <div style={{ fontWeight: 600 }}>{l.variant?.product?.name || l.variant?.name || '—'}</div>
-                        <span className="code-pill">{l.variant?.sku}</span>
-                      </>
-                    )}
-                    {l.readinessIssues.length > 0 && (
-                      <div style={{ marginTop: 4, color: 'var(--danger)', fontSize: 11.5 }}>
-                        ⚠ {l.readinessIssues.join(', ')}
-                      </div>
-                    )}
-                  </td>
-                  <td style={{ fontSize: 12.5 }}>
-                    <div>
-                      <span className="badge info">{l.account.channel}</span> {l.account.storeName}
-                    </div>
-                    <div className="muted" style={{ marginTop: 4 }}>
-                      SKU: {l.externalSku || '—'} · Barkod: {l.externalBarcode || '—'}
-                    </div>
-                  </td>
-                  <td style={{ fontSize: 12.5 }}>
-                    <div>
-                      Derece: <strong>{l.allowedGrades.join(', ')}</strong> · Emniyet: {l.safetyStock}
-                    </div>
-                    <div>
-                      Havuz: <strong>{l.poolQty}</strong> → Yayın: <strong>{l.publishableQty}</strong>{' '}
-                      <span className="muted">(v{l.stockVersion})</span>
-                    </div>
-                    {l.stockBlockedReason && (
-                      <div style={{ color: 'var(--danger)', fontSize: 11.5 }}>{l.stockBlockedReason}</div>
-                    )}
-                  </td>
-                  <td style={{ fontSize: 12.5 }}>
-                    <div>
-                      <strong>{l.computedPrice} TL</strong>{' '}
-                      <span className="muted">(Son: {l.lastSyncedPrice ?? '—'})</span>
-                    </div>
-                    <span
-                      className={`badge ${
-                        l.guardrailStatus === 'OK'
-                          ? 'success'
-                          : l.guardrailStatus === 'PRICE_GUARDRAIL_HOLD'
-                            ? 'warning'
-                            : 'danger'
-                      }`}
-                    >
-                      {l.guardrailStatus}
-                    </span>
-                    {l.guardrailReason && (
-                      <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
-                        {l.guardrailReason}
-                      </div>
-                    )}
-                  </td>
-                  <td>
-                    <span className={`badge ${l.isEnabled ? 'success' : 'neutral'}`}>
-                      {l.isEnabled ? 'Satışa Açık' : 'Kapalı / Taslak'}
-                    </span>
-                    {l.lastError && (
-                      <div style={{ color: 'var(--danger)', fontSize: 11, marginTop: 4 }}>{l.lastError}</div>
-                    )}
-                  </td>
-                  {canManage && (
-                    <td>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        <button
-                          type="button"
-                          className="sm"
-                          onClick={() => toggleListingMut.mutate({ id: l.id, isEnabled: !l.isEnabled })}
-                        >
-                          {l.isEnabled ? 'Duraklat' : 'Yayına Aç'}
-                        </button>
-                        <button
-                          type="button"
-                          className="sm primary"
-                          disabled={!l.isEnabled || syncStockMut.isPending}
-                          onClick={() => syncStockMut.mutate(l.id)}
-                        >
-                          Stok Gönder
-                        </button>
-                        <button
-                          type="button"
-                          className="sm"
-                          disabled={!l.isEnabled || syncPriceMut.isPending}
-                          onClick={() => syncPriceMut.mutate({ listingId: l.id })}
-                        >
-                          Fiyat Gönder
-                        </button>
-                        <button
-                          type="button"
-                          className="sm primary"
-                          onClick={() => {
-                            setErr('');
-                            setSoftLaunchZeroStock(true);
-                            setPublishListingId(l.id);
-                          }}
-                        >
-                          Yayınla (Kontrol)
-                        </button>
-                        {l.guardrailStatus === 'PRICE_GUARDRAIL_HOLD' && (
-                          <button
-                            type="button"
-                            className="sm danger"
-                            onClick={() => syncPriceMut.mutate({ listingId: l.id, forceApprove: true })}
-                          >
-                            Düşüşü Onayla
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  )}
-                </tr>
+                  <ChannelEmblem channel={acc.channel} isEnabled size="xs" />
+                  <span>Sipariş Çek</span>
+                </button>
               ))}
-              {!listingsQ.isLoading && filteredListings.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="muted">
-                    Kriterlere uygun listeleme kaydı yok. "+ Ürün Listele" veya "Mağazadan Eşleştir" kullanabilirsiniz.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-          </div>
-        </>
-      )}
-
-      {tab === 'orders' && (
-        <div className="tabs" style={{ marginBottom: 14 }}>
-          <button
-            className={ordersSubTab === 'list' ? 'active' : ''}
-            onClick={() => setOrdersSubTab('list')}
-          >
-            Siparişler &amp; Kargo {dash ? `(${dash.orders.pendingFulfillment})` : ''}
-          </button>
-          <button
-            className={ordersSubTab === 'invoices' ? 'active' : ''}
-            onClick={() => setOrdersSubTab('invoices')}
-          >
-            Fatura Bekleyenler &amp; Faturalar{' '}
-            {pendingInvoiceCount > 0 ? `(${pendingInvoiceCount})` : ''}
-          </button>
-          <button
-            className={ordersSubTab === 'profitability' ? 'active' : ''}
-            onClick={() => setOrdersSubTab('profitability')}
-          >
-            Kârlılık Özeti
-          </button>
-        </div>
-      )}
-
-      {tab === 'orders' && ordersSubTab === 'list' && (
-        <>
-          <div className="card" style={{ padding: '12px 16px' }}>
-            <div className="mp-search-bar" style={{ marginBottom: 0 }}>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', flex: 1 }}>
-                <input
-                  value={orderSearch}
-                  onChange={(e) => setOrderSearch(e.target.value)}
-                  placeholder="Sipariş no, SKU, barkod veya ürün ara…"
-                  style={{ width: 280, maxWidth: '100%' }}
-                />
-                <select
-                  value={orderStatusFilter}
-                  onChange={(e) => setOrderStatusFilter(e.target.value)}
-                >
-                  <option value="">Tüm Sipariş Durumları</option>
-                  <option value="NEW">NEW</option>
-                  <option value="RESERVED">RESERVED</option>
-                  <option value="PICKING">PICKING</option>
-                  <option value="PACKED">PACKED</option>
-                  <option value="SHIPPED">SHIPPED</option>
-                  <option value="STOCK_SHORTAGE">STOCK_SHORTAGE</option>
-                  <option value="CANCELLED">CANCELLED</option>
-                </select>
-              </div>
-              <span className="muted" style={{ fontSize: 12.5 }}>
-                Gösterilen: <strong>{filteredOrders.length}</strong> / {ordersQ.data?.length ?? 0}
-              </span>
+              <button type="button" style={pixaOutlineBtnStyle} onClick={() => ordersQ.refetch()}>
+                ☁️ Yenile
+              </button>
             </div>
           </div>
-          <div className="card flush">
-            <table>
+
+          <div style={pixaTableWrapStyle}>
+            <div className="table-scroll" style={{ maxHeight: 620, overflowY: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead>
                 <tr>
-                  <th>Sipariş No</th>
-                  <th>Durum &amp; Tutar</th>
-                  <th>Kalemler &amp; Tahsisli Seri (`erpSerial`)</th>
-                  <th>Paketler &amp; Toplama / Sevkiyat</th>
+                  <th style={pixaThStyle}>↕ Sipariş No</th>
+                  <th style={pixaThStyle}>↕ Durum &amp; Tutar</th>
+                  <th style={pixaThStyle}>Kalemler &amp; Tahsisli Seri</th>
+                  <th style={pixaThStyle}>Paketler &amp; Sevkiyat</th>
                 </tr>
               </thead>
               <tbody>
-                {filteredOrders.map((o) => (
-                <tr key={o.id}>
-                  <td>
-                    <div style={{ fontWeight: 600 }}>{o.externalOrderNumber || o.externalOrderId}</div>
-                    <span className="badge info">{o.account.channel}</span>{' '}
-                    <span className="muted" style={{ fontSize: 12 }}>
-                      {o.account.storeName}
-                    </span>
+                {filteredOrders.map((o) => {
+                  const statusInfo = formatOrderStatus(o);
+                  return (
+                <tr key={o.id} style={{ background: '#ffffff' }}>
+                  <td style={pixaTdStyle}>
+                    <div style={{ fontWeight: 700, color: '#101828', marginBottom: 6 }}>{o.externalOrderNumber || o.externalOrderId}</div>
+                    <ChannelEmblem channel={o.account.channel} storeName={o.account.storeName} isEnabled size="xs" />
                   </td>
-                  <td>
-                    <span
-                      className={`badge ${
-                        o.status === 'SHIPPED' || o.status === 'PACKED'
-                          ? 'success'
-                          : o.status === 'STOCK_SHORTAGE' || o.status === 'CANCELLED'
-                            ? 'danger'
-                            : 'info'
-                      }`}
-                    >
-                      {o.status}
+                  <td style={pixaTdStyle}>
+                    <span style={pixaPillStyle(statusInfo.tone)}>
+                      ● {statusInfo.label}
                     </span>
-                    <div style={{ marginTop: 4, fontSize: 12.5 }}>
-                      {o.totalAmount != null ? `${o.totalAmount} TL` : '—'}
+                    <div style={{ marginTop: 6, fontSize: 13, fontWeight: 600, color: '#101828' }}>
+                      {o.totalAmount != null ? `${Number(o.totalAmount).toFixed(2)} ₺` : '—'}
                     </div>
                     {canManage && o.status !== 'CANCELLED' && o.status !== 'SHIPPED' && (
                       <button
                         type="button"
                         className="sm danger"
-                        style={{ marginTop: 6 }}
-                        onClick={() => {
-                          if (confirm('Sipariş iptal edilip rezerve cihazlar stoğa açılsın mı?')) {
+                        style={{ marginTop: 8 }}
+                        onClick={async () => {
+                          const ok = await confirm({
+                            title: '⚠️ Siparişi İptal Et',
+                            message: 'Sipariş iptal edilip rezerve cihazlar stoğa açılsın mı?',
+                            confirmLabel: 'Siparişi İptal Et',
+                            danger: true,
+                          });
+                          if (ok) {
                             cancelOrderMut.mutate(o.id);
                           }
                         }}
@@ -1995,19 +1986,18 @@ export function MarketplacePanel({ me }: { me: Me }) {
                       </button>
                     )}
                   </td>
-                  <td style={{ fontSize: 12.5 }}>
+                  <td style={{ ...pixaTdStyle, fontSize: 12.5 }}>
                     {o.items.map((item) => (
                       <div key={item.id} style={{ marginBottom: 6 }}>
-                        <div>
+                        <div style={{ color: '#101828' }}>
                           <strong>{item.variant?.sku || item.externalSku || item.externalBarcode || 'Kalem'}</strong> ×{' '}
                           {item.quantity}
                         </div>
-                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 2 }}>
+                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 4 }}>
                           {item.allocations.map((a) => (
                             <span
                               key={a.id}
-                              className={`badge ${a.pickedAt ? 'success' : 'neutral'}`}
-                              style={{ fontSize: 11 }}
+                              style={pixaPillStyle(a.pickedAt ? 'success' : 'neutral')}
                             >
                               {a.unit.erpSerial} ({a.unit.qcGrade || '—'}) {a.pickedAt ? '✓' : '⏳'}
                             </span>
@@ -2019,7 +2009,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                       </div>
                     ))}
                   </td>
-                  <td>
+                  <td style={pixaTdStyle}>
                     {canFulfill && o.status !== 'CANCELLED' && o.status !== 'SHIPPED' && (
                       <form
                         style={{ display: 'flex', gap: 6, marginBottom: 8 }}
@@ -2034,11 +2024,11 @@ export function MarketplacePanel({ me }: { me: Me }) {
                           onChange={(e) =>
                             setPickSerialByOrder((prev) => ({ ...prev, [o.id]: e.target.value }))
                           }
-                          placeholder="ERP Seri No okut (Picker Swap)"
-                          style={{ width: 190 }}
+                          placeholder="ERP Seri No okut…"
+                          style={{ width: 180, padding: '5px 8px', borderRadius: 7, border: '1px solid #d0d5dd' }}
                         />
-                        <button type="submit" className="sm primary" disabled={pickMut.isPending}>
-                          Okut (PICK)
+                        <button type="submit" style={{ ...pixaNavyBtnStyle, padding: '5px 10px', fontSize: 12 }} disabled={pickMut.isPending}>
+                          Seri Okut
                         </button>
                       </form>
                     )}
@@ -2046,39 +2036,39 @@ export function MarketplacePanel({ me }: { me: Me }) {
                       <div
                         key={pkg.id}
                         style={{
-                          padding: '6px 8px',
-                          border: '1px solid var(--border)',
-                          borderRadius: 6,
+                          padding: '8px 10px',
+                          border: '1px solid #eaecf0',
+                          background: '#f9fafb',
+                          borderRadius: 8,
                           marginBottom: 6,
                           fontSize: 12,
                         }}
                       >
                         <div>
-                          Paket <code>{pkg.externalPackageId}</code> · <strong>{pkg.status}</strong>
+                          Paket <code>{pkg.externalPackageId}</code> · <strong>{formatPackageStatus(pkg.status)}</strong>
                         </div>
                         {canFulfill && pkg.status !== 'PACKED' && pkg.status !== 'SHIPPED' && pkg.status !== 'CANCELLED' && (
                           <button
                             type="button"
-                            className="sm"
-                            style={{ marginTop: 4 }}
+                            style={{ ...pixaOutlineBtnStyle, padding: '4px 10px', fontSize: 11.5, marginTop: 6 }}
                             onClick={() => packMut.mutate(pkg.id)}
                           >
-                            Paketle (PACKED)
+                            Paketle
                           </button>
                         )}
                         {canFulfill && pkg.status === 'PACKED' && (
-                          <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                          <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
                             <input
                               value={shipTrackingByPkg[pkg.id] || ''}
                               onChange={(e) =>
                                 setShipTrackingByPkg((prev) => ({ ...prev, [pkg.id]: e.target.value }))
                               }
-                              placeholder="Takip No (opsiyonel)"
-                              style={{ width: 140 }}
+                              placeholder="Takip No (isteğe bağlı)"
+                              style={{ width: 140, padding: '4px 8px', borderRadius: 7, border: '1px solid #d0d5dd' }}
                             />
                             <button
                               type="button"
-                              className="sm primary"
+                              style={{ ...pixaNavyBtnStyle, padding: '5px 10px', fontSize: 11.5 }}
                               onClick={() =>
                                 shipMut.mutate({
                                   packageId: pkg.id,
@@ -2086,7 +2076,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                                 })
                               }
                             >
-                              Kargola (SOLD)
+                              Kargola
                             </button>
                           </div>
                         )}
@@ -2094,23 +2084,26 @@ export function MarketplacePanel({ me }: { me: Me }) {
                     ))}
                   </td>
                 </tr>
-              ))}
-              {!ordersQ.isLoading && filteredOrders.length === 0 && (
-                <tr>
-                  <td colSpan={4} className="muted">
-                    Kriterlere uygun pazaryeri siparişi yok.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+                  );
+                })}
+                {!ordersQ.isLoading && filteredOrders.length === 0 && (
+                  <tr>
+                    <td colSpan={4} style={{ padding: 28, textAlign: 'center', color: '#667085' }}>
+                      Kriterlere uygun pazaryeri siparişi yok.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+            </div>
           </div>
-        </>
-      )}
+        </div>
+        );
+      })()}
 
       {tab === 'settings' && settingsSubTab === 'mappings' && (
-        <>
-          <div className="card" style={{ padding: 16 }}>
+        <div style={{ display: 'grid', gap: 14 }}>
+          <div style={{ ...pixaTableWrapStyle, padding: 18 }}>
             <h3 style={{ marginTop: 0 }}>ERP Kategorisi → Pazaryeri Kategori &amp; Özellik Eşleştirme</h3>
             <p className="muted" style={{ fontSize: 12.5, marginTop: 0 }}>
               Bir ERP kategorisini kanal kategorisine bir defa bağladığınızda, o kategorideki tüm ürünlerde otomatik kullanılır.
@@ -2355,146 +2348,250 @@ export function MarketplacePanel({ me }: { me: Me }) {
               </tbody>
             </table>
           </div>
-        </>
-      )}
-
-      {tab === 'returns' && (
-        <div className="card flush">
-          <table>
-            <thead>
-              <tr>
-                <th>Claim / Sipariş</th>
-                <th>Mağaza &amp; Sebep</th>
-                <th>İade Kalemleri &amp; Depo Kabul (`RETURN_QUARANTINE`)</th>
-                <th>Karar</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(returnsQ.data ?? []).map((r) => (
-                <tr key={r.id}>
-                  <td>
-                    <div style={{ fontWeight: 600 }}>{r.externalClaimId}</div>
-                    <div className="muted" style={{ fontSize: 12 }}>
-                      Sipariş: {r.order?.externalOrderNumber || r.externalOrderId || '—'}
-                    </div>
-                  </td>
-                  <td style={{ fontSize: 12.5 }}>
-                    <div>
-                      <span className="badge info">{r.account.channel}</span> {r.account.storeName}
-                    </div>
-                    <div className="muted" style={{ marginTop: 4 }}>
-                      {r.reasonText || r.reasonCode || '—'}
-                    </div>
-                  </td>
-                  <td style={{ fontSize: 12.5 }}>
-                    {r.items.map((item) => (
-                      <div key={item.id} style={{ marginBottom: 6 }}>
-                        <div>
-                          <strong>{item.productName || item.externalSku || 'Ürün'}</strong> × {item.quantity}
-                        </div>
-                        {item.unit ? (
-                          <span className="badge success" style={{ marginTop: 2 }}>
-                            {item.unit.erpSerial} · {item.unit.status} ({item.unit.qcGrade || 'KK Bekliyor'})
-                          </span>
-                        ) : (
-                          canFulfill && (
-                            <form
-                              style={{ display: 'flex', gap: 6, marginTop: 4 }}
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                const s = (returnSerialByItem[item.id] || '').trim();
-                                if (s) receiveReturnUnitMut.mutate({ returnItemId: item.id, erpSerial: s });
-                              }}
-                            >
-                              <input
-                                value={returnSerialByItem[item.id] || ''}
-                                onChange={(e) =>
-                                  setReturnSerialByItem((prev) => ({
-                                    ...prev,
-                                    [item.id]: e.target.value,
-                                  }))
-                                }
-                                placeholder="ERP Seri No okut"
-                                style={{ width: 160 }}
-                              />
-                              <button
-                                type="submit"
-                                className="sm primary"
-                                disabled={receiveReturnUnitMut.isPending}
-                              >
-                                Karantinaya Al
-                              </button>
-                            </form>
-                          )
-                        )}
-                      </div>
-                    ))}
-                  </td>
-                  <td>
-                    <span
-                      className={`badge ${
-                        r.decision === 'APPROVED'
-                          ? 'success'
-                          : r.decision === 'REJECTED'
-                            ? 'danger'
-                            : 'info'
-                      }`}
-                    >
-                      {r.status} / {r.decision}
-                    </span>
-                    {canDecideReturns && r.decision === 'PENDING' && (
-                      <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-                        <button
-                          type="button"
-                          className="sm primary"
-                          disabled={decideReturnMut.isPending}
-                          onClick={() => decideReturnMut.mutate({ returnId: r.id, decision: 'APPROVED' })}
-                        >
-                          Onayla
-                        </button>
-                        <button
-                          type="button"
-                          className="sm danger"
-                          disabled={decideReturnMut.isPending}
-                          onClick={() => decideReturnMut.mutate({ returnId: r.id, decision: 'REJECTED' })}
-                        >
-                          Reddet
-                        </button>
-                      </div>
-                    )}
-                  </td>
-                </tr>
-              ))}
-              {!returnsQ.isLoading && (returnsQ.data?.length ?? 0) === 0 && (
-                <tr>
-                  <td colSpan={4} className="muted">
-                    Henüz kayıtlı iade veya hak talebi yok.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
         </div>
       )}
 
+      {tab === 'returns' && (() => {
+        const allReturns = returnsQ.data ?? [];
+        const pendingRet = allReturns.filter((r) => r.decision === 'PENDING').length;
+        const approvedRet = allReturns.filter((r) => r.decision === 'APPROVED').length;
+        const rejectedRet = allReturns.filter((r) => r.decision === 'REJECTED').length;
+        const q = returnSearch.trim().toLowerCase();
+        const filteredReturns = allReturns.filter((r) => {
+          if (returnDecisionFilter && r.decision !== returnDecisionFilter) return false;
+          if (!q) return true;
+          const hay = `${r.externalClaimId} ${r.order?.externalOrderNumber ?? r.externalOrderId ?? ''} ${r.reasonText ?? ''} ${r.account.storeName} ${r.items.map((i) => `${i.productName ?? ''} ${i.externalSku ?? ''}`).join(' ')}`.toLowerCase();
+          return hay.includes(q);
+        });
+        return (
+        <div style={{ display: 'grid', gap: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <h2 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: '#101828', letterSpacing: '-0.02em' }}>
+              İadeler ({allReturns.length})
+            </h2>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" style={pixaOutlineBtnStyle} onClick={() => returnsQ.refetch()}>
+                ☁️ Yenile
+              </button>
+              {canFulfill && (accountsQ.data?.length ?? 0) > 0 && (
+                <button
+                  type="button"
+                  style={pixaNavyBtnStyle}
+                  onClick={() => {
+                    setErr('');
+                    setReturnModal({
+                      accountId: accountsQ.data![0].id,
+                      externalClaimId: '',
+                      externalOrderId: '',
+                      reasonText: '',
+                      externalSku: '',
+                      productName: '',
+                    });
+                  }}
+                >
+                  + İade Kaydı Aç
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 12 }}>
+            {[
+              { label: 'Toplam İade', val: allReturns.length, filter: '', color: '#101828' },
+              { label: 'Karar Bekleyen', val: pendingRet, filter: 'PENDING', color: '#3730a3' },
+              { label: 'Onaylanan', val: approvedRet, filter: 'APPROVED', color: '#027a48' },
+              { label: 'Reddedilen', val: rejectedRet, filter: 'REJECTED', color: '#b42318' },
+            ].map((k) => {
+              const active = returnDecisionFilter === k.filter;
+              return (
+                <button
+                  key={k.label}
+                  type="button"
+                  onClick={() => setReturnDecisionFilter(k.filter)}
+                  style={{
+                    padding: '14px 16px',
+                    borderRadius: 12,
+                    background: '#ffffff',
+                    border: `1.5px solid ${active ? PIXA_NAVY : '#eaecf0'}`,
+                    boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)',
+                    textAlign: 'left',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <div style={{ fontSize: 12.5, color: '#475467', fontWeight: 500 }}>{k.label}</div>
+                  <div style={{ fontSize: 22, fontWeight: 700, color: k.color, marginTop: 6 }}>{k.val}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <input
+              value={returnSearch}
+              onChange={(e) => setReturnSearch(e.target.value)}
+              placeholder="Talep no, sipariş no, ürün adı veya iade sebebi ara…"
+              style={{ width: 320, maxWidth: '100%', padding: '8px 12px', borderRadius: 8, border: '1px solid #d0d5dd', background: '#ffffff' }}
+            />
+            {canManage && (
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {(accountsQ.data ?? []).slice(0, 3).map((acc) => (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    style={pixaOutlineBtnStyle}
+                    disabled={syncReturnsMut.isPending}
+                    onClick={() => syncReturnsMut.mutate(acc.id)}
+                  >
+                    <ChannelEmblem channel={acc.channel} isEnabled size="xs" />
+                    <span>İade Çek</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div style={pixaTableWrapStyle}>
+            <div className="table-scroll" style={{ maxHeight: 620, overflowY: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                <thead>
+                  <tr>
+                    <th style={pixaThStyle}>↕ Talep / Sipariş</th>
+                    <th style={pixaThStyle}>Mağaza &amp; İade Sebebi</th>
+                    <th style={pixaThStyle}>İade Kalemleri &amp; Depo Karantina Kabulü</th>
+                    <th style={pixaThStyle}>Durum &amp; Karar</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredReturns.map((r) => (
+                    <tr key={r.id} style={{ background: '#ffffff' }}>
+                      <td style={pixaTdStyle}>
+                        <div style={{ fontWeight: 700, color: '#101828' }}>{r.externalClaimId}</div>
+                        <div className="mono muted" style={{ fontSize: 12, marginTop: 3 }}>
+                          Sipariş: {r.order?.externalOrderNumber || r.externalOrderId || '—'}
+                        </div>
+                      </td>
+                      <td style={{ ...pixaTdStyle, fontSize: 12.5 }}>
+                        <div style={{ marginBottom: 6 }}>
+                          <ChannelEmblem channel={r.account.channel} storeName={r.account.storeName} isEnabled size="xs" />
+                        </div>
+                        <div style={{ color: '#475467' }}>{r.reasonText || r.reasonCode || '—'}</div>
+                      </td>
+                      <td style={{ ...pixaTdStyle, fontSize: 12.5 }}>
+                        {r.items.map((item) => (
+                          <div key={item.id} style={{ marginBottom: 6 }}>
+                            <div style={{ color: '#101828' }}>
+                              <strong>{item.productName || item.externalSku || 'Ürün'}</strong> × {item.quantity}
+                            </div>
+                            {item.unit ? (
+                              <span style={{ ...pixaPillStyle('success'), marginTop: 4 }}>
+                                ● {item.unit.erpSerial} · {item.unit.status} ({item.unit.qcGrade || 'KK Bekliyor'})
+                              </span>
+                            ) : (
+                              canFulfill && (
+                                <form
+                                  style={{ display: 'flex', gap: 6, marginTop: 6 }}
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    const s = (returnSerialByItem[item.id] || '').trim();
+                                    if (s) receiveReturnUnitMut.mutate({ returnItemId: item.id, erpSerial: s });
+                                  }}
+                                >
+                                  <input
+                                    value={returnSerialByItem[item.id] || ''}
+                                    onChange={(e) =>
+                                      setReturnSerialByItem((prev) => ({
+                                        ...prev,
+                                        [item.id]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="ERP Seri No okut…"
+                                    style={{ width: 170, padding: '5px 8px', borderRadius: 7, border: '1px solid #d0d5dd' }}
+                                  />
+                                  <button
+                                    type="submit"
+                                    style={{ ...pixaNavyBtnStyle, padding: '5px 10px', fontSize: 12 }}
+                                    disabled={receiveReturnUnitMut.isPending}
+                                  >
+                                    Karantinaya Al
+                                  </button>
+                                </form>
+                              )
+                            )}
+                          </div>
+                        ))}
+                      </td>
+                      <td style={pixaTdStyle}>
+                        <span
+                          style={pixaPillStyle(
+                            r.decision === 'APPROVED'
+                              ? 'success'
+                              : r.decision === 'REJECTED'
+                                ? 'danger'
+                                : 'indigo',
+                          )}
+                        >
+                          ● {formatReturnDecision(r.decision)} ({formatReturnStatus(r.status)})
+                        </span>
+                        {canDecideReturns && r.decision === 'PENDING' && (
+                          <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+                            <button
+                              type="button"
+                              style={{ ...pixaNavyBtnStyle, padding: '5px 10px', fontSize: 12 }}
+                              disabled={decideReturnMut.isPending}
+                              onClick={() => decideReturnMut.mutate({ returnId: r.id, decision: 'APPROVED' })}
+                            >
+                              Onayla
+                            </button>
+                            <button
+                              type="button"
+                              className="sm danger"
+                              disabled={decideReturnMut.isPending}
+                              onClick={() => decideReturnMut.mutate({ returnId: r.id, decision: 'REJECTED' })}
+                            >
+                              Reddet
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                  {!returnsQ.isLoading && filteredReturns.length === 0 && (
+                    <tr>
+                      <td colSpan={4} style={{ padding: 28, textAlign: 'center', color: '#667085' }}>
+                        Kriterlere uygun kayıtlı iade bulunamadı.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        );
+      })()}
+
       {tab === 'settings' && settingsSubTab === 'advanced' && (
         <>
-          <div className="card" style={{ padding: '12px 16px' }}>
-            <div className="toolbar" style={{ marginBottom: 0 }}>
-              <select value={jobStatusFilter} onChange={(e) => setJobStatusFilter(e.target.value)}>
+          <div style={{ ...pixaTableWrapStyle, padding: '12px 16px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <select
+                value={jobStatusFilter}
+                onChange={(e) => setJobStatusFilter(e.target.value)}
+                style={{ padding: '7px 12px', borderRadius: 8, border: '1px solid #d0d5dd', background: '#ffffff' }}
+              >
                 <option value="">Tüm Durumlar</option>
-                <option value="QUEUED">QUEUED</option>
-                <option value="SUBMITTED">SUBMITTED</option>
-                <option value="COMPLETED">COMPLETED</option>
-                <option value="PARTIAL">PARTIAL</option>
-                <option value="FAILED">FAILED</option>
-                <option value="DLQ">DLQ</option>
+                <option value="QUEUED">Sırada</option>
+                <option value="SUBMITTED">Gönderildi</option>
+                <option value="COMPLETED">Tamamlandı</option>
+                <option value="PARTIAL">Kısmi Başarılı</option>
+                <option value="FAILED">Hatalı</option>
+                <option value="DLQ">Başarısız</option>
               </select>
               {canManage && (
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <button
                     type="button"
-                    className="sm"
+                    style={pixaOutlineBtnStyle}
                     disabled={runSchedulerMut.isPending}
                     onClick={() => runSchedulerMut.mutate()}
                   >
@@ -2502,7 +2599,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                   </button>
                   <button
                     type="button"
-                    className="sm"
+                    style={pixaOutlineBtnStyle}
                     disabled={reconcileDriftMut.isPending}
                     onClick={() => reconcileDriftMut.mutate()}
                   >
@@ -2510,18 +2607,18 @@ export function MarketplacePanel({ me }: { me: Me }) {
                   </button>
                   <button
                     type="button"
-                    className="sm primary"
+                    style={pixaNavyBtnStyle}
                     disabled={pollSubmittedMut.isPending}
                     onClick={() => pollSubmittedMut.mutate()}
                   >
-                    Batch Durumlarını Sorgula
+                    Toplu Gönderim Durumlarını Sorgula
                   </button>
                 </div>
               )}
             </div>
           </div>
-          <div className="card flush">
-            <table>
+          <div style={pixaTableWrapStyle}>
+            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead>
                 <tr>
                   <th>İş Tipi</th>
@@ -2553,14 +2650,14 @@ export function MarketplacePanel({ me }: { me: Me }) {
                               : 'info'
                         }`}
                       >
-                        {j.status}
+                        {formatJobStatus(j.status)}
                       </span>
                     </td>
                     <td>
                       {j.retryCount} / {j.maxAttempts}
                     </td>
                     <td style={{ fontSize: 11.5 }}>
-                      <div>Batch: {j.externalBatchId || '—'}</div>
+                      <div>Gönderim: {j.externalBatchId || '—'}</div>
                       <div className="muted">{j.idempotencyKey}</div>
                     </td>
                     <td style={{ maxWidth: 260, fontSize: 12 }}>{j.errorSummary || '—'}</td>
@@ -2573,7 +2670,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                             disabled={replayMut.isPending}
                             onClick={() => replayMut.mutate(j.id)}
                           >
-                            Tekrar Dene (Replay)
+                            Tekrar Dene
                           </button>
                         )}
                       </td>
@@ -2593,88 +2690,156 @@ export function MarketplacePanel({ me }: { me: Me }) {
         </>
       )}
 
-      {tab === 'orders' && ordersSubTab === 'profitability' && (
-        <div className="card flush">
-          <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
-            <strong>Kanal Bazlı Kârlılık &amp; İade Özeti</strong>
+      {tab === 'orders' && ordersSubTab === 'profitability' && (() => {
+        const rows = profitabilityQ.data ?? [];
+        const totalGross = rows.reduce((s, r) => s + r.grossRevenueTry, 0);
+        const totalNet = rows.reduce((s, r) => s + r.estimatedNetTry, 0);
+        const totalOrders = rows.reduce((s, r) => s + r.ordersCount, 0);
+        const totalShipped = rows.reduce((s, r) => s + r.shippedCount, 0);
+        const totalReturns = rows.reduce((s, r) => s + r.returnsCount, 0);
+        const avgReturnPct = totalOrders > 0 ? (totalReturns / totalOrders) * 100 : 0;
+        return (
+        <div style={{ display: 'grid', gap: 16 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+            <h2 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: '#101828', letterSpacing: '-0.02em' }}>
+              Raporlar · Kanal Kârlılığı ({rows.length})
+            </h2>
+            <button type="button" style={pixaOutlineBtnStyle} onClick={() => profitabilityQ.refetch()}>
+              ☁️ Yenile
+            </button>
           </div>
-          <table>
-            <thead>
-              <tr>
-                <th>Mağaza / Kanal</th>
-                <th>Sipariş</th>
-                <th>Kargolanan</th>
-                <th>İptal / İade</th>
-                <th>İade Oranı</th>
-                <th>Brüt Ciro</th>
-                <th>Ort. Komisyon</th>
-                <th>Tahmini Net Hakediş</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(profitabilityQ.data ?? []).map((row) => (
-                <tr key={row.accountId}>
-                  <td>
-                    <strong>{row.storeName}</strong>{' '}
-                    <span className="badge info">{row.channel}</span>
-                  </td>
-                  <td>{row.ordersCount}</td>
-                  <td>{row.shippedCount}</td>
-                  <td>
-                    {row.cancelledCount} / {row.returnsCount}
-                  </td>
-                  <td>%{row.returnRatePct.toFixed(1)}</td>
-                  <td>{row.grossRevenueTry.toFixed(2)} TL</td>
-                  <td>
-                    %{row.avgCommissionPct.toFixed(1)} ({row.estimatedCommissionTry.toFixed(2)} TL)
-                  </td>
-                  <td>
-                    <strong>{row.estimatedNetTry.toFixed(2)} TL</strong>
-                  </td>
-                </tr>
-              ))}
-              {(profitabilityQ.data ?? []).length === 0 && (
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 12 }}>
+            {[
+              { label: 'Toplam Brüt Ciro', val: `${totalGross.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₺`, color: '#101828' },
+              { label: 'Tahmini Net Hakediş', val: `${totalNet.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₺`, color: '#027a48' },
+              { label: 'Sipariş / Kargolanan', val: `${totalOrders} / ${totalShipped}`, color: '#3730a3' },
+              { label: 'Ortalama İade Oranı', val: `%${avgReturnPct.toFixed(1)}`, color: avgReturnPct > 10 ? '#b42318' : '#027a48' },
+            ].map((k) => (
+              <div
+                key={k.label}
+                style={{
+                  padding: '14px 16px',
+                  borderRadius: 12,
+                  background: '#ffffff',
+                  border: '1px solid #eaecf0',
+                  boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)',
+                }}
+              >
+                <div style={{ fontSize: 12.5, color: '#475467', fontWeight: 500 }}>{k.label}</div>
+                <div style={{ fontSize: 20, fontWeight: 700, color: k.color, marginTop: 6 }}>{k.val}</div>
+              </div>
+            ))}
+          </div>
+
+          <div style={pixaTableWrapStyle}>
+            <div style={{ padding: '14px 16px', borderBottom: '1px solid #eaecf0', background: '#ffffff', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <strong style={{ fontSize: 14, color: '#101828' }}>Kanal Bazlı Kârlılık &amp; İade Özeti</strong>
+            </div>
+            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+              <thead>
                 <tr>
-                  <td colSpan={8} style={{ textAlign: 'center', color: 'var(--muted)' }}>
-                    {profitabilityQ.isLoading ? 'Rapor hesaplanıyor…' : 'Henüz sipariş verisi yok.'}
-                  </td>
+                  <th style={pixaThStyle}>Mağaza / Kanal</th>
+                  <th style={pixaThStyle}>Sipariş</th>
+                  <th style={pixaThStyle}>Kargolanan</th>
+                  <th style={pixaThStyle}>İptal / İade</th>
+                  <th style={pixaThStyle}>İade Oranı</th>
+                  <th style={pixaThStyle}>Brüt Ciro</th>
+                  <th style={pixaThStyle}>Ort. Komisyon</th>
+                  <th style={pixaThStyle}>Tahmini Net Hakediş</th>
                 </tr>
-              )}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {rows.map((row) => (
+                  <tr key={row.accountId} style={{ background: '#ffffff' }}>
+                    <td style={pixaTdStyle}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <ChannelEmblem channel={row.channel} storeName={row.storeName} isEnabled size="xs" />
+                        <strong style={{ color: '#101828' }}>{row.storeName}</strong>
+                      </div>
+                    </td>
+                    <td style={pixaTdStyle}>{row.ordersCount}</td>
+                    <td style={pixaTdStyle}>{row.shippedCount}</td>
+                    <td style={pixaTdStyle}>
+                      {row.cancelledCount} / {row.returnsCount}
+                    </td>
+                    <td style={pixaTdStyle}>
+                      <span style={pixaPillStyle(row.returnRatePct > 15 ? 'danger' : row.returnRatePct > 5 ? 'warning' : 'success')}>
+                        %{row.returnRatePct.toFixed(1)}
+                      </span>
+                    </td>
+                    <td style={pixaTdStyle}>{row.grossRevenueTry.toFixed(2)} ₺</td>
+                    <td style={pixaTdStyle}>
+                      %{row.avgCommissionPct.toFixed(1)} ({row.estimatedCommissionTry.toFixed(2)} ₺)
+                    </td>
+                    <td style={pixaTdStyle}>
+                      <strong style={{ color: '#027a48' }}>{row.estimatedNetTry.toFixed(2)} ₺</strong>
+                    </td>
+                  </tr>
+                ))}
+                {rows.length === 0 && (
+                  <tr>
+                    <td colSpan={8} style={{ textAlign: 'center', padding: 28, color: '#667085' }}>
+                      {profitabilityQ.isLoading ? 'Rapor hesaplanıyor…' : 'Henüz sipariş verisi yok.'}
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
-      )}
+        );
+      })()}
 
       {tab === 'orders' && ordersSubTab === 'invoices' && (
         <div style={{ display: 'grid', gap: 16 }}>
-          <div className="card flush">
-            <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
-              <strong>Fatura Bekleyen Kargolanmış Sevkiyatlar</strong>
-              <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 12 }}>
+            <div style={{ padding: '14px 16px', borderRadius: 12, background: '#ffffff', border: '1px solid #eaecf0' }}>
+              <div style={{ fontSize: 12.5, color: '#475467', fontWeight: 500 }}>Fatura Bekleyen Sevkiyat</div>
+              <div style={{ fontSize: 22, fontWeight: 700, color: '#b54708', marginTop: 6 }}>{pendingInvoicesQ.data?.length ?? 0}</div>
+            </div>
+            <div style={{ padding: '14px 16px', borderRadius: 12, background: '#ffffff', border: '1px solid #eaecf0' }}>
+              <div style={{ fontSize: 12.5, color: '#475467', fontWeight: 500 }}>Pazaryerine İletilen</div>
+              <div style={{ fontSize: 22, fontWeight: 700, color: '#027a48', marginTop: 6 }}>
+                {(invoicesQ.data ?? []).filter((i) => i.status === 'SENT').length}
+              </div>
+            </div>
+            <div style={{ padding: '14px 16px', borderRadius: 12, background: '#ffffff', border: '1px solid #eaecf0' }}>
+              <div style={{ fontSize: 12.5, color: '#475467', fontWeight: 500 }}>Hatalı / Tekrar Bekleyen</div>
+              <div style={{ fontSize: 22, fontWeight: 700, color: '#b42318', marginTop: 6 }}>
+                {(invoicesQ.data ?? []).filter((i) => i.status === 'FAILED').length}
+              </div>
+            </div>
+          </div>
+
+          <div style={pixaTableWrapStyle}>
+            <div style={{ padding: '14px 16px', borderBottom: '1px solid #eaecf0' }}>
+              <strong style={{ color: '#101828' }}>Fatura Bekleyen Kargolanmış Sevkiyatlar</strong>
+              <div style={{ fontSize: 12, color: '#667085', marginTop: 2 }}>
                 Kargo çıkışı e-Fatura/GİB servisinden bağımsız tamamlanır; faturalar buradan sonradan kesilip pazaryerine iletilir.
               </div>
             </div>
-            <table>
+            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead>
                 <tr>
-                  <th>Sipariş No</th>
-                  <th>Kanal / Mağaza</th>
-                  <th>Paket / Takip</th>
-                  <th>Tutar</th>
-                  <th>Durum</th>
-                  <th>İşlem</th>
+                  <th style={pixaThStyle}>Sipariş No</th>
+                  <th style={pixaThStyle}>Kanal / Mağaza</th>
+                  <th style={pixaThStyle}>Paket / Takip</th>
+                  <th style={pixaThStyle}>Tutar</th>
+                  <th style={pixaThStyle}>Durum</th>
+                  <th style={pixaThStyle}>İşlem</th>
                 </tr>
               </thead>
               <tbody>
                 {(pendingInvoicesQ.data ?? []).map((ord) => {
                   const firstPkg = ord.packages[0];
                   return (
-                    <tr key={ord.id}>
-                      <td>{ord.externalOrderNumber ?? ord.externalOrderId}</td>
-                      <td>
-                        <span className="badge info">{ord.account.channel}</span> {ord.account.storeName}
+                    <tr key={ord.id} style={{ background: '#ffffff' }}>
+                      <td style={{ ...pixaTdStyle, fontWeight: 600 }}>{ord.externalOrderNumber ?? ord.externalOrderId}</td>
+                      <td style={pixaTdStyle}>
+                        <ChannelEmblem channel={ord.account.channel} storeName={ord.account.storeName} isEnabled size="xs" />
                       </td>
-                      <td>
+                      <td style={pixaTdStyle}>
                         {firstPkg ? (
                           <span style={{ fontSize: 12 }}>
                             {firstPkg.externalPackageId}
@@ -2684,15 +2849,15 @@ export function MarketplacePanel({ me }: { me: Me }) {
                           '—'
                         )}
                       </td>
-                      <td>{ord.totalAmount != null ? `${Number(ord.totalAmount).toFixed(2)} TL` : '—'}</td>
-                      <td>
-                        <span className="badge warning">Fatura Bekliyor</span>
+                      <td style={pixaTdStyle}>{ord.totalAmount != null ? `${Number(ord.totalAmount).toFixed(2)} ₺` : '—'}</td>
+                      <td style={pixaTdStyle}>
+                        <span style={pixaPillStyle('warning')}>● Fatura Bekliyor</span>
                       </td>
-                      <td>
+                      <td style={pixaTdStyle}>
                         {canManage && (
                           <button
                             type="button"
-                            className="sm primary"
+                            style={pixaNavyBtnStyle}
                             onClick={() =>
                               setInvoiceModal({
                                 orderId: ord.id,
@@ -2715,7 +2880,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                 })}
                 {(pendingInvoicesQ.data ?? []).length === 0 && (
                   <tr>
-                    <td colSpan={6} style={{ textAlign: 'center', color: 'var(--muted)' }}>
+                    <td colSpan={6} style={{ textAlign: 'center', padding: 24, color: '#667085' }}>
                       {pendingInvoicesQ.isLoading
                         ? 'Yükleniyor…'
                         : 'Fatura bekleyen sevkiyat bulunmuyor.'}
@@ -2726,33 +2891,35 @@ export function MarketplacePanel({ me }: { me: Me }) {
             </table>
           </div>
 
-          <div className="card flush">
-            <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
-              <strong>Oluşturulan Pazaryeri Faturaları</strong>
+          <div style={pixaTableWrapStyle}>
+            <div style={{ padding: '14px 16px', borderBottom: '1px solid #eaecf0' }}>
+              <strong style={{ color: '#101828' }}>Oluşturulan Pazaryeri Faturaları</strong>
             </div>
-            <table>
+            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead>
                 <tr>
-                  <th>Fatura No</th>
-                  <th>Tip</th>
-                  <th>Sipariş</th>
-                  <th>ETTN / Link</th>
-                  <th>Durum</th>
-                  <th>Hata / İşlem</th>
+                  <th style={pixaThStyle}>Fatura No</th>
+                  <th style={pixaThStyle}>Tip</th>
+                  <th style={pixaThStyle}>Sipariş</th>
+                  <th style={pixaThStyle}>ETTN / Link</th>
+                  <th style={pixaThStyle}>Durum</th>
+                  <th style={pixaThStyle}>Hata / İşlem</th>
                 </tr>
               </thead>
               <tbody>
                 {(invoicesQ.data ?? []).map((inv) => (
-                  <tr key={inv.id}>
-                    <td>
+                  <tr key={inv.id} style={{ background: '#ffffff' }}>
+                    <td style={pixaTdStyle}>
                       <strong>{inv.invoiceNumber}</strong>
                     </td>
-                    <td>{inv.invoiceType}</td>
-                    <td>
-                      {inv.order.externalOrderNumber ?? inv.order.externalOrderId}{' '}
-                      <span className="badge neutral">{inv.order.account.channel}</span>
+                    <td style={pixaTdStyle}>{inv.invoiceType === 'E_FATURA' ? 'e-Fatura' : 'e-Arşiv'}</td>
+                    <td style={pixaTdStyle}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span>{inv.order.externalOrderNumber ?? inv.order.externalOrderId}</span>
+                        <ChannelEmblem channel={inv.order.account.channel} isEnabled size="xs" />
+                      </div>
                     </td>
-                    <td style={{ fontSize: 12 }}>
+                    <td style={{ ...pixaTdStyle, fontSize: 12 }}>
                       {inv.ettn && <div>ETTN: {inv.ettn}</div>}
                       {inv.publicUrl && (
                         <a href={inv.publicUrl} target="_blank" rel="noreferrer">
@@ -2761,29 +2928,29 @@ export function MarketplacePanel({ me }: { me: Me }) {
                       )}
                       {!inv.ettn && !inv.publicUrl && '—'}
                     </td>
-                    <td>
+                    <td style={pixaTdStyle}>
                       <span
-                        className={`badge ${
+                        style={pixaPillStyle(
                           inv.status === 'SENT'
                             ? 'success'
                             : inv.status === 'FAILED'
                               ? 'danger'
-                              : 'warning'
-                        }`}
+                              : 'warning',
+                        )}
                       >
-                        {inv.status}
+                        ● {formatInvoiceStatus(inv.status)}
                       </span>
                     </td>
-                    <td>
+                    <td style={pixaTdStyle}>
                       {inv.lastError && (
-                        <div style={{ fontSize: 12, color: 'var(--danger)', marginBottom: 4 }}>
+                        <div style={{ fontSize: 12, color: '#b42318', marginBottom: 4 }}>
                           {inv.lastError}
                         </div>
                       )}
                       {canManage && inv.status !== 'SENT' && (
                         <button
                           type="button"
-                          className="sm"
+                          style={pixaOutlineBtnStyle}
                           disabled={sendInvoiceMut.isPending}
                           onClick={() => sendInvoiceMut.mutate(inv.id)}
                         >
@@ -2795,7 +2962,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                 ))}
                 {(invoicesQ.data ?? []).length === 0 && (
                   <tr>
-                    <td colSpan={6} style={{ textAlign: 'center', color: 'var(--muted)' }}>
+                    <td colSpan={6} style={{ textAlign: 'center', padding: 24, color: '#667085' }}>
                       {invoicesQ.isLoading ? 'Yükleniyor…' : 'Henüz fatura kaydı oluşturulmadı.'}
                     </td>
                   </tr>
@@ -2901,6 +3068,8 @@ export function MarketplacePanel({ me }: { me: Me }) {
           </div>
         </>
       )}
+        </div>
+      </div>
 
       {accountModal && (
         <div className="modal-backdrop" onClick={() => setAccountModal(null)}>

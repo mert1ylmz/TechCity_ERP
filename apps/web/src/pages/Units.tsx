@@ -116,6 +116,7 @@ export function Units() {
             onChange={(e) => {
               setSearch(e.target.value);
               setPage(1);
+              setSelected([]);
             }}
             style={{ width: 340 }}
           />
@@ -124,6 +125,7 @@ export function Units() {
             onChange={(e) => {
               setStatus(e.target.value);
               setPage(1);
+              setSelected([]);
             }}
           >
             <option value="">Tüm durumlar</option>
@@ -133,10 +135,25 @@ export function Units() {
               </option>
             ))}
           </select>
+          {(search.trim() || status) && (
+            <button
+              type="button"
+              className="sm"
+              onClick={() => {
+                setSearch('');
+                setStatus('');
+                setPage(1);
+                setSelected([]);
+              }}
+            >
+              Filtreleri Temizle
+            </button>
+          )}
         </div>
       </div>
 
       <div className="card flush">
+        <div className="table-scroll">
         <table>
           <thead>
             <tr>
@@ -215,7 +232,7 @@ export function Units() {
                         onClick={() => setSelectedCardSerial(u.erpSerial.trim())}
                         title="Kalite Kontrol Muayene Kartını Görüntüle"
                       >
-                        📋 QC
+                        📋 KK
                       </button>
                     )}
                   </div>
@@ -238,16 +255,31 @@ export function Units() {
             )}
           </tbody>
         </table>
+        </div>
         {q.data && totalPages > 1 && (
           <div className="pagination">
             <span>
               Sayfa {q.data.page} / {totalPages} (Toplam {q.data.total})
             </span>
             <div style={{ display: 'flex', gap: 8 }}>
-              <button className="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
+              <button
+                className="sm"
+                disabled={page <= 1}
+                onClick={() => {
+                  setPage((p) => p - 1);
+                  setSelected([]);
+                }}
+              >
                 ← Önceki
               </button>
-              <button className="sm" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>
+              <button
+                className="sm"
+                disabled={page >= totalPages}
+                onClick={() => {
+                  setPage((p) => p + 1);
+                  setSelected([]);
+                }}
+              >
                 Sonraki →
               </button>
             </div>

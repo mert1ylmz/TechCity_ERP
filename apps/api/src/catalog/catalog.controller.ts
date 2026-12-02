@@ -192,6 +192,42 @@ export class CatalogController {
   }
 
   @RequirePermissions('catalog.read')
+  @Get('products/urgent-clearance-alerts')
+  listUrgentClearanceAlerts() {
+    return this.svc.listUrgentClearanceAlerts();
+  }
+
+  @RequirePermissions('catalog.write')
+  @Post('products/:id/urgent-clearance')
+  markUrgentClearance(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthUser,
+    @Body() body: { note?: string },
+    @AuditCtx() c: AuditContext,
+  ) {
+    return this.svc.setUrgentClearance(id, user.id, true, body?.note, c);
+  }
+
+  @RequirePermissions('catalog.write')
+  @Delete('products/:id/urgent-clearance')
+  withdrawUrgentClearance(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() c: AuditContext,
+  ) {
+    return this.svc.setUrgentClearance(id, user.id, false, undefined, c);
+  }
+
+  @RequirePermissions('catalog.read')
+  @Post('products/:id/urgent-clearance/ack')
+  acknowledgeUrgentClearance(
+    @Param('id', ParseUUIDPipe) id: string,
+    @AuditCtx() c: AuditContext,
+  ) {
+    return this.svc.acknowledgeUrgentClearanceAlert(id, c);
+  }
+
+  @RequirePermissions('catalog.read')
   @Get('products/:id')
   get(@Param('id', ParseUUIDPipe) id: string) { return this.svc.getProduct(id); }
 

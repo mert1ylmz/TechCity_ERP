@@ -6,9 +6,11 @@ import {
   MarketplaceSyncJobStatus,
 } from '@prisma/client';
 import { AuditContext, AuditService } from '../audit/audit.service';
+import { AuthUser } from '../auth/decorators';
 import { PrismaService } from '../prisma/prisma.service';
 import { AdapterRegistryService } from './core/adapter-registry.service';
 import { CredentialCryptoService } from './core/credential-crypto.service';
+import { assertMarketplaceGradeAuthorization } from './core/grade-policy';
 import {
   CreateMarketplaceAccountDto,
   ListMarketplaceJobsQueryDto,
@@ -164,7 +166,8 @@ export class MarketplaceService {
     return accounts.map(({ credentialsEncrypted: _enc, webhookSecretEncrypted: _wh, ...safe }) => safe);
   }
 
-  async createAccount(dto: CreateMarketplaceAccountDto, auditCtx: AuditContext) {
+  async createAccount(dto: CreateMarketplaceAccountDto, auditCtx: AuditContext, user?: AuthUser) {
+    assertMarketplaceGradeAuthorization(dto.defaultAllowedGrades, user);
     this.validateCredentialsForChannel(dto.channel, dto.credentials);
     const encrypted = this.cryptoSvc.encrypt(dto.credentials);
     const hint = this.cryptoSvc.buildCredentialHint(dto.credentials);
@@ -191,10 +194,18 @@ export class MarketplaceService {
     return safe;
   }
 
-  async updateAccount(id: string, dto: UpdateMarketplaceAccountDto, auditCtx: AuditContext) {
+  async updateAccount(id: string, dto: UpdateMarketplaceAccountDto, auditCtx: AuditContext, user?: AuthUser) {
     const existing = await this.prisma.marketplaceAccount.findUnique({ where: { id } });
     if (!existing) {
       throw new NotFoundException(`Pazaryeri hesabı bulunamadı: ${id}`);
+    }
+    if (dto.defaultAllowedGrades) {
+      const addedD = dto.defaultAllowedGrades.some(
+        (g) => ['D', 'D1', 'D2', 'D3', 'D4', 'D5'].includes(g) && !existing.defaultAllowedGrades.includes(g),
+      );
+      if (addedD || dto.defaultAllowedGrades.some((g) => g.startsWith('E'))) {
+        assertMarketplaceGradeAuthorization(dto.defaultAllowedGrades, user);
+      }
     }
 
     let encrypted: string | undefined;

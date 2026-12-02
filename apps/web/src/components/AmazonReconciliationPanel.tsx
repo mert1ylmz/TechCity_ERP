@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, apiForm } from '../api';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 
 interface ReconciliationData {
   batch: { id: string; referenceNo: string; supplierChannel: string };
@@ -106,6 +107,7 @@ export function AmazonReconciliationPanel({
   isSystemAdmin: boolean;
 }) {
   const qc = useQueryClient();
+  const { prompt } = useUiFeedback();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -247,14 +249,24 @@ export function AmazonReconciliationPanel({
   };
 
   const handleResolveCase = async (caseId: string, decision: 'APPROVE' | 'DISPUTE' | 'CLOSE') => {
-    const note = window.prompt(
-      decision === 'APPROVE'
-        ? 'Onay gerekçesini girin (zorunlu):'
-        : decision === 'DISPUTE'
-          ? 'İtiraz / iade faturası notunu girin (zorunlu):'
-          : 'Kapatma notunu girin (zorunlu):',
-      decision === 'APPROVE' ? 'Yönetici onayı verildi' : 'Amazon ile itiraz süreci başlatıldı',
-    );
+    const note = await prompt({
+      title:
+        decision === 'APPROVE'
+          ? 'Uyuşmazlığı Onayla'
+          : decision === 'DISPUTE'
+            ? 'İtiraz Süreci Başlat'
+            : 'Uyuşmazlığı Kapat',
+      message:
+        decision === 'APPROVE'
+          ? 'Onay gerekçesini girin (zorunlu):'
+          : decision === 'DISPUTE'
+            ? 'İtiraz / iade faturası notunu girin (zorunlu):'
+            : 'Kapatma notunu girin (zorunlu):',
+      defaultValue: decision === 'APPROVE' ? 'Yönetici onayı verildi' : 'Amazon ile itiraz süreci başlatıldı',
+      required: true,
+      confirmLabel: 'Kararı Kaydet',
+      danger: decision === 'DISPUTE',
+    });
     if (!note || !note.trim()) return;
     setBusy(true);
     setError('');

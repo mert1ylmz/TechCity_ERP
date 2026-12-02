@@ -3,6 +3,7 @@ import {
   Controller,
   Headers,
   NotFoundException,
+  Optional,
   Param,
   ParseUUIDPipe,
   Post,
@@ -14,6 +15,8 @@ import { Public } from '../../auth/decorators';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CredentialCryptoService } from '../core/credential-crypto.service';
 import { MarketplaceLogService } from '../logging/marketplace-log.service';
+import { MarketplaceOrderService } from '../orders/marketplace-order.service';
+import { MarketplaceReturnService } from '../returns/marketplace-return.service';
 
 @Controller('marketplace/webhooks')
 export class MarketplaceWebhookController {
@@ -21,6 +24,8 @@ export class MarketplaceWebhookController {
     private readonly prisma: PrismaService,
     private readonly cryptoSvc: CredentialCryptoService,
     private readonly logSvc: MarketplaceLogService,
+    @Optional() private readonly orderSvc?: MarketplaceOrderService,
+    @Optional() private readonly returnSvc?: MarketplaceReturnService,
   ) {}
 
   @Public()
@@ -64,6 +69,19 @@ export class MarketplaceWebhookController {
       responseBody: { accepted: true },
       latencyMs: 0,
     });
+
+    const payloadObj = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const eventHint = `${payloadObj.eventType ?? ''} ${payloadObj.type ?? ''} ${payloadObj.event ?? ''}`.toUpperCase();
+    const isReturnEvent =
+      eventHint.includes('RETURN') ||
+      eventHint.includes('CLAIM') ||
+      Boolean(payloadObj.claimId || payloadObj.externalClaimId);
+
+    if (isReturnEvent && this.returnSvc) {
+      void this.returnSvc.syncReturnsFromAccount(account.id, { userId: undefined }).catch(() => {});
+    } else if (this.orderSvc) {
+      void this.orderSvc.syncOrdersFromAccount(account.id, { userId: undefined }).catch(() => {});
+    }
 
     return { accepted: true, correlationId };
   }

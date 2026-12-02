@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import {
   BarcodeType,
   MarketplaceChannel,
@@ -9,6 +9,7 @@ import {
 import { AuditContext, AuditService } from '../../audit/audit.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterRegistryService } from '../core/adapter-registry.service';
+import { MarketplaceEventsService } from '../events/marketplace-events.service';
 import {
   BatchSubmissionResult,
   ExternalCatalogMatch,
@@ -45,6 +46,7 @@ export class MarketplacePublishService {
     private readonly pricingSvc: MarketplacePricingService,
     private readonly outbox: MarketplaceOutboxService,
     private readonly audit: AuditService,
+    @Optional() private readonly events?: MarketplaceEventsService,
   ) {}
 
   async validateListingForPublish(
@@ -151,7 +153,11 @@ export class MarketplacePublishService {
       };
     }
 
-    const rawImages = [product.imageUrl, ...(product.images ?? [])]
+    const custom = ((listing as unknown as { customPayloadJson?: Record<string, unknown> | null }).customPayloadJson ?? {}) as Record<string, unknown>;
+    const customImages = Array.isArray(custom.images)
+      ? custom.images.filter((u): u is string => typeof u === 'string' && Boolean(u.trim()))
+      : [];
+    const rawImages = (customImages.length > 0 ? customImages : [product.imageUrl, ...(product.images ?? [])])
       .filter((u): u is string => Boolean(u?.trim()))
       .filter((u, idx, arr) => arr.indexOf(u) === idx);
     const httpsImages = rawImages.filter((u) => /^https:\/\//i.test(u));
@@ -197,14 +203,36 @@ export class MarketplacePublishService {
       }
     }
 
-    const title = listing.equivalenceGroup?.canonicalName || product.name;
+    const effectiveGrades =
+      (listing.allowedGrades?.length ?? 0) > 0
+        ? listing.allowedGrades
+        : (listing.account?.defaultAllowedGrades ?? []);
+    const isOutletListing = effectiveGrades.includes('C');
+
+    const baseTitle =
+      (typeof custom.title === 'string' && custom.title.trim()) ||
+      listing.equivalenceGroup?.canonicalName ||
+      product.name;
+    const title =
+      isOutletListing && !/\boutlet\b/i.test(baseTitle)
+        ? `${baseTitle} - Outlet`
+        : baseTitle;
+
+    const baseDescription =
+      (typeof custom.description === 'string' && custom.description.trim()) ||
+      product.description ||
+      title;
+    const description =
+      isOutletListing && !/\boutlet\b/i.test(baseDescription)
+        ? `${baseDescription}\n\n[Outlet Ürün - C Kalite Derecesi]`
+        : baseDescription;
     const payloadPreview: NormalizedCatalogPayload | null = catMapping
       ? {
           externalSku: effectiveSku || '',
           productMainId: product.id,
           barcode: effectiveBarcode || '',
           title,
-          description: product.description || title,
+          description,
           externalCategoryId: catMapping.externalCategoryId,
           salePrice: priceCalc.computedPrice,
           listPrice: priceCalc.listPrice,
@@ -413,6 +441,17 @@ export class MarketplacePublishService {
         syncJobId: res.syncJobId,
       });
 
+      this.events?.emit({
+        type: 'LISTING_PUBLISHED',
+        channel: listing.account.channel,
+        accountId: listing.accountId,
+        storeName: listing.account.storeName,
+        listingId: listing.id,
+        remainingStock: offer.quantity,
+        title: 'Ürün Satışa Açıldı',
+        message: `${offer.externalSku} (${listing.account.storeName} · ${listing.account.channel}) satışa açıldı.`,
+      });
+
       return {
         listingId: listing.id,
         publishMode: MarketplacePublishMode.CATALOG_MATCH,
@@ -464,6 +503,17 @@ export class MarketplacePublishService {
       softLaunchZeroStock: Boolean(options?.softLaunchZeroStock),
       externalBatchId: res.externalBatchId,
       syncJobId: res.syncJobId,
+    });
+
+    this.events?.emit({
+      type: 'LISTING_PUBLISHED',
+      channel: listing.account.channel,
+      accountId: listing.accountId,
+      storeName: listing.account.storeName,
+      listingId: listing.id,
+      remainingStock: validation.payloadPreview.quantity,
+      title: 'Ürün Kataloğa Gönderildi',
+      message: `${validation.payloadPreview.externalSku} (${listing.account.storeName} · ${listing.account.channel}) katalog yayınına gönderildi.`,
     });
 
     return {

@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import {
   LocationType,
   MarketplaceReturnDecision,
@@ -11,6 +11,7 @@ import { AuditContext, AuditService } from '../../audit/audit.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterRegistryService } from '../core/adapter-registry.service';
 import { CreateManualReturnDto, DecideReturnDto } from '../dto';
+import { MarketplaceEventsService } from '../events/marketplace-events.service';
 import { MarketplaceStockService } from '../sync/marketplace-stock.service';
 
 @Injectable()
@@ -20,6 +21,7 @@ export class MarketplaceReturnService {
     private readonly registry: AdapterRegistryService,
     private readonly stockSvc: MarketplaceStockService,
     private readonly audit: AuditService,
+    @Optional() private readonly events?: MarketplaceEventsService,
   ) {}
 
   listReturns(filter?: { accountId?: string; status?: MarketplaceReturnStatus; limit?: number }) {
@@ -87,7 +89,7 @@ export class MarketplaceReturnService {
           })
         : null;
 
-      await this.prisma.marketplaceReturn.create({
+      const createdReturn = await this.prisma.marketplaceReturn.create({
         data: {
           accountId: account.id,
           orderId: linkedOrder?.id ?? null,
@@ -102,6 +104,15 @@ export class MarketplaceReturnService {
         },
       });
       createdCount += 1;
+      this.events?.emit({
+        type: 'RETURN_CREATED',
+        channel: account.channel,
+        accountId: account.id,
+        storeName: account.storeName,
+        returnId: createdReturn.id,
+        title: `Yeni İade Talebi (${account.channel})`,
+        message: `${r.externalOrderId || r.externalClaimId} · ${r.reason || 'İade talebi açıldı'}`,
+      });
     }
 
     await this.audit.log(auditCtx, 'MARKETPLACE_RETURNS_SYNC', 'MarketplaceAccount', account.id, undefined, {
@@ -149,6 +160,16 @@ export class MarketplaceReturnService {
 
     await this.audit.log(auditCtx, 'MARKETPLACE_RETURN_CREATE', 'MarketplaceReturn', created.id, undefined, {
       externalClaimId: created.externalClaimId,
+    });
+
+    this.events?.emit({
+      type: 'RETURN_CREATED',
+      channel: account.channel,
+      accountId: account.id,
+      storeName: account.storeName,
+      returnId: created.id,
+      title: `İade Kaydı Oluşturuldu (${account.channel})`,
+      message: `${created.externalOrderId || created.externalClaimId} · ${dto.productName || dto.reasonText || 'İade'}`,
     });
 
     return created;

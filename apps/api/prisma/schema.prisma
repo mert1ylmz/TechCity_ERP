@@ -174,9 +174,14 @@ model Product {
   pixaReviewedAt      DateTime?
   pixaReviewedById    String?
   pixaReviewedByName  String?
-  enrichmentStatus    EnrichmentStatus @default(NONE)
-  enrichmentData      Json?
-  createdAt           DateTime         @default(now())
+  enrichmentStatus           EnrichmentStatus @default(NONE)
+  enrichmentData             Json?
+  isUrgentClearance          Boolean          @default(false)
+  urgentClearanceMarkedAt    DateTime?
+  urgentClearanceMarkedById  String?
+  urgentClearanceNote        String?
+  urgentClearanceLastAlertAt DateTime?
+  createdAt                  DateTime         @default(now())
   updatedAt           DateTime         @updatedAt
   version             Int              @default(1)
   isModular           Boolean          @default(false)
@@ -252,6 +257,9 @@ model Variant {
   salePrice           Decimal?                 @db.Decimal(12, 2) // Satış fiyatı
   vatRate             Int                      @default(20) // KDV oranı (%20 varsayılan)
   status              ProductStatus            @default(DRAFT)
+  dummyStockBalance   Int                      @default(0) // Negatif değer: pazaryerine açılan dummy stok adedi (örn: -5 => +5 satışa açık)
+  dummyStockUpdatedAt DateTime?
+  dummyStockUpdatedById String?
   createdAt           DateTime                 @default(now())
   updatedAt           DateTime                 @updatedAt
   product             Product                  @relation(fields: [productId], references: [id])
@@ -523,6 +531,8 @@ model Unit {
   qcGrade             QcGrade?
   conditionTag        ConditionTag    @default(NORMAL)
   qcNotes             String?
+  isPriorityQc        Boolean         @default(false)
+  priorityOrderId     String?
   locationId          String?
   createdAt           DateTime        @default(now())
   updatedAt           DateTime        @updatedAt
@@ -1113,6 +1123,8 @@ model MarketplaceListing {
   safetyStock        Int                      @default(0)
   stockVersion       Int                      @default(1)
   priceRuleJson      Json?
+  customPayloadJson  Json?
+  autoSyncOnEdit     Boolean                  @default(true)
   minAllowedPrice    Decimal?                 @db.Decimal(12, 2)
   lastSyncedStock    Int?
   lastSyncedPrice    Decimal?                 @db.Decimal(12, 2)
@@ -1212,6 +1224,7 @@ model MarketplaceOrder {
   orderedAt           DateTime?
   cargoDeadlineAt     DateTime?
   rawPayloadJson      Json?
+  awaitingQcAllocation Boolean               @default(false)
   createdAt           DateTime               @default(now())
   updatedAt           DateTime               @updatedAt
   account             MarketplaceAccount     @relation(fields: [accountId], references: [id], onDelete: Cascade)
@@ -1748,4 +1761,46 @@ model SparePartTransaction {
   schemaPart       SchemaPart @relation(fields: [schemaPartId], references: [id], onDelete: Cascade)
 
   @@index([schemaPartId, createdAt])
+}
+
+model ConsumableItem {
+  id                String                    @id @default(uuid())
+  code              String                    @unique
+  name              String
+  unit              String                    @default("ADET")
+  mainStockQty      Int                       @default(0)
+  lowStockThreshold Int                       @default(5)
+  isActive          Boolean                   @default(true)
+  createdAt         DateTime                  @default(now())
+  updatedAt         DateTime                  @updatedAt
+  staffInventories  StaffConsumableInventory[]
+  transactions      ConsumableTransaction[]
+}
+
+model StaffConsumableInventory {
+  id                String         @id @default(uuid())
+  userId            String
+  consumableId      String
+  quantityAvailable Int            @default(0)
+  updatedAt         DateTime       @updatedAt
+  consumable        ConsumableItem @relation(fields: [consumableId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, consumableId])
+  @@index([userId])
+}
+
+model ConsumableTransaction {
+  id              String         @id @default(uuid())
+  consumableId    String
+  transactionType String         // RESTOCK | ASSIGN | USE | RETURN
+  quantity        Int
+  userId          String?
+  unitId          String?
+  performedById   String
+  note            String?
+  createdAt       DateTime       @default(now())
+  consumable      ConsumableItem @relation(fields: [consumableId], references: [id], onDelete: Cascade)
+
+  @@index([consumableId, createdAt])
+  @@index([userId, createdAt])
 }

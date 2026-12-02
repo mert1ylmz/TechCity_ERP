@@ -49,7 +49,7 @@ export function ProductDetail({ me }: { me: Me }) {
   const { id } = useParams();
   const nav = useNavigate();
   const qc = useQueryClient();
-  const { confirm } = useUiFeedback();
+  const { confirm, prompt } = useUiFeedback();
   const [error, setError] = useState<{ message: string; problems?: string[] } | null>(null);
   const [warning, setWarning] = useState('');
   const [success, setSuccess] = useState('');
@@ -124,6 +124,7 @@ export function ProductDetail({ me }: { me: Me }) {
   const refresh = () => {
     qc.invalidateQueries({ queryKey: key });
     qc.invalidateQueries({ queryKey: ['products'] });
+    qc.invalidateQueries({ queryKey: ['urgent-clearance-alerts'] });
     qc.invalidateQueries({ queryKey: ['equivalence-groups'] });
     qc.invalidateQueries({ queryKey: ['equivalence-detail'] });
   };
@@ -867,6 +868,83 @@ export function ProductDetail({ me }: { me: Me }) {
         </div>
       )}
 
+      {/* Acil Elden Çıkarılacak Ürün Durumu & 15 Günlük Hatırlatma */}
+      <div
+        style={{
+          marginBottom: 14,
+          padding: '10px 14px',
+          borderRadius: 8,
+          border: `1.5px solid ${(p as any).isUrgentClearance ? '#fca5a5' : 'var(--border)'}`,
+          background: (p as any).isUrgentClearance ? '#fef2f2' : 'var(--surface-subtle)',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: 10,
+          flexWrap: 'wrap',
+        }}
+      >
+        {(p as any).isUrgentClearance ? (
+          <>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 13, color: '#991b1b' }}>
+                🚨 Acil Elden Çıkarılacak Ürün (15 Günlük Uyarı Aktif)
+              </div>
+              <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                İşaretlenme:{' '}
+                {(p as any).urgentClearanceMarkedAt
+                  ? new Date((p as any).urgentClearanceMarkedAt).toLocaleDateString('tr-TR')
+                  : '—'}
+                {(p as any).urgentClearanceNote ? ` · Not: ${(p as any).urgentClearanceNote}` : ''}
+              </div>
+            </div>
+            {can('catalog.write') && (
+              <button
+                type="button"
+                className="sm"
+                onClick={async () => {
+                  await run(() => api(`/catalog/products/${p.id}/urgent-clearance`, { method: 'DELETE' }));
+                  setSuccess('✓ Acil elden çıkarma işareti geri çekildi.');
+                }}
+              >
+                ↩️ İşareti Geri Çek
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <span className="muted" style={{ fontSize: 12.5 }}>
+              🚨 Stoktaki ürünü acil elden çıkarılacak olarak işaretleyip her 15 günde bir hatırlatma alabilirsiniz.
+            </span>
+            {can('catalog.write') && (
+              <button
+                type="button"
+                className="sm danger"
+                onClick={async () => {
+                  const note = await prompt({
+                    title: '🚨 Acil Elden Çıkarılacak İşaretle',
+                    message: 'Bu ürün acil elden çıkarılacak olarak işaretlenecek ve 15 günde bir hatırlatma verilecektir. İsteğe bağlı not ekleyebilirsiniz:',
+                    placeholder: 'Örn: Sezon sonu, hızlı satış gerekli…',
+                    required: false,
+                    confirmLabel: 'İşaretle',
+                    danger: true,
+                  });
+                  if (note === null) return;
+                  await run(() =>
+                    api(`/catalog/products/${p.id}/urgent-clearance`, {
+                      method: 'POST',
+                      body: JSON.stringify({ note: note.trim() || undefined }),
+                    }),
+                  );
+                  setSuccess('✓ Ürün acil elden çıkarılacak olarak işaretlendi (15 günde bir uyarı verilecek).');
+                }}
+              >
+                🚨 Acil Elden Çıkarılacak İşaretle
+              </button>
+            )}
+          </>
+        )}
+      </div>
+
       <div style={{ marginBottom: 14 }}>
         <div
           style={{
@@ -892,7 +970,7 @@ export function ProductDetail({ me }: { me: Me }) {
           <div style={{ marginTop: 8 }}>
             <InteractivePartSchema
               productId={p.id}
-              canManage={can('qc.manage') || can('catalog.write')}
+              canManage={can('catalog.write')}
             />
           </div>
         )}

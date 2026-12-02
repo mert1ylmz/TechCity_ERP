@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, apiForm, tokens } from '../api';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 
 interface PixaStats {
   total: number;
@@ -84,6 +85,7 @@ const EMPTY_MAPPING: PixaColumnMapping = {
 
 export function PixaSourcePanel() {
   const qc = useQueryClient();
+  const { confirm } = useUiFeedback();
   const [primaryFile, setPrimaryFile] = useState<File | null>(null);
   const [secondaryFile, setSecondaryFile] = useState<File | null>(null);
   const [inspect, setInspect] = useState<PixaInspectResponse | null>(null);
@@ -187,7 +189,13 @@ export function PixaSourcePanel() {
   };
 
   const handleClearAll = async () => {
-    if (!window.confirm('Dahili Pixa veri havuzundaki TÜM kayıtlar silinecek. Emin misiniz?')) return;
+    const ok = await confirm({
+      title: '⚠️ Veri Havuzunu Temizle',
+      message: 'Dahili Pixa veri havuzundaki TÜM kayıtlar silinecek. Emin misiniz?',
+      confirmLabel: 'Tümünü Sil',
+      danger: true,
+    });
+    if (!ok) return;
     setError(null);
     setBusy(true);
     try {

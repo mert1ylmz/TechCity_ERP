@@ -64,7 +64,7 @@ describe('TrendyolAdapter', () => {
     expect(res.ok).toBe(true);
     expect(res.message).toContain('42');
     expect(fetchSpy).toHaveBeenCalledWith(
-      'https://apigw.trendyol.com/integration/product/sellers/123456/products?page=0&size=1',
+      'https://apigw.trendyol.com/integration/product/sellers/123456/products/approved?page=0&size=1',
       expect.objectContaining({
         headers: expect.objectContaining({
           Authorization: `Basic ${Buffer.from('ty-key:ty-secret').toString('base64')}`,

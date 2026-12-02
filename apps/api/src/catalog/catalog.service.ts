@@ -1849,4 +1849,137 @@ export class CatalogService {
       variantCount: variants.length,
     };
   }
+
+  // ── Acil Elden Çıkarılacak Ürünler (15 Günlük Hatırlatma & Yetkili Geri Çekme) ──
+
+  async setUrgentClearance(
+    productId: string,
+    userId: string,
+    enable: boolean,
+    note?: string,
+    ctx?: AuditContext,
+  ) {
+    const product = await this.prisma.product.findUnique({ where: { id: productId } });
+    if (!product) throw new NotFoundException(`Ürün bulunamadı: ${productId}`);
+
+    const now = new Date();
+    const updated = await this.prisma.product.update({
+      where: { id: productId },
+      data: enable
+        ? {
+            isUrgentClearance: true,
+            urgentClearanceMarkedAt: product.isUrgentClearance && product.urgentClearanceMarkedAt ? product.urgentClearanceMarkedAt : now,
+            urgentClearanceMarkedById: userId,
+            urgentClearanceNote: note?.trim() || product.urgentClearanceNote || null,
+            urgentClearanceLastAlertAt: product.isUrgentClearance && product.urgentClearanceLastAlertAt ? product.urgentClearanceLastAlertAt : now,
+          }
+        : {
+            isUrgentClearance: false,
+            urgentClearanceMarkedAt: null,
+            urgentClearanceMarkedById: null,
+            urgentClearanceNote: null,
+            urgentClearanceLastAlertAt: null,
+          },
+    });
+
+    if (ctx) {
+      await this.audit.log(
+        ctx,
+        enable ? 'PRODUCT_URGENT_CLEARANCE_MARK' : 'PRODUCT_URGENT_CLEARANCE_WITHDRAW',
+        'Product',
+        product.id,
+        { isUrgentClearance: product.isUrgentClearance },
+        { isUrgentClearance: enable, note: note?.trim() || null },
+      );
+    }
+
+    return updated;
+  }
+
+  async acknowledgeUrgentClearanceAlert(productId: string, ctx?: AuditContext) {
+    const product = await this.prisma.product.findUnique({ where: { id: productId } });
+    if (!product) throw new NotFoundException(`Ürün bulunamadı: ${productId}`);
+    if (!product.isUrgentClearance) {
+      throw new BadRequestException('Bu ürün elden çıkarılacak olarak işaretli değil.');
+    }
+
+    const updated = await this.prisma.product.update({
+      where: { id: productId },
+      data: { urgentClearanceLastAlertAt: new Date() },
+    });
+
+    if (ctx) {
+      await this.audit.log(ctx, 'PRODUCT_URGENT_CLEARANCE_ACK', 'Product', product.id, undefined, {
+        urgentClearanceLastAlertAt: updated.urgentClearanceLastAlertAt,
+      });
+    }
+    return updated;
+  }
+
+  async listUrgentClearanceAlerts() {
+    const products = await this.prisma.product.findMany({
+      where: { isUrgentClearance: true },
+      include: {
+        brand: { select: { name: true } },
+        category: { select: { name: true } },
+        variants: {
+          select: {
+            id: true,
+            sku: true,
+            salePrice: true,
+            units: {
+              where: { status: { notIn: ['SOLD', 'SCRAP'] } },
+              select: { id: true, status: true },
+            },
+          },
+        },
+      },
+      orderBy: [{ urgentClearanceMarkedAt: 'asc' }],
+    });
+
+    const userIds = Array.from(
+      new Set(products.map((p) => p.urgentClearanceMarkedById).filter((x): x is string => Boolean(x))),
+    );
+    const users = userIds.length
+      ? await this.prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, fullName: true } })
+      : [];
+    const userMap = new Map(users.map((u) => [u.id, u.fullName]));
+
+    const nowMs = Date.now();
+    const DAY_MS = 24 * 60 * 60 * 1000;
+
+    return products.map((p) => {
+      const markedAt = p.urgentClearanceMarkedAt ?? p.createdAt;
+      const lastAlertAt = p.urgentClearanceLastAlertAt ?? markedAt;
+      const daysSinceMarked = Math.max(0, Math.floor((nowMs - markedAt.getTime()) / DAY_MS));
+      const daysSinceLastAlert = Math.max(0, Math.floor((nowMs - lastAlertAt.getTime()) / DAY_MS));
+      const nextAlertAt = new Date(lastAlertAt.getTime() + 15 * DAY_MS).toISOString();
+      const isAlertDue = daysSinceLastAlert >= 15;
+      const stockCount = p.variants.reduce((s, v) => s + v.units.length, 0);
+      const sellableCount = p.variants.reduce(
+        (s, v) => s + v.units.filter((u) => u.status === 'SELLABLE').length,
+        0,
+      );
+
+      return {
+        id: p.id,
+        name: p.name,
+        imageUrl: p.imageUrl,
+        brandName: p.brand?.name ?? null,
+        categoryName: p.category?.name ?? null,
+        sku: p.variants[0]?.sku ?? null,
+        stockCount,
+        sellableCount,
+        note: p.urgentClearanceNote,
+        markedAt: markedAt.toISOString(),
+        markedByName: p.urgentClearanceMarkedById ? (userMap.get(p.urgentClearanceMarkedById) ?? 'Yetkili') : null,
+        lastAlertAt: lastAlertAt.toISOString(),
+        nextAlertAt,
+        daysSinceMarked,
+        daysSinceLastAlert,
+        daysRemainingForNextAlert: Math.max(0, 15 - daysSinceLastAlert),
+        isAlertDue,
+      };
+    });
+  }
 }

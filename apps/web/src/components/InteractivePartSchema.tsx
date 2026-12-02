@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 
 interface SchemaPart {
   id: string;
@@ -21,6 +22,8 @@ interface ProductSchemaData {
   version: number;
   baseImageUrl: string;
   status: string;
+  gridCols?: number;
+  gridRows?: number;
   parts: SchemaPart[];
 }
 
@@ -32,10 +35,12 @@ interface Props {
   canManage?: boolean;
   onNotice?: (msg: string) => void;
   onError?: (msg: string) => void;
+  onPartStatusesChange?: (statuses: Record<string, 'SCRATCH' | 'DAMAGED' | 'MISSING'>) => void;
 }
 
-export function InteractivePartSchema({ productId, unitId, unitGrade, defaultImageUrl, canManage, onNotice, onError }: Props) {
+export function InteractivePartSchema({ productId, unitId, unitGrade, defaultImageUrl, canManage, onNotice, onError, onPartStatusesChange }: Props) {
   const qc = useQueryClient();
+  const { confirm } = useUiFeedback();
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [addingPin, setAddingPin] = useState<{ x: number; y: number; targetX?: number; targetY?: number } | null>(null);
   const [pendingTarget, setPendingTarget] = useState<{ x: number; y: number } | null>(null);
@@ -47,6 +52,9 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
   const [movingPinId, setMovingPinId] = useState<string | null>(null);
   const [draggingPin, setDraggingPin] = useState<{ id: string; x: number; y: number } | null>(null);
   const [showPins, setShowPins] = useState(false);
+  const [partStatusMap, setPartStatusMap] = useState<Record<string, 'SCRATCH' | 'DAMAGED' | 'MISSING'>>({});
+  const [magnifierEnabled, setMagnifierEnabled] = useState(false);
+  const [magnifierPos, setMagnifierPos] = useState<{ pxX: number; pxY: number; w: number; h: number } | null>(null);
   const [showSimilarModal, setShowSimilarModal] = useState(false);
   const [selectedSimilarIds, setSelectedSimilarIds] = useState<string[]>([]);
   const [newProdCpTitle, setNewProdCpTitle] = useState('');
@@ -216,6 +224,16 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
           </span>
         </div>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button
+            type="button"
+            className={`sm ${magnifierEnabled ? 'primary' : ''}`}
+            onClick={() => {
+              setMagnifierEnabled((v) => !v);
+              setMagnifierPos(null);
+            }}
+          >
+            {magnifierEnabled ? '🔍 Büyüteç Açık' : '🔍 Büyüteç'}
+          </button>
           <button type="button" className="sm" onClick={() => setShowPins((v) => !v)}>
             {showPins ? '👁️ Pinleri Gizle' : '👁️ Pinleri Göster'}
           </button>
@@ -277,7 +295,13 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
               className="sm danger"
               disabled={busy}
               onClick={async () => {
-                if (!window.confirm('Bu parça şemasını ve bağlı pinlerini silmek istediğinize emin misiniz?')) return;
+                const ok = await confirm({
+                  title: '⚠️ Parça Şemasını Sil',
+                  message: 'Bu parça şemasını ve bağlı pinlerini silmek istediğinize emin misiniz?',
+                  confirmLabel: 'Şemayı Sil',
+                  danger: true,
+                });
+                if (!ok) return;
                 setBusy(true);
                 try {
                   await api(`/qc/schemas/${schema.id}`, { method: 'DELETE' });
@@ -350,16 +374,24 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(340px, 520px) 1fr', gap: 16, alignItems: 'stretch' }}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 16, alignItems: 'stretch' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxWidth: canManage ? 980 : '100%', width: '100%' }}>
           <div
-            style={{ position: 'relative', borderRadius: 8, overflow: 'hidden', border: '1px solid var(--border)', background: '#fff', cursor: canManage ? 'crosshair' : 'default', userSelect: 'none' }}
+            style={{ position: 'relative', borderRadius: 8, overflow: 'hidden', border: '1px solid var(--border)', background: '#fff', cursor: magnifierEnabled ? 'zoom-in' : canManage ? 'crosshair' : 'default', userSelect: 'none' }}
           onPointerMove={(e) => {
-            if (!draggingPin || !canManage) return;
             const rect = e.currentTarget.getBoundingClientRect();
-            const x = Math.min(98, Math.max(2, Number((((e.clientX - rect.left) / rect.width) * 100).toFixed(2))));
-            const y = Math.min(98, Math.max(2, Number((((e.clientY - rect.top) / rect.height) * 100).toFixed(2))));
-            setDraggingPin({ id: draggingPin.id, x, y });
+            const pxX = Math.min(rect.width, Math.max(0, e.clientX - rect.left));
+            const pxY = Math.min(rect.height, Math.max(0, e.clientY - rect.top));
+            const x = Math.min(99, Math.max(1, Number(((pxX / rect.width) * 100).toFixed(2))));
+            const y = Math.min(99, Math.max(1, Number(((pxY / rect.height) * 100).toFixed(2))));
+            if (magnifierEnabled) {
+              setMagnifierPos({ pxX, pxY, w: rect.width, h: rect.height });
+            }
+            if (!draggingPin || !canManage) return;
+            setDraggingPin({ id: draggingPin.id, x: Math.min(98, Math.max(2, x)), y: Math.min(98, Math.max(2, y)) });
+          }}
+          onPointerLeave={() => {
+            if (magnifierEnabled) setMagnifierPos(null);
           }}
           onPointerUp={async () => {
             if (!draggingPin || !canManage) return;
@@ -459,207 +491,172 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
               )}
             </svg>
           )}
-          {showPins && schema.parts.map((pt) => {
-            const isSel = selectedIds.includes(pt.id);
-            const posX = draggingPin?.id === pt.id ? draggingPin.x : Number(pt.coordX);
-            const posY = draggingPin?.id === pt.id ? draggingPin.y : Number(pt.coordY);
+          {(showPins || !canManage) && schema.parts.length > 0 && (() => {
+            const n = schema.parts.length;
+            const cols = n <= 4 ? 2 : n <= 9 ? 3 : n <= 12 ? 4 : 5;
+            const rows = Math.ceil(n / cols);
+            const sortedParts = [...schema.parts].sort((a, b) => (Number(a.partCode) || 0) - (Number(b.partCode) || 0));
             return (
-              <button
-                key={pt.id}
-                type="button"
-                title={`${pt.partCode} — ${pt.partName}${canManage ? ' (Sürükleyerek taşıyabilirsiniz)' : ''}`}
-                onPointerDown={(ev) => {
-                  if (!canManage) return;
-                  ev.stopPropagation();
-                  setDraggingPin({ id: pt.id, x: Number(pt.coordX), y: Number(pt.coordY) });
-                }}
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  togglePart(pt.id);
-                }}
+              <div
                 style={{
                   position: 'absolute',
-                  left: `${posX}%`,
-                  top: `${posY}%`,
-                  transform: 'translate(-50%, -50%)',
-                  width: 20,
-                  height: 20,
-                  padding: 0,
-                  borderRadius: 999,
-                  border: '1.5px solid #fff',
-                  background: isSel ? '#dc2626' : 'rgba(234, 88, 12, 0.92)',
-                  color: '#fff',
-                  fontSize: 9.5,
-                  fontWeight: 700,
-                  lineHeight: '18px',
-                  textAlign: 'center',
-                  cursor: canManage ? 'grab' : 'pointer',
-                  boxShadow: '0 1px 4px rgba(0,0,0,0.35)',
+                  top: '16%',
+                  left: '2.5%',
+                  right: '2.5%',
+                  bottom: '2.5%',
+                  display: 'grid',
+                  gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+                  gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))`,
+                  gap: 4,
+                  pointerEvents: 'none',
+                  zIndex: 5,
                 }}
               >
-                {pt.partCode}
-              </button>
+                {sortedParts.map((pt) => {
+                  const isSel = selectedIds.includes(pt.id);
+                  const partStatus = partStatusMap[pt.id] ?? null;
+                  const toggleCellStatus = (nextStatus: 'SCRATCH' | 'DAMAGED' | 'MISSING') => {
+                    const nextMap = { ...partStatusMap };
+                    if (partStatus === nextStatus) {
+                      delete nextMap[pt.id];
+                      if (isSel) togglePart(pt.id);
+                    } else {
+                      nextMap[pt.id] = nextStatus;
+                      if (!isSel) togglePart(pt.id);
+                    }
+                    setPartStatusMap(nextMap);
+                    onPartStatusesChange?.(nextMap);
+                  };
+                  return (
+                    <div
+                      key={pt.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        justifyContent: 'center',
+                        paddingTop: 2,
+                      }}
+                    >
+                      <div
+                        title={`${pt.partCode} — ${pt.partName}`}
+                        onClick={(ev) => ev.stopPropagation()}
+                        style={{
+                          pointerEvents: 'auto',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'center',
+                          gap: 2,
+                          padding: '2px 4px',
+                          borderRadius: 6,
+                          border: `1.5px solid ${partStatus === 'DAMAGED' ? '#dc2626' : partStatus === 'SCRATCH' ? '#d97706' : partStatus === 'MISSING' ? '#475569' : '#cbd5e1'}`,
+                          background: 'rgba(255, 255, 255, 0.94)',
+                          boxShadow: '0 2px 6px rgba(0,0,0,0.28)',
+                        }}
+                      >
+                        <span style={{ fontSize: 9.5, fontWeight: 800, color: '#0f172a', lineHeight: 1 }}>#{pt.partCode}</span>
+                        <div style={{ display: 'flex', gap: 2 }}>
+                          <button
+                            type="button"
+                            onClick={() => toggleCellStatus('SCRATCH')}
+                            style={{
+                              padding: '1px 4px',
+                              fontSize: 8.5,
+                              fontWeight: 700,
+                              borderRadius: 3,
+                              border: '1px solid #d97706',
+                              background: partStatus === 'SCRATCH' ? '#d97706' : '#fff',
+                              color: partStatus === 'SCRATCH' ? '#fff' : '#d97706',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Çizik
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleCellStatus('DAMAGED')}
+                            style={{
+                              padding: '1px 4px',
+                              fontSize: 8.5,
+                              fontWeight: 700,
+                              borderRadius: 3,
+                              border: '1px solid #dc2626',
+                              background: partStatus === 'DAMAGED' ? '#dc2626' : '#fff',
+                              color: partStatus === 'DAMAGED' ? '#fff' : '#dc2626',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Kırık
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleCellStatus('MISSING')}
+                            style={{
+                              padding: '1px 4px',
+                              fontSize: 8.5,
+                              fontWeight: 700,
+                              borderRadius: 3,
+                              border: '1px solid #475569',
+                              background: partStatus === 'MISSING' ? '#475569' : '#fff',
+                              color: partStatus === 'MISSING' ? '#fff' : '#475569',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Yok
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             );
-          })}
-          </div>
-
-          {canManage && (
-            <div style={{ padding: '10px 12px', borderRadius: 6, background: '#fff', border: '1px solid var(--border)' }}>
-              <div style={{ fontWeight: 700, fontSize: 12.5, marginBottom: 8 }}>
-                ✅ Bu Ürüne Özel KK Checkpointleri ({productCheckpointsQ.data?.length ?? 0})
-              </div>
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!newProdCpTitle.trim()) return;
-                  setBusy(true);
-                  try {
-                    await api('/qc/checkpoints', {
-                      method: 'POST',
-                      body: JSON.stringify({
-                        title: newProdCpTitle.trim(),
-                        productId,
-                        status: schema.status === 'VERIFIED' ? 'ACTIVE' : 'DRAFT',
-                      }),
-                    });
-                    setNewProdCpTitle('');
-                    qc.invalidateQueries({ queryKey: ['qc-product-checkpoints', productId] });
-                    qc.invalidateQueries({ queryKey: ['qc-checkpoints'] });
-                  } catch (err) {
-                    onError?.((err as Error).message);
-                  } finally {
-                    setBusy(false);
-                  }
+          })()}
+          {magnifierEnabled && magnifierPos && (() => {
+            const lensSize = 240;
+            const zoom = 4;
+            const left = Math.min(Math.max(8, magnifierPos.pxX - lensSize / 2), Math.max(8, magnifierPos.w - lensSize - 8));
+            const top = magnifierPos.pxY > lensSize + 24
+              ? magnifierPos.pxY - lensSize - 16
+              : Math.min(magnifierPos.pxY + 24, Math.max(8, magnifierPos.h - lensSize - 8));
+            const bgX = -(magnifierPos.pxX * zoom - lensSize / 2);
+            const bgY = -(magnifierPos.pxY * zoom - lensSize / 2);
+            return (
+              <div
+                style={{
+                  position: 'absolute',
+                  left,
+                  top,
+                  width: lensSize,
+                  height: lensSize,
+                  borderRadius: '50%',
+                  border: '3px solid #0284c7',
+                  boxShadow: '0 10px 28px rgba(15, 23, 42, 0.42)',
+                  backgroundImage: `url(${schema.baseImageUrl})`,
+                  backgroundRepeat: 'no-repeat',
+                  backgroundSize: `${magnifierPos.w * zoom}px ${magnifierPos.h * zoom}px`,
+                  backgroundPosition: `${bgX}px ${bgY}px`,
+                  backgroundColor: '#fff',
+                  pointerEvents: 'none',
+                  zIndex: 20,
                 }}
-                style={{ display: 'flex', gap: 6, marginBottom: 8 }}
               >
-                <input
-                  placeholder="Yeni checkpoint ekle…"
-                  value={newProdCpTitle}
-                  onChange={(e) => setNewProdCpTitle(e.target.value)}
-                  style={{ flex: 1 }}
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: '50%',
+                    top: '50%',
+                    width: 10,
+                    height: 10,
+                    transform: 'translate(-50%, -50%)',
+                    borderRadius: '50%',
+                    border: '1.5px solid rgba(2, 132, 199, 0.85)',
+                    background: 'rgba(255, 255, 255, 0.35)',
+                  }}
                 />
-                <button type="submit" className="sm primary" disabled={busy || !newProdCpTitle.trim()}>
-                  + Ekle
-                </button>
-              </form>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 240, overflowY: 'auto', paddingRight: 4 }}>
-                {(productCheckpointsQ.data ?? []).map((cp) => (
-                  <div
-                    key={cp.id}
-                    style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, padding: '4px 8px', borderRadius: 4, background: 'var(--surface-subtle)', fontSize: 12 }}
-                  >
-                    <span>
-                      {cp.title}{' '}
-                      <span className={`badge ${cp.isActive ? 'ACTIVE' : 'DRAFT'}`} style={{ fontSize: 10 }}>
-                        {cp.isActive ? 'Aktif' : 'Taslak'}
-                      </span>
-                    </span>
-                    <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="sm"
-                        disabled={busy}
-                        onClick={async () => {
-                          const next = window.prompt('Checkpoint metni:', cp.title);
-                          if (!next || !next.trim()) return;
-                          setBusy(true);
-                          try {
-                            await api(`/qc/checkpoints/${cp.id}`, {
-                              method: 'PATCH',
-                              body: JSON.stringify({ title: next.trim() }),
-                            });
-                            qc.invalidateQueries({ queryKey: ['qc-product-checkpoints', productId] });
-                            qc.invalidateQueries({ queryKey: ['qc-checkpoints'] });
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                      >
-                        Düzenle
-                      </button>
-                      <button
-                        type="button"
-                        className="sm danger"
-                        disabled={busy}
-                        onClick={async () => {
-                          setBusy(true);
-                          try {
-                            await api(`/qc/checkpoints/${cp.id}`, { method: 'DELETE' });
-                            qc.invalidateQueries({ queryKey: ['qc-product-checkpoints', productId] });
-                            qc.invalidateQueries({ queryKey: ['qc-checkpoints'] });
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                      >
-                        ×
-                      </button>
-                    </div>
-                  </div>
-                ))}
               </div>
-
-              <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 6, background: '#f8fafc', border: '1px solid #cbd5e1', fontSize: 11.5 }}>
-                <div style={{ fontWeight: 700, marginBottom: 6 }}>
-                  🌳 Karar Ağacı Akışı &amp; Derece Önizlemesi
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span><strong>1.</strong> Kutu içeriği tam mı?</span>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <button type="button" className={previewBranch.q1 ? 'sm primary' : 'sm'} onClick={() => setPreviewBranch((p) => ({ ...p, q1: true }))}>Evet</button>
-                      <button type="button" className={!previewBranch.q1 ? 'sm danger' : 'sm'} onClick={() => setPreviewBranch((p) => ({ ...p, q1: false }))}>Hayır</button>
-                    </div>
-                  </div>
-                  {!previewBranch.q1 && (
-                    <div style={{ paddingLeft: 10, color: '#991b1b', display: 'flex', flexDirection: 'column', gap: 3 }}>
-                      <div>↳ Eksik parça nedir? (Şemadan seçilir)</div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <span>↳ İşlevi engelliyor mu?</span>
-                        <button type="button" className={previewBranch.q1Blk ? 'sm danger' : 'sm'} onClick={() => setPreviewBranch((p) => ({ ...p, q1Blk: true }))}>Evet → E3</button>
-                        <button type="button" className={!previewBranch.q1Blk ? 'sm primary' : 'sm'} onClick={() => setPreviewBranch((p) => ({ ...p, q1Blk: false }))}>Hayır → D3</button>
-                      </div>
-                    </div>
-                  )}
-
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span><strong>2.</strong> Kırık / çatlak / çizik var mı?</span>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <button type="button" className={!previewBranch.q2 ? 'sm primary' : 'sm'} onClick={() => setPreviewBranch((p) => ({ ...p, q2: false }))}>Yok</button>
-                      <button type="button" className={previewBranch.q2 ? 'sm danger' : 'sm'} onClick={() => setPreviewBranch((p) => ({ ...p, q2: true }))}>Var</button>
-                    </div>
-                  </div>
-                  {previewBranch.q2 && (
-                    <div style={{ paddingLeft: 10, color: '#991b1b', display: 'flex', flexDirection: 'column', gap: 3 }}>
-                      <div>↳ Hangi parça hasarlı? (Şemadan seçilir)</div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <span>↳ İşlevi engelliyor mu?</span>
-                        <button type="button" className={previewBranch.q2Blk ? 'sm danger' : 'sm'} onClick={() => setPreviewBranch((p) => ({ ...p, q2Blk: true }))}>Evet → E2</button>
-                        <button type="button" className={!previewBranch.q2Blk ? 'sm primary' : 'sm'} onClick={() => setPreviewBranch((p) => ({ ...p, q2Blk: false }))}>Hayır → D2</button>
-                      </div>
-                    </div>
-                  )}
-
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span><strong>3.</strong> Elektrik alıyor ve açılıyor mu?</span>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <button type="button" className={previewBranch.q3 ? 'sm primary' : 'sm'} onClick={() => setPreviewBranch((p) => ({ ...p, q3: true }))}>Evet</button>
-                      <button type="button" className={!previewBranch.q3 ? 'sm danger' : 'sm'} onClick={() => setPreviewBranch((p) => ({ ...p, q3: false }))}>Hayır → E1</button>
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span><strong>4.</strong> Ana işlevini yerine getiriyor mu?</span>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <button type="button" className={previewBranch.q4 ? 'sm primary' : 'sm'} onClick={() => setPreviewBranch((p) => ({ ...p, q4: true }))}>Evet</button>
-                      <button type="button" className={!previewBranch.q4 ? 'sm danger' : 'sm'} onClick={() => setPreviewBranch((p) => ({ ...p, q4: false }))}>Hayır → E</button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
+            );
+          })()}
+          </div>
         </div>
 
         <div>
@@ -705,66 +702,6 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
               <button type="button" className="sm" onClick={() => setAddingPin(null)}>İptal</button>
             </form>
           )}
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10, maxHeight: 640, overflowY: 'auto', paddingRight: 4 }}>
-            {schema.parts.length === 0 ? (
-              <div className="muted" style={{ fontSize: 12 }}>Henüz pin eklenmemiş. Görsel üzerine tıklayarak parça pini ekleyin.</div>
-            ) : (
-              schema.parts.map((pt) => {
-                const isSel = selectedIds.includes(pt.id);
-                const stockQty = pt.stocks.reduce((s, st) => s + st.quantityAvailable, 0);
-                return (
-                  <label
-                    key={pt.id}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: 8,
-                      padding: '6px 10px',
-                      borderRadius: 6,
-                      background: isSel ? '#fef2f2' : '#fff',
-                      border: `1px solid ${isSel ? '#fca5a5' : 'var(--border)'}`,
-                      cursor: 'pointer',
-                      margin: 0,
-                      fontSize: 12.5,
-                    }}
-                  >
-                    <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <input type="checkbox" checked={isSel} onChange={() => togglePart(pt.id)} />
-                      <strong>{pt.partCode}</strong> — {pt.partName}
-                    </span>
-                    <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <span className="badge neutral" style={{ fontSize: 11 }}>
-                        Sarf Stok: {stockQty}
-                        {(pt.compatibleStock ?? 0) > 0 ? ` (+${pt.compatibleStock} uyumlu)` : ''}
-                      </span>
-                      {canManage && (
-                        <button
-                          type="button"
-                          className="sm danger"
-                          style={{ padding: '1px 6px', fontSize: 11 }}
-                          disabled={busy}
-                          onClick={async (ev) => {
-                            ev.preventDefault();
-                            setBusy(true);
-                            try {
-                              await api(`/qc/schema-parts/${pt.id}`, { method: 'DELETE' });
-                              qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
-                            } finally {
-                              setBusy(false);
-                            }
-                          }}
-                        >
-                          ×
-                        </button>
-                      )}
-                    </span>
-                  </label>
-                );
-              })
-            )}
-          </div>
 
           {unitId && selectedIds.length > 0 && (
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>

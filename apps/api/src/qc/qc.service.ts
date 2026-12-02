@@ -467,7 +467,7 @@ export class QcService {
           location: { include: { warehouse: true } },
           variant: {
             include: {
-              product: { select: { id: true, name: true, model: true, categoryId: true } },
+              product: { select: { id: true, name: true, model: true, categoryId: true, imageUrl: true, description: true } },
               barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
             },
           },
@@ -774,13 +774,13 @@ export class QcService {
     const [units, categoryPaths] = await Promise.all([
       this.prisma.unit.findMany({
         where: { status: { in: ['QC_PENDING', 'QC_IN_PROGRESS', 'QC_DONE_AWAITING_RELEASE'] } },
-        orderBy: [{ status: 'asc' }, { updatedAt: 'desc' }],
+        orderBy: [{ isPriorityQc: 'desc' }, { status: 'asc' }, { updatedAt: 'desc' }],
         take: 300,
         include: {
           location: { include: { warehouse: true } },
           variant: {
             include: {
-              product: { select: { id: true, name: true, model: true, categoryId: true } },
+              product: { select: { id: true, name: true, model: true, categoryId: true, imageUrl: true, description: true } },
               barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
             },
           },
@@ -845,6 +845,7 @@ export class QcService {
       const catPath = categoryPaths.get(u.variant.product.categoryId) ?? [];
       return {
         ...u,
+        sourceType: u.status === 'QC_PENDING' && !u.qcGrade ? 'GOODS_RECEIPT_BATCH' : 'QC_RELEASE',
         erpSerial: u.erpSerial.trim(),
         categoryPath: catPath,
         warrantyRequired: isWarrantyNumberRequired(u.variant.product.name, catPath),
@@ -889,7 +890,7 @@ export class QcService {
           location: { include: { warehouse: true } },
           variant: {
             include: {
-              product: { select: { id: true, name: true, model: true, categoryId: true } },
+              product: { select: { id: true, name: true, model: true, categoryId: true, imageUrl: true, description: true } },
               barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
             },
           },
@@ -948,7 +949,7 @@ export class QcService {
             location: { include: { warehouse: true } },
             variant: {
               include: {
-                product: { select: { id: true, name: true, model: true, categoryId: true } },
+                product: { select: { id: true, name: true, model: true, categoryId: true, imageUrl: true, description: true } },
                 barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
               },
             },
@@ -1161,6 +1162,115 @@ export class QcService {
         { id: user.id, fullName: user.fullName },
         tx,
       );
+
+      // Dummy stok / öncelikli KK siparişi uzlaştırması
+      const isSellableGrade = dto.grade === 'A' || dto.grade === 'B' || dto.grade === 'C' || dto.grade === 'D';
+      if (unit.priorityOrderId) {
+        const priorityOrder = await tx.marketplaceOrder.findUnique({
+          where: { id: unit.priorityOrderId },
+          include: {
+            account: true,
+            items: {
+              include: {
+                listing: true,
+                allocations: { where: { releasedAt: null } },
+              },
+            },
+          },
+        });
+
+        if (priorityOrder && priorityOrder.status !== 'CANCELLED') {
+          const matchingItem = priorityOrder.items.find((it) => {
+            const needed = Math.max(0, it.quantity - it.cancelledQty - it.allocations.length);
+            if (needed <= 0) return false;
+            return it.variantId === unit.variantId || it.listing?.variantId === unit.variantId || Boolean(it.listing?.equivalenceGroupId);
+          });
+
+          const allowedGrades =
+            matchingItem?.listing?.allowedGrades && matchingItem.listing.allowedGrades.length > 0
+              ? matchingItem.listing.allowedGrades
+              : (priorityOrder.account.defaultAllowedGrades?.length > 0
+                  ? priorityOrder.account.defaultAllowedGrades
+                  : ['A', 'B', 'C']);
+
+          if (matchingItem && isSellableGrade && allowedGrades.includes(dto.grade)) {
+            await tx.unit.update({
+              where: { id: unit.id },
+              data: {
+                status: 'RESERVED',
+                isPriorityQc: false,
+                priorityOrderId: null,
+              },
+            });
+            await tx.orderUnitAllocation.create({
+              data: {
+                orderItemId: matchingItem.id,
+                unitId: unit.id,
+              },
+            });
+
+            const allFulfilled = priorityOrder.items.every((it) => {
+              const currentCount = it.allocations.length + (it.id === matchingItem.id ? 1 : 0);
+              return currentCount >= Math.max(0, it.quantity - it.cancelledQty);
+            });
+
+            if (allFulfilled) {
+              await tx.marketplaceOrder.update({
+                where: { id: priorityOrder.id },
+                data: {
+                  status: 'RESERVED',
+                  awaitingQcAllocation: false,
+                },
+              });
+            }
+          } else {
+            // Arızalı (E) veya uygun olmayan derece: sıradaki başka bir derecesiz cihaza devret veya siparişi iptal et
+            await tx.unit.update({
+              where: { id: unit.id },
+              data: {
+                isPriorityQc: false,
+                priorityOrderId: null,
+              },
+            });
+
+            const replacementUnit = await tx.unit.findFirst({
+              where: {
+                variantId: unit.variantId,
+                id: { not: unit.id },
+                qcGrade: null,
+                isPriorityQc: false,
+                status: { in: ['STAGING', 'QC_PENDING', 'QC_IN_PROGRESS', 'SELLABLE'] },
+              },
+              orderBy: { createdAt: 'asc' },
+              select: { id: true },
+            });
+
+            if (replacementUnit) {
+              await tx.unit.update({
+                where: { id: replacementUnit.id },
+                data: {
+                  isPriorityQc: true,
+                  priorityOrderId: priorityOrder.id,
+                },
+              });
+            } else {
+              await tx.marketplaceOrder.update({
+                where: { id: priorityOrder.id },
+                data: {
+                  status: 'CANCELLED',
+                  awaitingQcAllocation: false,
+                },
+              });
+            }
+          }
+        }
+      } else if (isSellableGrade && unit.variant.dummyStockBalance < 0) {
+        // Sipariş yokken KK'dan sağlam çıkan ürün mevcut negatif dummy bakiyeyi dengeler
+        await tx.variant.update({
+          where: { id: unit.variantId },
+          data: { dummyStockBalance: { increment: 1 } },
+        });
+      }
 
       return {
         unit: { ...updated, erpSerial: updated.erpSerial.trim() },
@@ -1393,7 +1503,7 @@ export class QcService {
         include: {
           variant: {
             include: {
-              product: { select: { id: true, name: true, model: true, categoryId: true } },
+              product: { select: { id: true, name: true, model: true, categoryId: true, imageUrl: true, description: true } },
               barcodes: { orderBy: { isPrimary: 'desc' } },
             },
           },
@@ -1482,7 +1592,7 @@ export class QcService {
           location: { include: { warehouse: true } },
           variant: {
             include: {
-              product: { select: { id: true, name: true, model: true, categoryId: true } },
+              product: { select: { id: true, name: true, model: true, categoryId: true, imageUrl: true, description: true } },
               barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
               equivalenceGroup: { select: { altCode: true, status: true } },
             },
@@ -1917,14 +2027,19 @@ export class QcService {
   async listPutawayQueue() {
     const [units, categoryPaths] = await Promise.all([
       this.prisma.unit.findMany({
-        where: { status: 'SELLABLE_PENDING_PUTAWAY' },
+        where: {
+          OR: [
+            { status: 'SELLABLE_PENDING_PUTAWAY' },
+            { status: 'QC_PENDING', goodsReceivedAt: { not: null }, qcGrade: null },
+          ],
+        },
         orderBy: { updatedAt: 'desc' },
         take: 300,
         include: {
           location: { include: { warehouse: true } },
           variant: {
             include: {
-              product: { select: { id: true, name: true, model: true, categoryId: true } },
+              product: { select: { id: true, name: true, model: true, categoryId: true, imageUrl: true, description: true } },
               barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
               equivalenceGroup: { select: { id: true, altCode: true, status: true } },
             },
@@ -1997,6 +2112,7 @@ export class QcService {
       const activeEq = eq && eq.status === 'ACTIVE' ? eq : null;
       return {
         ...u,
+        sourceType: u.status === 'QC_PENDING' && !u.qcGrade ? 'GOODS_RECEIPT_BATCH' : 'QC_RELEASE',
         erpSerial: u.erpSerial.trim(),
         originalBarcodeCode: (u as any).originalBarcodeCode ?? u.barcodeCode,
         altCode: activeEq?.altCode ?? null,
@@ -2703,8 +2819,12 @@ export class QcService {
       },
     });
     if (!schema) return null;
+    const gridCols = Math.min(4, Math.max(2, Math.ceil(Math.sqrt(schema.parts.length || 1))));
+    const gridRows = Math.ceil((schema.parts.length || 1) / gridCols);
     return {
       ...schema,
+      gridCols,
+      gridRows,
       parts: schema.parts.map((pt) => {
         const compatibleStock = pt.compatibilities.reduce(
           (s, c) =>
@@ -3671,6 +3791,74 @@ Sadece geçerli JSON döndür:
     });
   }
 
+  /** İade gelen ürünlerin hangi KK personeli tarafından yenilendiğini ve iade nedenini (Müşteri vs Personel Hatası) listeler */
+  async getReturnsAnalysis() {
+    const units = await this.prisma.unit.findMany({
+      where: {
+        OR: [
+          { status: 'RETURN_QUARANTINE' },
+          { movements: { some: { type: 'RETURN_IN' } } },
+        ],
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: 100,
+      include: {
+        variant: { include: { product: { select: { name: true } } } },
+        inspections: { orderBy: { completedAt: 'desc' }, take: 1 },
+        movements: { where: { type: 'RETURN_IN' }, orderBy: { at: 'desc' }, take: 1 },
+      },
+    });
+    const inspectorIds = [
+      ...new Set(
+        units
+          .map((u) => u.qcCompletedById ?? u.inspections[0]?.inspectorId)
+          .filter((x): x is string => Boolean(x)),
+      ),
+    ];
+    const names = await this.resolveUserNames(inspectorIds);
+    return units.map((u) => {
+      const inspId = u.qcCompletedById ?? u.inspections[0]?.inspectorId ?? null;
+      const moveNote = u.movements[0]?.note ?? u.qcNotes ?? '';
+      let blameType: 'CUSTOMER_PREFERENCE' | 'QC_OVERSIGHT' | 'OTHER' = 'OTHER';
+      if (/\[QC_OVERSIGHT\]|kusur|hata|belirtilme/i.test(moveNote)) blameType = 'QC_OVERSIGHT';
+      else if (/\[CUSTOMER_PREFERENCE\]|beğen|vazgeç|keyfi/i.test(moveNote)) blameType = 'CUSTOMER_PREFERENCE';
+      return {
+        unitId: u.id,
+        erpSerial: u.erpSerial,
+        productName: u.variant.product.name,
+        status: u.status,
+        qcGrade: u.qcGrade,
+        inspectorName: inspId ? names.get(inspId) ?? 'Bilinmeyen Personel' : '—',
+        returnReason: moveNote || 'Belirtilmemiş',
+        blameType,
+        returnedAt: u.movements[0]?.at ?? u.updatedAt,
+      };
+    });
+  }
+
+  async classifyReturnUnit(
+    user: AuthUser,
+    ctx: AuditContext,
+    unitId: string,
+    dto: { blameType: 'CUSTOMER_PREFERENCE' | 'QC_OVERSIGHT' | 'OTHER'; reasonNote?: string },
+  ) {
+    const tag = `[${dto.blameType}]`;
+    const note = `${tag} ${dto.reasonNote?.trim() || (dto.blameType === 'QC_OVERSIGHT' ? 'Personel hatası — satışta belirtilmeyen kusur' : 'Müşteri beğenmedi / vazgeçti')}`;
+    const lastReturn = await this.prisma.stockMovement.findFirst({
+      where: { unitId, type: 'RETURN_IN' },
+      orderBy: { at: 'desc' },
+    });
+    if (lastReturn) {
+      await this.prisma.stockMovement.update({ where: { id: lastReturn.id }, data: { note } });
+    } else {
+      await this.prisma.stockMovement.create({
+        data: { unitId, type: 'RETURN_IN', note },
+      });
+    }
+    await this.audit.log(ctx, 'QC_RETURN_CLASSIFIED', 'Unit', unitId, undefined, { blameType: dto.blameType, note });
+    return { ok: true, blameType: dto.blameType, note };
+  }
+
   /** KK Yöneticisi için: KK personellerinin elindeki ürünleri ve durumlarını listeler */
   async getStaffHoldings() {
     const transfers = await this.prisma.qcTransfer.findMany({
@@ -3985,7 +4173,7 @@ Sadece geçerli JSON döndür:
           location: { include: { warehouse: true } },
           variant: {
             include: {
-              product: { select: { id: true, name: true, model: true, categoryId: true } },
+              product: { select: { id: true, name: true, model: true, categoryId: true, imageUrl: true, description: true } },
               barcodes: { orderBy: { isPrimary: 'desc' }, take: 2 },
             },
           },
@@ -5288,5 +5476,196 @@ Sadece geçerli JSON döndür:
       data: { status: 'CANCELLED' },
     });
     return updated;
+  }
+
+  // ── Genel Sarf Malzeme & Personel Zimmet Sistemi ──
+
+  async listConsumables() {
+    const [items, users, transactions] = await Promise.all([
+      this.prisma.consumableItem.findMany({
+        where: { isActive: true },
+        include: { staffInventories: true },
+        orderBy: { name: 'asc' },
+      }),
+      this.prisma.user.findMany({
+        where: { isActive: true },
+        select: { id: true, fullName: true, email: true },
+        orderBy: { fullName: 'asc' },
+      }),
+      this.prisma.consumableTransaction.findMany({
+        take: 40,
+        orderBy: { createdAt: 'desc' },
+        include: { consumable: { select: { code: true, name: true, unit: true } } },
+      }),
+    ]);
+
+    const userMap = new Map(users.map((u) => [u.id, u]));
+    return {
+      items: items.map((it) => ({
+        ...it,
+        staffInventories: it.staffInventories
+          .filter((si) => si.quantityAvailable > 0)
+          .map((si) => ({
+            ...si,
+            userName: userMap.get(si.userId)?.fullName ?? 'Personel',
+            userEmail: userMap.get(si.userId)?.email ?? '',
+          })),
+      })),
+      staffUsers: users,
+      transactions: transactions.map((tx) => ({
+        ...tx,
+        userName: tx.userId ? (userMap.get(tx.userId)?.fullName ?? null) : null,
+        performedByName: userMap.get(tx.performedById)?.fullName ?? 'Sistem',
+      })),
+    };
+  }
+
+  async getMyConsumables(user: AuthUser) {
+    const rows = await this.prisma.staffConsumableInventory.findMany({
+      where: { userId: user.id, consumable: { isActive: true } },
+      include: { consumable: true },
+      orderBy: { consumable: { name: 'asc' } },
+    });
+    return rows.map((r) => ({
+      id: r.id,
+      consumableId: r.consumableId,
+      code: r.consumable.code,
+      name: r.consumable.name,
+      unit: r.consumable.unit,
+      quantityAvailable: r.quantityAvailable,
+      lowStockThreshold: r.consumable.lowStockThreshold,
+    }));
+  }
+
+  async createOrRestockConsumable(
+    user: AuthUser,
+    body: { consumableId?: string; code?: string; name?: string; unit?: string; quantity?: number; lowStockThreshold?: number; note?: string },
+  ) {
+    const qty = Math.max(0, Math.floor(Number(body.quantity ?? 0)));
+    return this.prisma.$transaction(async (tx) => {
+      if (body.consumableId) {
+        const existing = await tx.consumableItem.findUnique({ where: { id: body.consumableId } });
+        if (!existing) throw new NotFoundException('Sarf malzeme bulunamadı');
+        if (qty <= 0) throw new BadRequestException('Eklenecek miktar 0’dan büyük olmalıdır');
+        const updated = await tx.consumableItem.update({
+          where: { id: existing.id },
+          data: { mainStockQty: { increment: qty } },
+        });
+        await tx.consumableTransaction.create({
+          data: {
+            consumableId: existing.id,
+            transactionType: 'RESTOCK',
+            quantity: qty,
+            performedById: user.id,
+            note: body.note?.trim() || 'Ana stok girişi',
+          },
+        });
+        return updated;
+      }
+
+      const name = body.name?.trim();
+      const code = (body.code?.trim() || name || '').toUpperCase().replace(/[^A-Z0-9_-]+/g, '_');
+      if (!name || !code) {
+        throw new BadRequestException('Sarf malzeme adı ve kodu zorunludur');
+      }
+      const created = await tx.consumableItem.create({
+        data: {
+          code,
+          name,
+          unit: body.unit?.trim() || 'ADET',
+          mainStockQty: qty,
+          lowStockThreshold: Math.max(0, Math.floor(Number(body.lowStockThreshold ?? 5))),
+        },
+      });
+      if (qty > 0) {
+        await tx.consumableTransaction.create({
+          data: {
+            consumableId: created.id,
+            transactionType: 'RESTOCK',
+            quantity: qty,
+            performedById: user.id,
+            note: body.note?.trim() || 'İlk stok girişi',
+          },
+        });
+      }
+      return created;
+    });
+  }
+
+  async assignConsumableToStaff(
+    user: AuthUser,
+    body: { consumableId: string; targetUserId: string; quantity: number; note?: string },
+  ) {
+    const qty = Math.floor(Number(body.quantity ?? 0));
+    if (!body.consumableId || !body.targetUserId || qty <= 0) {
+      throw new BadRequestException('Malzeme, personel ve geçerli bir miktar seçilmelidir');
+    }
+    return this.prisma.$transaction(async (tx) => {
+      const item = await tx.consumableItem.findUnique({ where: { id: body.consumableId } });
+      if (!item) throw new NotFoundException('Sarf malzeme bulunamadı');
+      if (item.mainStockQty < qty) {
+        throw new BadRequestException(`Ana stok yetersiz (Mevcut: ${item.mainStockQty}, İstenen: ${qty})`);
+      }
+      await tx.consumableItem.update({
+        where: { id: item.id },
+        data: { mainStockQty: { decrement: qty } },
+      });
+      const inv = await tx.staffConsumableInventory.upsert({
+        where: { userId_consumableId: { userId: body.targetUserId, consumableId: item.id } },
+        create: { userId: body.targetUserId, consumableId: item.id, quantityAvailable: qty },
+        update: { quantityAvailable: { increment: qty } },
+      });
+      await tx.consumableTransaction.create({
+        data: {
+          consumableId: item.id,
+          transactionType: 'ASSIGN',
+          quantity: qty,
+          userId: body.targetUserId,
+          performedById: user.id,
+          note: body.note?.trim() || 'Personele zimmetlendi',
+        },
+      });
+      return inv;
+    });
+  }
+
+  async useMyConsumables(
+    user: AuthUser,
+    body: { unitId?: string; items: Array<{ consumableId: string; quantity: number }> },
+  ) {
+    const validItems = (body.items ?? [])
+      .map((i) => ({ consumableId: i.consumableId, quantity: Math.floor(Number(i.quantity ?? 0)) }))
+      .filter((i) => i.consumableId && i.quantity > 0);
+    if (validItems.length === 0) return { usedCount: 0 };
+
+    return this.prisma.$transaction(async (tx) => {
+      for (const entry of validItems) {
+        const inv = await tx.staffConsumableInventory.findUnique({
+          where: { userId_consumableId: { userId: user.id, consumableId: entry.consumableId } },
+          include: { consumable: true },
+        });
+        if (!inv || inv.quantityAvailable < entry.quantity) {
+          throw new BadRequestException(
+            `${inv?.consumable.name ?? 'Sarf malzeme'} için zimmetinizdeki stok yetersiz (Mevcut: ${inv?.quantityAvailable ?? 0})`,
+          );
+        }
+        await tx.staffConsumableInventory.update({
+          where: { id: inv.id },
+          data: { quantityAvailable: { decrement: entry.quantity } },
+        });
+        await tx.consumableTransaction.create({
+          data: {
+            consumableId: entry.consumableId,
+            transactionType: 'USE',
+            quantity: entry.quantity,
+            userId: user.id,
+            unitId: body.unitId ?? null,
+            performedById: user.id,
+            note: body.unitId ? 'KK muayenesinde kullanıldı' : 'Manuel kullanım',
+          },
+        });
+      }
+      return { usedCount: validItems.length };
+    });
   }
 }

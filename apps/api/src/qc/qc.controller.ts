@@ -127,6 +127,23 @@ export class QcController {
     return this.svc.getStaffHoldings();
   }
 
+  @RequirePermissions('qc.manage')
+  @Get('returns-analysis')
+  getReturnsAnalysis() {
+    return this.svc.getReturnsAnalysis();
+  }
+
+  @RequirePermissions('qc.manage')
+  @Patch('returns-analysis/:unitId/classify')
+  classifyReturnUnit(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('unitId', ParseUUIDPipe) unitId: string,
+    @Body() body: { blameType: 'CUSTOMER_PREFERENCE' | 'QC_OVERSIGHT' | 'OTHER'; reasonNote?: string },
+  ) {
+    return this.svc.classifyReturnUnit(user, ctx, unitId, body);
+  }
+
   @RequirePermissions('qc.read')
   @Get('checkpoints')
   listCheckpoints(
@@ -684,5 +701,45 @@ export class QcController {
     @Body() dto: UpdateCategoryQcTargetDto,
   ) {
     return this.analytics.updateCategoryTarget(ctx, categoryId, dto.qcTargetMinutes ?? null);
+  }
+
+  // ── Genel Sarf Malzeme & Personel Zimmet ──
+  @RequirePermissions('qc.inspect')
+  @Get('consumables')
+  listConsumables() {
+    return this.svc.listConsumables();
+  }
+
+  @RequirePermissions('qc.inspect')
+  @Get('consumables/my')
+  getMyConsumables(@CurrentUser() user: AuthUser) {
+    return this.svc.getMyConsumables(user);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Post('consumables')
+  createOrRestockConsumable(
+    @CurrentUser() user: AuthUser,
+    @Body() body: { consumableId?: string; code?: string; name?: string; unit?: string; quantity?: number; lowStockThreshold?: number; note?: string },
+  ) {
+    return this.svc.createOrRestockConsumable(user, body);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Post('consumables/assign')
+  assignConsumableToStaff(
+    @CurrentUser() user: AuthUser,
+    @Body() body: { consumableId: string; targetUserId: string; quantity: number; note?: string },
+  ) {
+    return this.svc.assignConsumableToStaff(user, body);
+  }
+
+  @RequirePermissions('qc.inspect')
+  @Post('consumables/use')
+  useMyConsumables(
+    @CurrentUser() user: AuthUser,
+    @Body() body: { unitId?: string; items: Array<{ consumableId: string; quantity: number }> },
+  ) {
+    return this.svc.useMyConsumables(user, body);
   }
 }

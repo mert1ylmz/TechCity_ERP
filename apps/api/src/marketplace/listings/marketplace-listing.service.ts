@@ -3,14 +3,19 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
-import { MarketplaceListingStatus, MarketplacePublishMode, Prisma, QcGrade } from '@prisma/client';
+import { LocationType, MarketplaceListingStatus, MarketplacePublishMode, Prisma, QcGrade, UnitStatus } from '@prisma/client';
 import { AuditContext, AuditService } from '../../audit/audit.service';
+import { AuthUser } from '../../auth/decorators';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterRegistryService } from '../core/adapter-registry.service';
+import { assertMarketplaceGradeAuthorization } from '../core/grade-policy';
 import { CreateMarketplaceListingDto, UpdateMarketplaceListingDto } from '../dto';
-import { MarketplacePricingService } from '../sync/marketplace-pricing.service';
+import { MarketplaceEventsService } from '../events/marketplace-events.service';
+import { MarketplacePricingService, PriceRuleConfig } from '../sync/marketplace-pricing.service';
 import { MarketplaceStockService } from '../sync/marketplace-stock.service';
+import { MarketplacePublishService } from './marketplace-publish.service';
 
 @Injectable()
 export class MarketplaceListingService {
@@ -20,6 +25,8 @@ export class MarketplaceListingService {
     private readonly stockSvc: MarketplaceStockService,
     private readonly pricingSvc: MarketplacePricingService,
     private readonly audit: AuditService,
+    @Optional() private readonly publishSvc?: MarketplacePublishService,
+    @Optional() private readonly events?: MarketplaceEventsService,
   ) {}
 
   async listListings(accountId?: string) {
@@ -84,7 +91,8 @@ export class MarketplaceListingService {
     return enriched;
   }
 
-  async createListing(dto: CreateMarketplaceListingDto, auditCtx: AuditContext) {
+  async createListing(dto: CreateMarketplaceListingDto, auditCtx: AuditContext, user?: AuthUser) {
+    assertMarketplaceGradeAuthorization(dto.allowedGrades, user);
     const hasVariant = Boolean(dto.variantId);
     const hasGroup = Boolean(dto.equivalenceGroupId);
     if (hasVariant === hasGroup) {
@@ -131,10 +139,18 @@ export class MarketplaceListingService {
     return created;
   }
 
-  async updateListing(id: string, dto: UpdateMarketplaceListingDto, auditCtx: AuditContext) {
+  async updateListing(id: string, dto: UpdateMarketplaceListingDto, auditCtx: AuditContext, user?: AuthUser) {
     const existing = await this.prisma.marketplaceListing.findUnique({ where: { id } });
     if (!existing) {
       throw new NotFoundException(`Listeleme bulunamadı: ${id}`);
+    }
+    if (dto.allowedGrades) {
+      const addedD = dto.allowedGrades.some(
+        (g) => ['D', 'D1', 'D2', 'D3', 'D4', 'D5'].includes(g) && !existing.allowedGrades.includes(g),
+      );
+      if (addedD || dto.allowedGrades.some((g) => g.startsWith('E'))) {
+        assertMarketplaceGradeAuthorization(dto.allowedGrades, user);
+      }
     }
 
     const nextEnabled = dto.isEnabled ?? existing.isEnabled;
@@ -329,5 +345,876 @@ export class MarketplaceListingService {
         );
       }
     }
+  }
+
+  // ── Pixa Tarzı Katalog Yönetimi, Aktarım, Düzenleme Çekmecesi & Manuel/Otomatik Sync ──
+
+  async getPixaCatalog(query: {
+    view?: string;
+    status?: string;
+    search?: string;
+    page?: number;
+    limit?: number;
+  }) {
+    const view = (query.view || 'general').trim();
+    const status = (query.status || 'all').trim();
+    const search = (query.search || '').trim().toLowerCase();
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.min(200, Math.max(10, Number(query.limit) || 50));
+
+    if (view === 'general') {
+      const groupedUnits = await this.prisma.unit.groupBy({
+        by: ['variantId'],
+        where: {
+          status: UnitStatus.SELLABLE,
+          location: { type: LocationType.SELLABLE_SHELF },
+        },
+        _count: { _all: true },
+      });
+
+      const qtyByVariant = new Map<string, number>();
+      for (const g of groupedUnits) {
+        if (g.variantId && g._count._all > 0) {
+          qtyByVariant.set(g.variantId, g._count._all);
+        }
+      }
+
+      const sellableVariantIds = Array.from(qtyByVariant.keys());
+      const dummyVariants = await this.prisma.variant.findMany({
+        where: { dummyStockBalance: { lt: 0 } },
+        select: { id: true },
+      });
+      const targetVariantIds = Array.from(new Set([...sellableVariantIds, ...dummyVariants.map((d) => d.id)]));
+
+      if (targetVariantIds.length === 0) {
+        return {
+          view: 'general',
+          account: null,
+          kpis: { totalCatalog: 0, linkedCount: 0, unlinkedCount: 0, closedOutOfStockCount: 0 },
+          items: [],
+          total: 0,
+        };
+      }
+
+      const variants = await this.prisma.variant.findMany({
+        where: {
+          id: { in: targetVariantIds },
+          ...(search
+            ? {
+                OR: [
+                  { sku: { contains: search, mode: 'insensitive' } },
+                  { name: { contains: search, mode: 'insensitive' } },
+                  { product: { name: { contains: search, mode: 'insensitive' } } },
+                  { barcodes: { some: { code: { contains: search, mode: 'insensitive' } } } },
+                ],
+              }
+            : {}),
+        },
+        include: {
+          product: {
+            select: {
+              id: true,
+              name: true,
+              description: true,
+              imageUrl: true,
+              images: true,
+              status: true,
+              isUrgentClearance: true,
+              brand: { select: { name: true } },
+              category: { select: { id: true, name: true } },
+            },
+          },
+          barcodes: { select: { code: true, codeType: true, verified: true } },
+          marketplaceListings: {
+            include: {
+              account: { select: { id: true, channel: true, storeName: true, isActive: true, isKillSwitchOn: true } },
+            },
+          },
+        },
+        orderBy: [{ updatedAt: 'desc' }],
+      });
+
+      const items = variants
+        .map((v, idx) => {
+          const physicalQty = qtyByVariant.get(v.id) ?? 0;
+          const dummyQty = v.dummyStockBalance < 0 ? Math.abs(v.dummyStockBalance) : 0;
+          const sellableQty = physicalQty + dummyQty;
+          const verifiedBarcode = v.barcodes.find((b) => b.verified)?.code ?? v.barcodes[0]?.code ?? null;
+          const activeChannels = v.marketplaceListings.map((l) => ({
+            listingId: l.id,
+            accountId: l.accountId,
+            channel: l.account.channel,
+            storeName: l.account.storeName,
+            listingStatus: l.listingStatus,
+            isEnabled: l.isEnabled,
+            externalProductId: l.externalProductId,
+          }));
+          const connectedChannelCount = activeChannels.filter(
+            (ch) => ch.isEnabled && (ch.listingStatus === MarketplaceListingStatus.ACTIVE || ch.listingStatus === MarketplaceListingStatus.PENDING_APPROVAL),
+          ).length;
+
+          return {
+            id: v.id,
+            variantId: v.id,
+            listingId: null as string | null,
+            shortId: String(100000 + idx + 1),
+            productId: v.productId,
+            isUrgentClearance: Boolean(v.product.isUrgentClearance),
+            productName: v.product.name,
+            variantName: v.name,
+            brandName: v.product.brand?.name ?? null,
+            categoryName: v.product.category?.name ?? null,
+            description: v.product.description ?? '',
+            imageUrl: v.product.imageUrl || v.product.images?.[0] || null,
+            images: [v.product.imageUrl, ...(v.product.images ?? [])].filter((u): u is string => Boolean(u?.trim())),
+            sku: v.sku,
+            barcode: verifiedBarcode,
+            sellableQty,
+            physicalQty,
+            dummyStockBalance: v.dummyStockBalance,
+            listPrice: Number(v.listPrice ?? v.salePrice ?? 0),
+            salePrice: Number(v.salePrice ?? v.listPrice ?? 0),
+            activeChannels,
+            connectedChannelCount,
+          };
+        })
+        .filter((it) => it.sellableQty > 0);
+
+      const start = (page - 1) * limit;
+      return {
+        view: 'general',
+        account: null,
+        kpis: {
+          totalCatalog: items.length,
+          linkedCount: items.filter((i) => i.connectedChannelCount > 0).length,
+          unlinkedCount: items.filter((i) => i.connectedChannelCount === 0).length,
+          closedOutOfStockCount: 0,
+        },
+        items: items.slice(start, start + limit),
+        total: items.length,
+      };
+    }
+
+    // Platform Kataloğu (view = accountId)
+    const account = await this.prisma.marketplaceAccount.findUnique({
+      where: { id: view },
+      select: { id: true, channel: true, storeName: true, isActive: true, isKillSwitchOn: true },
+    });
+    if (!account) {
+      throw new NotFoundException(`Pazaryeri hesabı bulunamadı: ${view}`);
+    }
+
+    const listings = await this.prisma.marketplaceListing.findMany({
+      where: { accountId: account.id },
+      orderBy: [{ isEnabled: 'desc' }, { updatedAt: 'desc' }],
+      include: {
+        account: { select: { id: true, channel: true, storeName: true, isActive: true, isKillSwitchOn: true } },
+        variant: {
+          include: {
+            product: {
+              select: {
+                id: true,
+                name: true,
+                description: true,
+                imageUrl: true,
+                images: true,
+                status: true,
+                isUrgentClearance: true,
+                brand: { select: { name: true } },
+                category: { select: { id: true, name: true } },
+              },
+            },
+            barcodes: { select: { code: true, codeType: true, verified: true } },
+          },
+        },
+        equivalenceGroup: {
+          include: {
+            variants: { select: { id: true, sku: true, salePrice: true, listPrice: true } },
+          },
+        },
+      },
+    });
+
+    const computedAll = await Promise.all(
+      listings.map(async (row, idx) => {
+        const stock = await this.stockSvc.computeListingStock(row.id);
+        const price = this.pricingSvc.computeListingPrice(row);
+        const custom = (row.customPayloadJson ?? {}) as Record<string, unknown>;
+        const product = row.variant?.product;
+        const verifiedBarcode = row.variant?.barcodes.find((b) => b.verified)?.code ?? row.variant?.barcodes[0]?.code ?? null;
+        const effectiveTitle = (typeof custom.title === 'string' && custom.title.trim()) || product?.name || row.equivalenceGroup?.canonicalName || 'Ürün';
+        const effectiveImages = Array.isArray(custom.images) && custom.images.length > 0
+          ? custom.images.filter((u): u is string => typeof u === 'string' && Boolean(u.trim()))
+          : [product?.imageUrl, ...(product?.images ?? [])].filter((u): u is string => Boolean(u?.trim()));
+        const isClosed = stock.publishableQty === 0 || row.listingStatus === MarketplaceListingStatus.PAUSED;
+        const isLinked =
+          stock.publishableQty > 0 &&
+          row.isEnabled &&
+          (row.listingStatus === MarketplaceListingStatus.ACTIVE || row.listingStatus === MarketplaceListingStatus.PENDING_APPROVAL);
+
+        return {
+          id: row.id,
+          listingId: row.id,
+          variantId: row.variantId,
+          shortId: String(90000 + idx + 1),
+          productId: product?.id ?? null,
+          isUrgentClearance: Boolean(product?.isUrgentClearance),
+          productName: effectiveTitle,
+          variantName: row.variant?.name ?? '',
+          brandName: product?.brand?.name ?? null,
+          categoryName: product?.category?.name ?? null,
+          description: (typeof custom.description === 'string' && custom.description.trim()) || product?.description || '',
+          imageUrl: effectiveImages[0] ?? null,
+          images: effectiveImages,
+          sku: row.externalSku || row.variant?.sku || row.equivalenceGroup?.altCode || '—',
+          barcode: row.externalBarcode || verifiedBarcode,
+          externalProductId: row.externalProductId,
+          sellableQty: stock.publishableQty,
+          poolQty: stock.poolQty,
+          dummyStockBalance: row.variant?.dummyStockBalance ?? 0,
+          listPrice: price.listPrice,
+          salePrice: price.computedPrice,
+          listingStatus: row.listingStatus,
+          isEnabled: row.isEnabled,
+          autoSyncOnEdit: row.autoSyncOnEdit,
+          lastSyncedStock: row.lastSyncedStock,
+          lastSyncedPrice: row.lastSyncedPrice != null ? Number(row.lastSyncedPrice) : null,
+          lastSyncedAt: row.lastSyncedAt,
+          lastError: row.lastError,
+          isClosed,
+          isLinked,
+        };
+      }),
+    );
+
+    const kpis = {
+      totalCatalog: computedAll.filter((it) => it.sellableQty > 0 && !it.isClosed).length,
+      linkedCount: computedAll.filter((it) => it.isLinked).length,
+      unlinkedCount: computedAll.filter((it) => it.sellableQty > 0 && !it.isLinked && !it.isClosed).length,
+      closedOutOfStockCount: computedAll.filter((it) => it.isClosed).length,
+    };
+
+    const filtered = computedAll.filter((it) => {
+      if (status === 'closed') {
+        if (!it.isClosed) return false;
+      } else {
+        // KRİTİK KURAL: Stok 0 olan veya kapatılan ürünler aktif platform kataloğunda GÖZÜKMEZ!
+        if (it.sellableQty <= 0 || it.isClosed) return false;
+        if (status === 'linked' && !it.isLinked) return false;
+        if (status === 'unlinked' && it.isLinked) return false;
+      }
+      if (search) {
+        const hay = `${it.productName} ${it.sku} ${it.barcode ?? ''} ${it.externalProductId ?? ''}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+
+    const start = (page - 1) * limit;
+    return {
+      view: account.id,
+      account,
+      kpis,
+      items: filtered.slice(start, start + limit),
+      total: filtered.length,
+    };
+  }
+
+  async bulkTransferToCatalogs(
+    dto: {
+      variantIds: string[];
+      targetAccountIds: string[];
+      options?: {
+        copyAll?: boolean;
+        copyTitle?: boolean;
+        copyPrices?: boolean;
+        copyDescription?: boolean;
+        copyImages?: boolean;
+      };
+    },
+    auditCtx: AuditContext,
+  ) {
+    const variantIds = Array.from(new Set(dto.variantIds ?? [])).filter(Boolean);
+    const targetAccountIds = Array.from(new Set(dto.targetAccountIds ?? [])).filter(Boolean);
+    if (variantIds.length === 0 || targetAccountIds.length === 0) {
+      throw new BadRequestException('En az bir ürün ve en az bir hedef platform seçilmelidir.');
+    }
+
+    const opts = dto.options ?? {};
+    const copyTitle = Boolean(opts.copyAll || opts.copyTitle);
+    const copyPrices = Boolean(opts.copyAll || opts.copyPrices);
+    const copyDescription = Boolean(opts.copyAll || opts.copyDescription);
+    const copyImages = Boolean(opts.copyAll || opts.copyImages);
+    if (!copyTitle && !copyPrices && !copyDescription && !copyImages) {
+      throw new BadRequestException('Aktarılacak en az bir ürün verisi seçilmelidir.');
+    }
+
+    const [variants, accounts] = await Promise.all([
+      this.prisma.variant.findMany({
+        where: { id: { in: variantIds } },
+        include: {
+          product: { select: { id: true, name: true, description: true, imageUrl: true, images: true } },
+          barcodes: { select: { code: true, verified: true } },
+        },
+      }),
+      this.prisma.marketplaceAccount.findMany({
+        where: { id: { in: targetAccountIds } },
+      }),
+    ]);
+
+    let createdCount = 0;
+    let updatedCount = 0;
+    const affectedListingIds: string[] = [];
+
+    for (const variant of variants) {
+      const verifiedBarcode = variant.barcodes.find((b) => b.verified)?.code ?? variant.barcodes[0]?.code ?? null;
+      const allImages = [variant.product.imageUrl, ...(variant.product.images ?? [])].filter((u): u is string => Boolean(u?.trim()));
+
+      for (const account of accounts) {
+        const existing = await this.prisma.marketplaceListing.findFirst({
+          where: { accountId: account.id, variantId: variant.id },
+        });
+
+        const existingCustom = ((existing?.customPayloadJson ?? {}) as Record<string, unknown>) || {};
+        const nextCustom: Record<string, unknown> = { ...existingCustom };
+        if (copyTitle) nextCustom.title = variant.product.name;
+        if (copyDescription) nextCustom.description = variant.product.description || variant.product.name;
+        if (copyImages) nextCustom.images = allImages;
+
+        const existingPriceRule = ((existing?.priceRuleJson ?? {}) as PriceRuleConfig) || {};
+        const nextPriceRule: PriceRuleConfig = { ...existingPriceRule };
+        if (copyPrices) {
+          if (variant.salePrice != null && Number(variant.salePrice) > 0) {
+            nextPriceRule.manualOverridePrice = Number(variant.salePrice);
+          }
+          if (variant.listPrice != null && Number(variant.listPrice) > 0) {
+            nextPriceRule.manualOverrideListPrice = Number(variant.listPrice);
+          }
+        }
+
+        if (existing) {
+          const updated = await this.prisma.marketplaceListing.update({
+            where: { id: existing.id },
+            data: {
+              customPayloadJson: nextCustom as Prisma.InputJsonValue,
+              priceRuleJson: nextPriceRule as Prisma.InputJsonValue,
+              externalSku: existing.externalSku || variant.sku,
+              externalBarcode: existing.externalBarcode || verifiedBarcode,
+              ...(existing.listingStatus === MarketplaceListingStatus.PAUSED
+                ? { listingStatus: MarketplaceListingStatus.DRAFT, isEnabled: false }
+                : {}),
+            },
+          });
+          updatedCount += 1;
+          affectedListingIds.push(updated.id);
+        } else {
+          const created = await this.prisma.marketplaceListing.create({
+            data: {
+              accountId: account.id,
+              variantId: variant.id,
+              publishMode: MarketplacePublishMode.CATALOG_MATCH,
+              externalSku: variant.sku,
+              externalBarcode: verifiedBarcode,
+              isEnabled: false,
+              listingStatus: MarketplaceListingStatus.DRAFT,
+              allowedGrades: account.defaultAllowedGrades as QcGrade[],
+              safetyStock: account.defaultSafetyStock,
+              customPayloadJson: nextCustom as Prisma.InputJsonValue,
+              priceRuleJson: nextPriceRule as Prisma.InputJsonValue,
+            },
+          });
+          createdCount += 1;
+          affectedListingIds.push(created.id);
+        }
+      }
+    }
+
+    await this.audit.log(auditCtx, 'MARKETPLACE_CATALOG_BULK_TRANSFER', 'MarketplaceListing', 'BULK', undefined, {
+      variantCount: variants.length,
+      accountCount: accounts.length,
+      createdCount,
+      updatedCount,
+    });
+
+    return { createdCount, updatedCount, listingIds: affectedListingIds };
+  }
+
+  async bulkPublishListings(
+    dto: { listingIds: string[]; softLaunchZeroStock?: boolean },
+    auditCtx: AuditContext,
+  ) {
+    const listingIds = Array.from(new Set(dto.listingIds ?? [])).filter(Boolean);
+    if (listingIds.length === 0) {
+      throw new BadRequestException('Satışa açılacak en az bir listeleme seçilmelidir.');
+    }
+
+    const succeeded: string[] = [];
+    const failed: Array<{ listingId: string; error: string }> = [];
+
+    for (const id of listingIds) {
+      try {
+        if (!this.publishSvc) {
+          throw new BadRequestException('Yayın servisi hazır değil.');
+        }
+        await this.publishSvc.publishListing(id, auditCtx, {
+          softLaunchZeroStock: Boolean(dto.softLaunchZeroStock),
+        });
+        succeeded.push(id);
+      } catch (err) {
+        failed.push({
+          listingId: id,
+          error: err instanceof Error ? err.message : 'Satışa açma başarısız',
+        });
+      }
+    }
+
+    return { succeeded, failed };
+  }
+
+  async bulkPauseListings(dto: { listingIds: string[] }, auditCtx: AuditContext) {
+    const listingIds = Array.from(new Set(dto.listingIds ?? [])).filter(Boolean);
+    if (listingIds.length === 0) {
+      throw new BadRequestException('Satışa kapatılacak en az bir listeleme seçilmelidir.');
+    }
+
+    const paused: string[] = [];
+    for (const id of listingIds) {
+      const listing = await this.prisma.marketplaceListing.findUnique({
+        where: { id },
+        include: { account: true, variant: true, equivalenceGroup: true },
+      });
+      if (!listing) continue;
+
+      const sku = listing.externalSku || listing.variant?.sku || listing.equivalenceGroup?.altCode;
+      const barcode = listing.externalBarcode || sku || '';
+      if (sku) {
+        try {
+          const adapter = this.registry.getAdapter(listing.account.channel);
+          if (adapter.pushStockBatch) {
+            await adapter.pushStockBatch(
+              listing.accountId,
+              [{ externalSku: sku, barcode, quantity: 0 }],
+              `pause:${listing.id}:${Date.now()}`,
+            );
+          }
+        } catch {
+          // Adaptör hatası olsa bile yerel katalogda kapatılır
+        }
+      }
+
+      await this.prisma.marketplaceListing.update({
+        where: { id: listing.id },
+        data: {
+          isEnabled: false,
+          listingStatus: MarketplaceListingStatus.PAUSED,
+          lastSyncedStock: 0,
+          lastSyncedAt: new Date(),
+        },
+      });
+      paused.push(id);
+    }
+
+    await this.audit.log(auditCtx, 'MARKETPLACE_CATALOG_BULK_PAUSE', 'MarketplaceListing', 'BULK', undefined, {
+      pausedCount: paused.length,
+    });
+
+    return { pausedCount: paused.length, listingIds: paused };
+  }
+
+  async updateInlinePrice(
+    dto: { variantId?: string; listingId?: string; listPrice?: number; salePrice?: number; syncNow?: boolean },
+    auditCtx: AuditContext,
+  ) {
+    if (dto.listingId) {
+      const listing = await this.prisma.marketplaceListing.findUnique({ where: { id: dto.listingId } });
+      if (!listing) throw new NotFoundException(`Listeleme bulunamadı: ${dto.listingId}`);
+
+      const rule = ((listing.priceRuleJson ?? {}) as PriceRuleConfig) || {};
+      const nextRule: PriceRuleConfig = {
+        ...rule,
+        ...(typeof dto.salePrice === 'number' && dto.salePrice > 0 ? { manualOverridePrice: dto.salePrice } : {}),
+        ...(typeof dto.listPrice === 'number' && dto.listPrice > 0 ? { manualOverrideListPrice: dto.listPrice } : {}),
+      };
+
+      const updated = await this.prisma.marketplaceListing.update({
+        where: { id: listing.id },
+        data: { priceRuleJson: nextRule as Prisma.InputJsonValue },
+      });
+
+      let synced = false;
+      let syncError: string | null = null;
+      if ((dto.syncNow ?? updated.autoSyncOnEdit) && updated.isEnabled) {
+        try {
+          await this.pricingSvc.syncListingPrice(updated.id, auditCtx, { forceApprove: true });
+          synced = true;
+        } catch (err) {
+          syncError = err instanceof Error ? err.message : 'Fiyat senkronizasyon hatası';
+        }
+      }
+
+      return { ok: true, listingId: updated.id, synced, syncError };
+    }
+
+    if (dto.variantId) {
+      const variant = await this.prisma.variant.findUnique({ where: { id: dto.variantId } });
+      if (!variant) throw new NotFoundException(`Varyant bulunamadı: ${dto.variantId}`);
+
+      await this.prisma.variant.update({
+        where: { id: variant.id },
+        data: {
+          ...(typeof dto.salePrice === 'number' && dto.salePrice > 0 ? { salePrice: dto.salePrice } : {}),
+          ...(typeof dto.listPrice === 'number' && dto.listPrice > 0 ? { listPrice: dto.listPrice } : {}),
+        },
+      });
+
+      const activeListings = await this.prisma.marketplaceListing.findMany({
+        where: { variantId: variant.id, isEnabled: true, autoSyncOnEdit: true },
+        select: { id: true },
+      });
+      for (const al of activeListings) {
+        try {
+          await this.pricingSvc.syncListingPrice(al.id, auditCtx, { forceApprove: true });
+        } catch {
+          // Lokal fiyat güncellemesi korunur; adaptör hatası listing.lastError'a düşer
+        }
+      }
+      return { ok: true, variantId: variant.id, syncedListings: activeListings.length };
+    }
+
+    throw new BadRequestException('listingId veya variantId zorunludur.');
+  }
+
+  async getListingPayloadDetails(listingId: string) {
+    const listing = await this.prisma.marketplaceListing.findUnique({
+      where: { id: listingId },
+      include: {
+        account: { select: { id: true, channel: true, storeName: true, isActive: true, isKillSwitchOn: true } },
+        variant: {
+          include: {
+            product: { include: { brand: true, category: true } },
+            barcodes: true,
+          },
+        },
+        equivalenceGroup: {
+          include: {
+            variants: {
+              include: {
+                product: { include: { brand: true, category: true } },
+                barcodes: true,
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!listing) throw new NotFoundException(`Listeleme bulunamadı: ${listingId}`);
+
+    const refVariant = listing.variant ?? listing.equivalenceGroup?.variants[0];
+    const product = refVariant?.product;
+    const custom = (listing.customPayloadJson ?? {}) as Record<string, unknown>;
+    const price = this.pricingSvc.computeListingPrice(listing);
+    const stock = await this.stockSvc.computeListingStock(listing.id);
+    const verifiedBarcode = refVariant?.barcodes.find((b) => b.verified)?.code ?? refVariant?.barcodes[0]?.code ?? '';
+    const defaultImages = [product?.imageUrl, ...(product?.images ?? [])].filter((u): u is string => Boolean(u?.trim()));
+    const effectiveImages = Array.isArray(custom.images)
+      ? custom.images.filter((u): u is string => typeof u === 'string' && Boolean(u.trim()))
+      : defaultImages;
+
+    const validation = this.publishSvc ? await this.publishSvc.validateListingForPublish(listing.id) : null;
+
+    return {
+      id: listing.id,
+      account: listing.account,
+      listingStatus: listing.listingStatus,
+      isEnabled: listing.isEnabled,
+      publishMode: listing.publishMode,
+      autoSyncOnEdit: listing.autoSyncOnEdit,
+      title: (typeof custom.title === 'string' && custom.title) || product?.name || '',
+      shortDescription: (typeof custom.shortDescription === 'string' && custom.shortDescription) || '',
+      description: (typeof custom.description === 'string' && custom.description) || product?.description || '',
+      images: effectiveImages,
+      externalSku: listing.externalSku || refVariant?.sku || '',
+      externalBarcode: listing.externalBarcode || verifiedBarcode,
+      externalProductId: listing.externalProductId || '',
+      listPrice: price.listPrice,
+      salePrice: price.computedPrice,
+      minAllowedPrice: listing.minAllowedPrice != null ? Number(listing.minAllowedPrice) : null,
+      safetyStock: listing.safetyStock,
+      allowedGrades: listing.allowedGrades,
+      poolQty: stock.poolQty,
+      publishableQty: stock.publishableQty,
+      lastSyncedStock: listing.lastSyncedStock,
+      lastSyncedPrice: listing.lastSyncedPrice != null ? Number(listing.lastSyncedPrice) : null,
+      lastSyncedAt: listing.lastSyncedAt,
+      lastError: listing.lastError,
+      brandName: product?.brand?.name ?? null,
+      categoryName: product?.category?.name ?? null,
+      validation,
+    };
+  }
+
+  async updateListingPayload(
+    listingId: string,
+    dto: {
+      title?: string;
+      shortDescription?: string;
+      description?: string;
+      images?: string[];
+      externalSku?: string;
+      externalBarcode?: string;
+      externalProductId?: string;
+      listPrice?: number;
+      salePrice?: number;
+      minAllowedPrice?: number | null;
+      safetyStock?: number;
+      allowedGrades?: QcGrade[];
+      publishMode?: MarketplacePublishMode;
+      autoSyncOnEdit?: boolean;
+    },
+    auditCtx: AuditContext,
+    user?: AuthUser,
+  ) {
+    const existing = await this.prisma.marketplaceListing.findUnique({
+      where: { id: listingId },
+      include: { account: true },
+    });
+    if (!existing) throw new NotFoundException(`Listeleme bulunamadı: ${listingId}`);
+
+    if (Array.isArray(dto.allowedGrades) && dto.allowedGrades.length > 0) {
+      const addedD = dto.allowedGrades.some(
+        (g) => ['D', 'D1', 'D2', 'D3', 'D4', 'D5'].includes(g) && !existing.allowedGrades.includes(g),
+      );
+      if (addedD || dto.allowedGrades.some((g) => g.startsWith('E'))) {
+        assertMarketplaceGradeAuthorization(dto.allowedGrades, user);
+      }
+    }
+
+    const prevCustom = ((existing.customPayloadJson ?? {}) as Record<string, unknown>) || {};
+    const nextCustom: Record<string, unknown> = {
+      ...prevCustom,
+      ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
+      ...(dto.shortDescription !== undefined ? { shortDescription: dto.shortDescription.trim() } : {}),
+      ...(dto.description !== undefined ? { description: dto.description.trim() } : {}),
+      ...(Array.isArray(dto.images) ? { images: dto.images.map((u) => u.trim()).filter(Boolean) } : {}),
+    };
+
+    const prevRule = ((existing.priceRuleJson ?? {}) as PriceRuleConfig) || {};
+    const nextRule: PriceRuleConfig = {
+      ...prevRule,
+      ...(typeof dto.salePrice === 'number' && dto.salePrice > 0 ? { manualOverridePrice: dto.salePrice } : {}),
+      ...(typeof dto.listPrice === 'number' && dto.listPrice > 0 ? { manualOverrideListPrice: dto.listPrice } : {}),
+    };
+
+    const updated = await this.prisma.marketplaceListing.update({
+      where: { id: existing.id },
+      data: {
+        customPayloadJson: nextCustom as Prisma.InputJsonValue,
+        priceRuleJson: nextRule as Prisma.InputJsonValue,
+        ...(dto.externalSku !== undefined ? { externalSku: dto.externalSku.trim() || null } : {}),
+        ...(dto.externalBarcode !== undefined ? { externalBarcode: dto.externalBarcode.trim() || null } : {}),
+        ...(dto.externalProductId !== undefined ? { externalProductId: dto.externalProductId.trim() || null } : {}),
+        ...(dto.minAllowedPrice !== undefined ? { minAllowedPrice: dto.minAllowedPrice } : {}),
+        ...(dto.safetyStock !== undefined ? { safetyStock: Math.max(0, Math.floor(Number(dto.safetyStock))) } : {}),
+        ...(Array.isArray(dto.allowedGrades) && dto.allowedGrades.length > 0 ? { allowedGrades: dto.allowedGrades } : {}),
+        ...(dto.publishMode !== undefined ? { publishMode: dto.publishMode } : {}),
+        ...(dto.autoSyncOnEdit !== undefined ? { autoSyncOnEdit: dto.autoSyncOnEdit } : {}),
+      },
+    });
+
+    await this.audit.log(auditCtx, 'MARKETPLACE_LISTING_PAYLOAD_UPDATE', 'MarketplaceListing', updated.id, undefined, {
+      autoSyncOnEdit: updated.autoSyncOnEdit,
+      isEnabled: updated.isEnabled,
+    });
+
+    let syncResults: Record<string, unknown> | null = null;
+    if (updated.isEnabled && updated.autoSyncOnEdit) {
+      syncResults = await this.syncListingNow(updated.id, { syncStock: true, syncPrice: true, syncContent: true }, auditCtx);
+    }
+
+    return { listing: updated, autoSynced: Boolean(syncResults), syncResults };
+  }
+
+  async syncListingNow(
+    listingId: string,
+    opts: { syncStock?: boolean; syncPrice?: boolean; syncContent?: boolean },
+    auditCtx: AuditContext,
+  ) {
+    const listing = await this.prisma.marketplaceListing.findUnique({
+      where: { id: listingId },
+      include: { account: true, variant: { include: { product: true } } },
+    });
+    if (!listing) throw new NotFoundException(`Listeleme bulunamadı: ${listingId}`);
+
+    const doStock = opts.syncStock !== false;
+    const doPrice = opts.syncPrice !== false;
+    const doContent = Boolean(opts.syncContent);
+
+    const results: Record<string, unknown> = {};
+    if (doStock && listing.isEnabled) {
+      try {
+        results.stock = await this.stockSvc.syncListingStock(listing.id, auditCtx);
+      } catch (err) {
+        results.stockError = err instanceof Error ? err.message : 'Stok senkron hatası';
+      }
+    }
+    if (doPrice && listing.isEnabled) {
+      try {
+        results.price = await this.pricingSvc.syncListingPrice(listing.id, auditCtx, { forceApprove: true });
+      } catch (err) {
+        results.priceError = err instanceof Error ? err.message : 'Fiyat senkron hatası';
+      }
+    }
+    if (doContent && listing.isEnabled && this.publishSvc) {
+      try {
+        results.content = await this.publishSvc.publishListing(listing.id, auditCtx);
+      } catch (err) {
+        results.contentError = err instanceof Error ? err.message : 'İçerik güncelleme hatası';
+      }
+    }
+
+    const sku = listing.externalSku || listing.variant?.sku || listing.id;
+    this.events?.emit({
+      type: 'LISTING_SYNCED',
+      channel: listing.account.channel,
+      accountId: listing.accountId,
+      storeName: listing.account.storeName,
+      listingId: listing.id,
+      title: 'Pazaryeri Güncellendi',
+      message: `${sku} (${listing.account.storeName} · ${listing.account.channel}) stok/fiyat/içerik bilgileri senkronize edildi.`,
+    });
+
+    return { ok: true, listingId: listing.id, results };
+  }
+
+  async updateGeneralProductContent(
+    variantId: string,
+    dto: {
+      title?: string;
+      description?: string;
+      images?: string[];
+      listPrice?: number;
+      salePrice?: number;
+      syncActiveListings?: boolean;
+    },
+    auditCtx: AuditContext,
+  ) {
+    const variant = await this.prisma.variant.findUnique({
+      where: { id: variantId },
+      include: { product: true },
+    });
+    if (!variant) {
+      throw new NotFoundException(`Varyant bulunamadı: ${variantId}`);
+    }
+
+    const cleanImages = Array.isArray(dto.images)
+      ? dto.images.map((u) => u.trim()).filter(Boolean)
+      : undefined;
+
+    await this.prisma.product.update({
+      where: { id: variant.productId },
+      data: {
+        ...(dto.title !== undefined && dto.title.trim() ? { name: dto.title.trim() } : {}),
+        ...(dto.description !== undefined ? { description: dto.description.trim() } : {}),
+        ...(cleanImages !== undefined
+          ? {
+              imageUrl: cleanImages[0] ?? null,
+              images: cleanImages.slice(1),
+            }
+          : {}),
+      },
+    });
+
+    if ((typeof dto.salePrice === 'number' && dto.salePrice > 0) || (typeof dto.listPrice === 'number' && dto.listPrice > 0)) {
+      await this.prisma.variant.update({
+        where: { id: variant.id },
+        data: {
+          ...(typeof dto.salePrice === 'number' && dto.salePrice > 0 ? { salePrice: dto.salePrice } : {}),
+          ...(typeof dto.listPrice === 'number' && dto.listPrice > 0 ? { listPrice: dto.listPrice } : {}),
+        },
+      });
+    }
+
+    await this.audit.log(auditCtx, 'MARKETPLACE_GENERAL_PRODUCT_UPDATE', 'Variant', variant.id, undefined, {
+      productId: variant.productId,
+      syncActiveListings: dto.syncActiveListings !== false,
+    });
+
+    let syncedListings = 0;
+    if (dto.syncActiveListings !== false) {
+      const activeListings = await this.prisma.marketplaceListing.findMany({
+        where: { variantId: variant.id, isEnabled: true, autoSyncOnEdit: true },
+        select: { id: true },
+      });
+      for (const al of activeListings) {
+        try {
+          await this.syncListingNow(al.id, { syncStock: false, syncPrice: true, syncContent: true }, auditCtx);
+          syncedListings += 1;
+        } catch {
+          // Yerel güncelleme korunur; adaptör hataları listing üzerinde loglanır
+        }
+      }
+    }
+
+    return { ok: true, variantId: variant.id, productId: variant.productId, syncedListings };
+  }
+
+  /**
+   * Dummy stok bakiyesi ayarlar.
+   * Örnek: quantity = 5 verildiğinde variant.dummyStockBalance = -5 olur ve pazaryerlerine +5 satışa açık stok olarak yansır.
+   */
+  async setDummyStock(
+    variantId: string,
+    quantity: number,
+    userId: string | undefined,
+    auditCtx: AuditContext,
+  ) {
+    if (!variantId) {
+      throw new BadRequestException('variantId zorunludur.');
+    }
+    const parsedQty = Number(quantity);
+    if (!Number.isInteger(parsedQty) || parsedQty < 0 || parsedQty > 10000) {
+      throw new BadRequestException('Dummy stok adedi 0 ile 10000 arasında tam sayı olmalıdır.');
+    }
+
+    const variant = await this.prisma.variant.findUnique({
+      where: { id: variantId },
+      select: { id: true, sku: true, equivalenceGroupId: true, dummyStockBalance: true },
+    });
+    if (!variant) {
+      throw new NotFoundException(`Varyant bulunamadı: ${variantId}`);
+    }
+
+    const nextBalance = parsedQty > 0 ? -parsedQty : 0;
+    const updated = await this.prisma.variant.update({
+      where: { id: variant.id },
+      data: {
+        dummyStockBalance: nextBalance,
+        dummyStockUpdatedAt: new Date(),
+        dummyStockUpdatedById: userId ?? null,
+      },
+      select: {
+        id: true,
+        sku: true,
+        dummyStockBalance: true,
+        dummyStockUpdatedAt: true,
+      },
+    });
+
+    await this.audit.log(auditCtx, 'MARKETPLACE_DUMMY_STOCK_SET', 'Variant', variant.id, {
+      previousBalance: variant.dummyStockBalance,
+    }, {
+      nextBalance: updated.dummyStockBalance,
+      publishableDummyQty: parsedQty,
+    });
+
+    await this.stockSvc.syncAffectedListings(variant.id, variant.equivalenceGroupId, auditCtx);
+
+    return {
+      ok: true,
+      variantId: updated.id,
+      sku: updated.sku,
+      dummyStockBalance: updated.dummyStockBalance,
+      publishableDummyQty: parsedQty,
+    };
   }
 }

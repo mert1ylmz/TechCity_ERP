@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import {
   LocationType,
   MarketplaceOrderStatus,
@@ -11,6 +11,7 @@ import {
 import { AuditContext, AuditService } from '../../audit/audit.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterRegistryService } from '../core/adapter-registry.service';
+import { MarketplaceEventsService } from '../events/marketplace-events.service';
 import { MarketplaceStockService } from '../sync/marketplace-stock.service';
 
 @Injectable()
@@ -20,6 +21,7 @@ export class MarketplaceOrderService {
     private readonly registry: AdapterRegistryService,
     private readonly stockSvc: MarketplaceStockService,
     private readonly audit: AuditService,
+    @Optional() private readonly events?: MarketplaceEventsService,
   ) {}
 
   async listOrders(filter?: { accountId?: string; status?: MarketplaceOrderStatus; limit?: number }) {
@@ -144,6 +146,17 @@ export class MarketplaceOrderService {
       if (allocRes.status === MarketplaceOrderStatus.RESERVED) {
         allocatedCount += 1;
       }
+
+      const firstItem = o.items[0];
+      this.events?.emit({
+        type: 'ORDER_CREATED',
+        channel: account.channel,
+        accountId: account.id,
+        storeName: account.storeName,
+        orderId: order.id,
+        title: `Yeni Sipariş (${account.channel})`,
+        message: `${order.externalOrderNumber || order.externalOrderId} · ${firstItem?.productName || firstItem?.stockCode || 'Ürün'} (${o.items.reduce((s, x) => s + Math.max(1, x.quantity), 0)} adet satıldı)`,
+      });
     }
 
     await this.audit.log(auditCtx, 'MARKETPLACE_ORDERS_SYNC', 'MarketplaceAccount', account.id, undefined, {
@@ -178,6 +191,7 @@ export class MarketplaceOrderService {
     }
 
     let shortage = false;
+    let awaitingQc = false;
     const affectedTargets: Array<{ variantId?: string | null; equivalenceGroupId?: string | null }> = [];
 
     await this.prisma.$transaction(async (tx) => {
@@ -259,7 +273,72 @@ export class MarketplaceOrderService {
           affectedTargets.push({ variantId, equivalenceGroupId: eqGroupId });
         }
 
-        if (lockedUnits.length < needed) {
+        let remainingNeeded = needed - lockedUnits.length;
+        if (remainingNeeded > 0) {
+          const dummyVariants = eqGroupId
+            ? await tx.$queryRaw<Array<{ id: string; dummyStockBalance: number }>>(
+                Prisma.sql`
+                  SELECT id, "dummyStockBalance"
+                  FROM "Variant"
+                  WHERE "equivalenceGroupId" = ${eqGroupId}
+                    AND "dummyStockBalance" < 0
+                  ORDER BY "dummyStockBalance" ASC
+                  FOR UPDATE
+                `,
+              )
+            : variantId
+              ? await tx.$queryRaw<Array<{ id: string; dummyStockBalance: number }>>(
+                  Prisma.sql`
+                    SELECT id, "dummyStockBalance"
+                    FROM "Variant"
+                    WHERE id = ${variantId}
+                      AND "dummyStockBalance" < 0
+                    FOR UPDATE
+                  `,
+                )
+              : [];
+
+          for (const dv of dummyVariants) {
+            if (remainingNeeded <= 0) break;
+            const availableDummy = Math.abs(dv.dummyStockBalance);
+            const take = Math.min(remainingNeeded, availableDummy);
+            if (take <= 0) continue;
+
+            await tx.variant.update({
+              where: { id: dv.id },
+              data: { dummyStockBalance: { increment: take } },
+            });
+
+            // Kalite derecesi olmayan (kk bekleyen) cihazları öncelikli KK kuyruğuna al
+            const ungradedUnits = await tx.unit.findMany({
+              where: {
+                variantId: dv.id,
+                qcGrade: null,
+                isPriorityQc: false,
+                status: { in: [UnitStatus.STAGING, UnitStatus.QC_PENDING, UnitStatus.QC_IN_PROGRESS, UnitStatus.SELLABLE] },
+              },
+              orderBy: { createdAt: 'asc' },
+              take,
+              select: { id: true },
+            });
+
+            if (ungradedUnits.length > 0) {
+              await tx.unit.updateMany({
+                where: { id: { in: ungradedUnits.map((u) => u.id) } },
+                data: {
+                  isPriorityQc: true,
+                  priorityOrderId: order.id,
+                },
+              });
+            }
+
+            remainingNeeded -= take;
+            awaitingQc = true;
+            affectedTargets.push({ variantId: dv.id, equivalenceGroupId: eqGroupId });
+          }
+        }
+
+        if (remainingNeeded > 0) {
           shortage = true;
         }
       }
@@ -267,7 +346,12 @@ export class MarketplaceOrderService {
       await tx.marketplaceOrder.update({
         where: { id: order.id },
         data: {
-          status: shortage ? MarketplaceOrderStatus.STOCK_SHORTAGE : MarketplaceOrderStatus.RESERVED,
+          status: shortage
+            ? MarketplaceOrderStatus.STOCK_SHORTAGE
+            : awaitingQc
+              ? MarketplaceOrderStatus.NEW
+              : MarketplaceOrderStatus.RESERVED,
+          awaitingQcAllocation: !shortage && awaitingQc,
         },
       });
     });
@@ -278,7 +362,12 @@ export class MarketplaceOrderService {
 
     return {
       orderId: order.id,
-      status: shortage ? MarketplaceOrderStatus.STOCK_SHORTAGE : MarketplaceOrderStatus.RESERVED,
+      status: shortage
+        ? MarketplaceOrderStatus.STOCK_SHORTAGE
+        : awaitingQc
+          ? MarketplaceOrderStatus.NEW
+          : MarketplaceOrderStatus.RESERVED,
+      awaitingQcAllocation: !shortage && awaitingQc,
     };
   }
 
@@ -593,6 +682,7 @@ export class MarketplaceOrderService {
     const order = await this.prisma.marketplaceOrder.findUnique({
       where: { id: orderId },
       include: {
+        account: true,
         items: {
           include: {
             listing: true,
@@ -661,6 +751,16 @@ export class MarketplaceOrderService {
 
     await this.audit.log(auditCtx, 'MARKETPLACE_ORDER_CANCEL', 'MarketplaceOrder', order.id, undefined, {
       itemId: itemId ?? 'ALL',
+    });
+
+    this.events?.emit({
+      type: 'ORDER_CANCELLED',
+      channel: order.account.channel,
+      accountId: order.accountId,
+      storeName: order.account.storeName,
+      orderId: order.id,
+      title: `Sipariş İptal Edildi (${order.account.channel})`,
+      message: `${order.externalOrderNumber || order.externalOrderId} siparişinde ${targetItems.length} kalem iptal edildi ve stok geri güncellendi.`,
     });
 
     return { orderId: order.id, cancelledItemCount: targetItems.length };

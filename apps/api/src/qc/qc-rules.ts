@@ -26,7 +26,7 @@ export function canReleaseFromQc(status: UnitStatus): boolean {
 }
 
 export function canPutaway(status: UnitStatus): boolean {
-  return status === 'SELLABLE_PENDING_PUTAWAY' || status === 'SELLABLE';
+  return status === 'SELLABLE_PENDING_PUTAWAY' || status === 'SELLABLE' || status === 'QC_PENDING';
 }
 
 export function statusForPutawayLocation(locType: LocationType): UnitStatus {

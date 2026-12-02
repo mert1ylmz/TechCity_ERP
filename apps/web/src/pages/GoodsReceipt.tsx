@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 import { playScanBeep as playBeep } from '../utils/scanSound';
 import { PersonRef, UNIT_RECEIPT_KIND_TR, UNIT_STATUS_TR } from '../types';
 
@@ -111,6 +112,7 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
   const { tripId } = useParams();
   const nav = useNavigate();
   const qc = useQueryClient();
+  const { confirm, prompt } = useUiFeedback();
 
   const [serialInput, setSerialInput] = useState('');
   const [tripSearch, setTripSearch] = useState('');
@@ -251,10 +253,13 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
         setError('Tüm ürünler tam okutulmadan Teslimatı Aldım onayı verilemez.');
         return;
       }
-      const note = window.prompt(
-        `Henüz okutulmamış ${waitingUnits.length} ürün var. İstisnai Sistem Yöneticisi onayı için açıklama girin:`,
-        '',
-      );
+      const note = await prompt({
+        title: 'İstisnai Teslim Alma Onayı',
+        message: `Henüz okutulmamış ${waitingUnits.length} ürün var. İstisnai Sistem Yöneticisi onayı için açıklama girin:`,
+        placeholder: 'İstisna gerekçesini yazın…',
+        required: true,
+        confirmLabel: 'Teslimatı Onayla',
+      });
       if (note === null || !note.trim()) return;
       exceptionNote = note.trim();
     }
@@ -408,11 +413,12 @@ export function GoodsReceipt({ isActiveTab = true }: { isActiveTab?: boolean } =
 
   const commitPartialBatch = async () => {
     if (!trip || receivedUnits.length === 0) return;
-    if (
-      !window.confirm(
-        `Şu ana kadar okutulan ${receivedUnits.length} adet ürünü bir batch (kısmi kabul) olarak onaylayıp depoya yerleştirmeye açmak istiyor musunuz?\nKalan ${waitingUnits.length} ürünü okutmaya devam edebilirsiniz.`,
-      )
-    ) {
+    const ok = await confirm({
+      title: 'Kısmi Kabul Onayı',
+      message: `Şu ana kadar okutulan ${receivedUnits.length} adet ürünü bir batch (kısmi kabul) olarak onaylayıp depoya yerleştirmeye açmak istiyor musunuz?\n\nKalan ${waitingUnits.length} ürünü okutmaya devam edebilirsiniz.`,
+      confirmLabel: 'Batch Olarak Onayla',
+    });
+    if (!ok) {
       return;
     }
     setBusy(true);

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useUiFeedback } from '../context/UiFeedbackContext';
 
 export interface DispatchPrintItem {
   id: string;
@@ -475,13 +476,14 @@ function buildPrintHtml(data: DispatchPrintData, twoCopies: boolean): string {
 }
 
 export function ServiceDispatchPrintModal({ data, onClose }: Props) {
+  const { toast } = useUiFeedback();
   const [twoCopies, setTwoCopies] = useState(true);
 
   const handlePrint = () => {
     const html = buildPrintHtml(data, twoCopies);
     const win = window.open('', '_blank', 'width=900,height=750');
     if (!win) {
-      alert('Yazdırma penceresi açılamadı. Lütfen tarayıcı açılır pencere (popup) engelleyicisini kapatın.');
+      toast('Yazdırma penceresi açılamadı. Lütfen tarayıcı açılır pencere (popup) engelleyicisini kapatın.', 'error');
       return;
     }
     win.document.open();

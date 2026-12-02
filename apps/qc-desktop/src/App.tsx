@@ -1,0 +1,525 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { api, AuthMe, getApiBaseUrl, getToken, setApiBaseUrl, setToken } from './api';
+
+interface TransferRow {
+  id: string;
+  transferNo: string;
+  status: string;
+  handedOverToId?: string | null;
+  handedOverBy?: { fullName: string } | null;
+  items: Array<{
+    id: string;
+    unitId: string;
+    erpSerial: string;
+    barcodeCode: string;
+    productName: string;
+  }>;
+}
+
+interface QueueUnit {
+  id: string;
+  erpSerial: string;
+  barcodeCode: string | null;
+  status: string;
+  isPriorityQc?: boolean;
+  qcGrade: string | null;
+  qcNotes: string | null;
+  warrantyNumber?: string | null;
+  qcStartedBy?: { id: string; name: string } | null;
+  variant: {
+    sku: string;
+    product: { id: string; name: string };
+    barcodes: Array<{ code: string }>;
+  };
+}
+
+type TabKey = 'handover' | 'inspect' | 'release';
+
+export function App() {
+  const [me, setMe] = useState<AuthMe | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [apiUrl, setApiUrl] = useState(getApiBaseUrl());
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [tab, setTab] = useState<TabKey>('handover');
+
+  const [transfers, setTransfers] = useState<TransferRow[]>([]);
+  const [queue, setQueue] = useState<QueueUnit[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // 3-step inspection state
+  const [scanInput, setScanInput] = useState('');
+  const [activeUnit, setActiveUnit] = useState<QueueUnit | null>(null);
+  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [grade, setGrade] = useState<'A' | 'B' | 'C' | 'D' | 'E'>('A');
+  const [notes, setNotes] = useState('');
+  const [warrantyNumber, setWarrantyNumber] = useState('');
+
+  // Release selection
+  const [selectedReleaseIds, setSelectedReleaseIds] = useState<string[]>([]);
+
+  const loadData = async () => {
+    try {
+      const [trRes, qRes] = await Promise.all([
+        api<TransferRow[]>('/qc/transfers'),
+        api<QueueUnit[]>('/qc/queue'),
+      ]);
+      setTransfers(trRes);
+      setQueue(qRes);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Veriler yüklenemedi');
+    }
+  };
+
+  useEffect(() => {
+    const token = getToken();
+    if (!token) {
+      setAuthLoading(false);
+      return;
+    }
+    api<AuthMe>('/auth/me')
+      .then((user) => {
+        setMe(user);
+        return loadData();
+      })
+      .catch(() => {
+        setToken(null);
+        setMe(null);
+      })
+      .finally(() => setAuthLoading(false));
+  }, []);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      setApiBaseUrl(apiUrl.trim());
+      const res = await api<{ accessToken: string }>('/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ email: email.trim(), password }),
+      });
+      setToken(res.accessToken);
+      const user = await api<AuthMe>('/auth/me');
+      setMe(user);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Giriş başarısız');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLogout = () => {
+    setToken(null);
+    setMe(null);
+    setTransfers([]);
+    setQueue([]);
+    setActiveUnit(null);
+  };
+
+  const myPendingTransfers = useMemo(
+    () =>
+      transfers.filter(
+        (t) =>
+          t.status === 'PENDING_ACCEPTANCE' &&
+          (!t.handedOverToId || t.handedOverToId === me?.id),
+      ),
+    [transfers, me?.id],
+  );
+
+  const myInspectQueue = useMemo(
+    () =>
+      queue.filter(
+        (u) =>
+          (u.status === 'QC_PENDING' || u.status === 'QC_IN_PROGRESS') &&
+          (!u.qcStartedBy || u.qcStartedBy.id === me?.id),
+      ),
+    [queue, me?.id],
+  );
+
+  const myReleaseQueue = useMemo(
+    () => queue.filter((u) => u.status === 'QC_DONE_AWAITING_RELEASE'),
+    [queue],
+  );
+
+  const handleAcceptTransfer = async (transferId: string) => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api(`/qc/transfers/${transferId}/accept`, { method: 'POST', body: JSON.stringify({}) });
+      setNotice('Transfer teslim alındı. Ürünler muayene kuyruğuna aktarıldı.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Teslim alma başarısız');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleScanForQc = async (serialRaw?: string) => {
+    const code = (serialRaw ?? scanInput).trim();
+    if (!code) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api<{ unit: QueueUnit }>('/qc/scan', {
+        method: 'POST',
+        body: JSON.stringify({ erpSerial: code }),
+      });
+      setActiveUnit(res.unit);
+      setStep(2);
+      setNotes(res.unit.qcNotes ?? '');
+      setWarrantyNumber(res.unit.warrantyNumber ?? '');
+      setScanInput('');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Seri okutma başarısız');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCompleteQc = async () => {
+    if (!activeUnit) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api(`/qc/units/${activeUnit.id}/complete`, {
+        method: 'POST',
+        body: JSON.stringify({
+          grade,
+          notes: notes.trim() || undefined,
+          warrantyNumber: warrantyNumber.trim() || undefined,
+        }),
+      });
+      setNotice(`${activeUnit.erpSerial} için Derece ${grade} kaydedildi.`);
+      setActiveUnit(null);
+      setStep(1);
+      setNotes('');
+      setWarrantyNumber('');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Muayene tamamlanamadı');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateRelease = async () => {
+    if (selectedReleaseIds.length === 0) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api('/qc/releases', {
+        method: 'POST',
+        body: JSON.stringify({ unitIds: selectedReleaseIds }),
+      });
+      setNotice(`${selectedReleaseIds.length} ürün depocuya teslim edilmek üzere çıkış fişine eklendi.`);
+      setSelectedReleaseIds([]);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Depoya teslim fişi oluşturulamadı');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (authLoading) {
+    return <div className="container">Yükleniyor...</div>;
+  }
+
+  if (!me) {
+    return (
+      <div className="container" style={{ maxWidth: 440, marginTop: 60 }}>
+        <div className="card">
+          <h2 style={{ marginTop: 0 }}>TechCity Kalite Kontrol</h2>
+          <p style={{ color: '#667085', fontSize: 13 }}>
+            Personel masaüstü uygulamasına giriş yapın.
+          </p>
+          {error && <div className="banner-err">{error}</div>}
+          <form onSubmit={handleLogin} style={{ display: 'grid', gap: 12 }}>
+            <div>
+              <label style={{ fontSize: 12, fontWeight: 600 }}>Sunucu API Adresi</label>
+              <input value={apiUrl} onChange={(e) => setApiUrl(e.target.value)} required />
+            </div>
+            <div>
+              <label style={{ fontSize: 12, fontWeight: 600 }}>E-posta</label>
+              <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+            </div>
+            <div>
+              <label style={{ fontSize: 12, fontWeight: 600 }}>Şifre</label>
+              <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+            </div>
+            <button type="submit" className="btn primary" disabled={busy}>
+              {busy ? 'Giriş yapılıyor...' : 'Giriş Yap'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <div className="topbar">
+        <div>
+          <div className="topbar-title">TechCity Kalite Kontrol İstasyonu</div>
+          <div className="topbar-sub">Personel: {me.fullName}</div>
+        </div>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button type="button" className="btn" onClick={loadData} disabled={busy}>
+            Yenile
+          </button>
+          <button type="button" className="btn" onClick={handleLogout}>
+            Çıkış Yap
+          </button>
+        </div>
+      </div>
+
+      <div className="container">
+        {notice && <div className="banner-ok">{notice}</div>}
+        {error && <div className="banner-err">{error}</div>}
+
+        <div className="tabs">
+          <button
+            type="button"
+            className={`tab-btn ${tab === 'handover' ? 'active' : ''}`}
+            onClick={() => setTab('handover')}
+          >
+            1. Depocudan Teslim Al ({myPendingTransfers.length})
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${tab === 'inspect' ? 'active' : ''}`}
+            onClick={() => setTab('inspect')}
+          >
+            2. 3 Adımlı Muayene ({myInspectQueue.length})
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${tab === 'release' ? 'active' : ''}`}
+            onClick={() => setTab('release')}
+          >
+            3. Depocuya Teslim Et ({myReleaseQueue.length})
+          </button>
+        </div>
+
+        {tab === 'handover' && (
+          <div className="card">
+            <h3 style={{ marginTop: 0 }}>Depocudan Gelen Teslimatlar</h3>
+            {myPendingTransfers.length === 0 ? (
+              <p style={{ color: '#667085' }}>Size atanmış bekleyen teslimat yok.</p>
+            ) : (
+              <table>
+                <thead>
+                  <tr>
+                    <th>Transfer No</th>
+                    <th>Gönderen</th>
+                    <th>Ürünler</th>
+                    <th>İşlem</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {myPendingTransfers.map((tr) => (
+                    <tr key={tr.id}>
+                      <td><strong>{tr.transferNo}</strong></td>
+                      <td>{tr.handedOverBy?.fullName ?? 'Depo'}</td>
+                      <td>{tr.items.length} adet cihaz</td>
+                      <td>
+                        <button
+                          type="button"
+                          className="btn primary"
+                          disabled={busy}
+                          onClick={() => handleAcceptTransfer(tr.id)}
+                        >
+                          Teslim Aldım
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+
+        {tab === 'inspect' && (
+          <div>
+            <div className="card">
+              <div className="stepper">
+                <div className={`step-box ${step === 1 ? 'active' : ''}`}>Adım 1: Barkod / ERP Seri Okut</div>
+                <div className={`step-box ${step === 2 ? 'active' : ''}`}>Adım 2: Kontrol &amp; Notlar</div>
+                <div className={`step-box ${step === 3 ? 'active' : ''}`}>Adım 3: Derece Belirle &amp; Bitir</div>
+              </div>
+
+              {step === 1 && (
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    placeholder="ERP seri numarası okutun..."
+                    value={scanInput}
+                    onChange={(e) => setScanInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleScanForQc();
+                    }}
+                  />
+                  <button type="button" className="btn primary" disabled={busy} onClick={() => handleScanForQc()}>
+                    Muayeneyi Başlat
+                  </button>
+                </div>
+              )}
+
+              {step === 2 && activeUnit && (
+                <div style={{ display: 'grid', gap: 12 }}>
+                  <div>
+                    <strong>Seçili Cihaz:</strong> {activeUnit.erpSerial} — {activeUnit.variant.product.name}
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 600 }}>Garanti Numarası (Varsa)</label>
+                    <input value={warrantyNumber} onChange={(e) => setWarrantyNumber(e.target.value)} />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 600 }}>Muayene Notları</label>
+                    <textarea rows={3} value={notes} onChange={(e) => setNotes(e.target.value)} />
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button type="button" className="btn" onClick={() => setStep(1)}>
+                      Geri
+                    </button>
+                    <button type="button" className="btn primary" onClick={() => setStep(3)}>
+                      Derece Seçimine Geç
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {step === 3 && activeUnit && (
+                <div style={{ display: 'grid', gap: 12 }}>
+                  <div>
+                    <strong>Cihaz:</strong> {activeUnit.erpSerial} — {activeUnit.variant.product.name}
+                  </div>
+                  <div>
+                    <label style={{ fontSize: 12, fontWeight: 600 }}>Kalite Derecesi</label>
+                    <select value={grade} onChange={(e) => setGrade(e.target.value as 'A' | 'B' | 'C' | 'D' | 'E')}>
+                      <option value="A">A - Sıfır / Kusursuz</option>
+                      <option value="B">B - Çok İyi</option>
+                      <option value="C">C - Outlet / Kozmetik Kusurlu</option>
+                      <option value="D">D - Yetkili Onaylı</option>
+                      <option value="E">E - Arızalı / Hurda</option>
+                    </select>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button type="button" className="btn" onClick={() => setStep(2)}>
+                      Geri
+                    </button>
+                    <button type="button" className="btn primary" disabled={busy} onClick={handleCompleteQc}>
+                      Muayeneyi Tamamla
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="card">
+              <h3 style={{ marginTop: 0 }}>Muayene Kuyruğum</h3>
+              <table>
+                <thead>
+                  <tr>
+                    <th>ERP Seri</th>
+                    <th>Ürün</th>
+                    <th>Barkod</th>
+                    <th>Durum</th>
+                    <th>İşlem</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {myInspectQueue.map((u) => (
+                    <tr key={u.id} style={u.isPriorityQc ? { background: '#fef2f2' } : undefined}>
+                      <td>
+                        <strong>{u.erpSerial}</strong>
+                        {u.isPriorityQc && (
+                          <div style={{ marginTop: 4 }}>
+                            <span className="badge priority">SİPARİŞİ VAR — ÖNCELİKLİ KK</span>
+                          </div>
+                        )}
+                      </td>
+                      <td>{u.variant.product.name}</td>
+                      <td>{u.barcodeCode ?? u.variant.barcodes[0]?.code ?? u.variant.sku}</td>
+                      <td><span className="badge">{u.status}</span></td>
+                      <td>
+                        <button
+                          type="button"
+                          className="btn primary"
+                          disabled={busy}
+                          onClick={() => handleScanForQc(u.erpSerial)}
+                        >
+                          Okut / Başla
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === 'release' && (
+          <div className="card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <h3 style={{ margin: 0 }}>Depocuya Teslim Bekleyenler</h3>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={busy || selectedReleaseIds.length === 0}
+                onClick={handleCreateRelease}
+              >
+                Seçilenleri Depocuya Teslim Et ({selectedReleaseIds.length})
+              </button>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th>Seç</th>
+                  <th>ERP Seri</th>
+                  <th>Ürün</th>
+                  <th>Derece</th>
+                </tr>
+              </thead>
+              <tbody>
+                {myReleaseQueue.map((u) => {
+                  const checked = selectedReleaseIds.includes(u.id);
+                  return (
+                    <tr key={u.id}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          style={{ width: 'auto' }}
+                          checked={checked}
+                          onChange={() =>
+                            setSelectedReleaseIds((prev) =>
+                              checked ? prev.filter((id) => id !== u.id) : [...prev, u.id],
+                            )
+                          }
+                        />
+                      </td>
+                      <td><strong>{u.erpSerial}</strong></td>
+                      <td>{u.variant.product.name}</td>
+                      <td><span className="badge">{u.qcGrade ?? '-'}</span></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

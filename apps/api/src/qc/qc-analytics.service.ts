@@ -225,6 +225,20 @@ export class QcAnalyticsService {
       return true;
     });
 
+    // Yalnızca daha önce KK'dan geçmiş veya şu an KK sürecinde bulunan ürünlerin kategorilerini filtrede göster
+    const qcUsedCategoryIds = new Set<string>();
+    for (const row of completedRaw as any[]) {
+      const cid = row.unit?.variant?.product?.categoryId;
+      if (cid) qcUsedCategoryIds.add(cid);
+    }
+    for (const unit of activeRaw as any[]) {
+      const cid = unit.variant?.product?.categoryId;
+      if (cid) qcUsedCategoryIds.add(cid);
+    }
+    if (params.categoryId) {
+      qcUsedCategoryIds.add(params.categoryId);
+    }
+
     // İlgili kullanıcı adlarını tek sorguda getir
     const userIds = new Set<string>();
     for (const row of completedRows as any[]) {
@@ -476,6 +490,7 @@ export class QcAnalyticsService {
         })),
       filterOptions: {
         categories: categoryRows
+          .filter((c) => qcUsedCategoryIds.has(c.id))
           .map((c) => ({
             id: c.id,
             name: c.name,

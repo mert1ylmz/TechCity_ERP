@@ -42,6 +42,22 @@ interface StaffMember {
   roles: string[];
 }
 
+interface UrgentClearanceAlert {
+  id: string;
+  name: string;
+  sku: string | null;
+  stockCount: number;
+  sellableCount: number;
+  note: string | null;
+  markedAt: string;
+  markedByName: string | null;
+  nextAlertAt: string;
+  daysSinceMarked: number;
+  daysSinceLastAlert: number;
+  daysRemainingForNextAlert: number;
+  isAlertDue: boolean;
+}
+
 const TYPE_BADGE: Record<TaskItem['type'], string> = {
   CARD_WORK: 'Ürün Kartı',
   PRE_ACCEPT_TRIP: 'Dış Kabul Seferi',
@@ -53,6 +69,107 @@ const TYPE_BADGE: Record<TaskItem['type'], string> = {
   QC_REQUEST: 'KK Ürün Talebi',
   QC_REQUEST_ALERT: 'Depoda Ürün Yok',
 };
+
+function UrgentClearanceBanner({
+  canWithdraw,
+  onChanged,
+}: {
+  canWithdraw: boolean;
+  onChanged: () => void;
+}) {
+  const { toast } = useUiFeedback();
+  const alertsQ = useQuery({
+    queryKey: ['urgent-clearance-alerts'],
+    queryFn: () => api<UrgentClearanceAlert[]>('/catalog/products/urgent-clearance-alerts'),
+    refetchInterval: 60_000,
+  });
+  const list = alertsQ.data ?? [];
+  if (list.length === 0) return null;
+
+  const dueCount = list.filter((x) => x.isAlertDue).length;
+
+  return (
+    <div
+      style={{
+        marginBottom: 16,
+        padding: '12px 16px',
+        borderRadius: 10,
+        border: `1.5px solid ${dueCount > 0 ? '#ef4444' : '#fbbf24'}`,
+        background: dueCount > 0 ? '#fef2f2' : '#fffbeb',
+      }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
+        <strong style={{ fontSize: 13.5, color: dueCount > 0 ? '#991b1b' : '#92400e' }}>
+          🚨 Acil Elden Çıkarılacak Ürünler ({list.length})
+          {dueCount > 0 ? ` — ${dueCount} ürün için 15 günlük uyarı zamanı geldi!` : ''}
+        </strong>
+        <span className="muted" style={{ fontSize: 12 }}>Her 15 günde bir otomatik hatırlatma</span>
+      </div>
+      <div style={{ display: 'grid', gap: 6 }}>
+        {list.map((item) => (
+          <div
+            key={item.id}
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 10,
+              flexWrap: 'wrap',
+              padding: '8px 12px',
+              borderRadius: 8,
+              background: '#ffffff',
+              border: `1px solid ${item.isAlertDue ? '#fca5a5' : '#fde68a'}`,
+            }}
+          >
+            <div>
+              <Link to={`/products/${item.id}`} style={{ fontWeight: 700, fontSize: 13, color: '#0f172a' }}>
+                {item.name}
+              </Link>
+              <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                {item.sku ? `SKU: ${item.sku} · ` : ''}
+                Stok: <strong>{item.stockCount}</strong> (Satılabilir: {item.sellableCount}) ·{' '}
+                {item.isAlertDue ? (
+                  <strong style={{ color: '#dc2626' }}>15 gün doldu ({item.daysSinceLastAlert} gün geçti)</strong>
+                ) : (
+                  <span>Sonraki uyarıya {item.daysRemainingForNextAlert} gün</span>
+                )}
+                {item.note ? ` · Not: ${item.note}` : ''}
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {item.isAlertDue && (
+                <button
+                  type="button"
+                  className="sm primary"
+                  onClick={async () => {
+                    await api(`/catalog/products/${item.id}/urgent-clearance/ack`, { method: 'POST' });
+                    toast('✓ Uyarı onaylandı; 15 gün sonra tekrar hatırlatılacak.', 'success');
+                    onChanged();
+                  }}
+                >
+                  ✓ Uyarıyı Onayla (15 Gün Ertele)
+                </button>
+              )}
+              {canWithdraw && (
+                <button
+                  type="button"
+                  className="sm"
+                  onClick={async () => {
+                    await api(`/catalog/products/${item.id}/urgent-clearance`, { method: 'DELETE' });
+                    toast('✓ Acil elden çıkarma işareti geri çekildi.', 'success');
+                    onChanged();
+                  }}
+                >
+                  ↩️ Geri Çek
+                </button>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 function fmtDate(iso?: string | null) {
   if (!iso) return '—';
@@ -307,6 +424,11 @@ export function MyTasks({ me: propMe }: { me?: Me }) {
       </div>
 
       {error && <div className="error">{error}</div>}
+
+      <UrgentClearanceBanner
+        canWithdraw={Boolean(currentMe?.permissions?.includes('catalog.write') || currentMe?.permissions?.includes('user.manage'))}
+        onChanged={() => qc.invalidateQueries({ queryKey: ['urgent-clearance-alerts'] })}
+      />
 
       {/* Yönetici Filtre ve Ekip Kontrol Paneli */}
       {isManager && (

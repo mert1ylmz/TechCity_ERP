@@ -3,6 +3,16 @@ import { useQuery } from '@tanstack/react-query';
 import { api } from '../api';
 import { UNIT_STATUS_TR } from '../types';
 
+const INSPECTION_STATUS_TR: Record<string, string> = {
+  DRAFT: 'Taslak / Muayenede',
+  IN_PROGRESS: 'Muayenede',
+  AWAITING_SUPERVISOR: 'Yönetici Onayında',
+  APPROVED: 'Onaylandı',
+  COMPLETED: 'Tamamlandı',
+  REJECTED: 'Reddedildi',
+  SENT_TO_SERVICE: 'Servise Gönderildi',
+};
+
 interface StaffHolding {
   staff: { id: string; name: string; email: string };
   units: {
@@ -28,6 +38,19 @@ export function QcStaffTracking() {
 
   const rows = q.data ?? [];
   const totalUnits = rows.reduce((s, r) => s + r.units.length, 0);
+  const filteredRows = rows.filter((r) => {
+    const s = search.trim().toLowerCase();
+    if (!s) return true;
+    return (
+      r.staff.name.toLowerCase().includes(s) ||
+      r.units.some(
+        (u) =>
+          u.erpSerial.toLowerCase().includes(s) ||
+          u.productName.toLowerCase().includes(s) ||
+          u.barcode.toLowerCase().includes(s),
+      )
+    );
+  });
 
   return (
     <div style={{ padding: '0 4px' }}>
@@ -54,32 +77,40 @@ export function QcStaffTracking() {
           onChange={(e) => setSearch(e.target.value)}
           style={{ maxWidth: 360 }}
         />
+        {search.trim() && (
+          <button type="button" className="sm" onClick={() => setSearch('')}>
+            Temizle
+          </button>
+        )}
       </div>
 
       {q.isLoading && <div className="muted">Yükleniyor…</div>}
-      {q.error && <div className="alert error">{(q.error as Error).message}</div>}
+      {q.error && <div className="error">{(q.error as Error).message}</div>}
 
       {!q.isLoading && rows.length === 0 && (
-        <div className="card" style={{ padding: 24, textAlign: 'center' }}>
-          <div className="muted">Şu anda hiçbir KK personelinin elinde aktif ürün bulunmuyor.</div>
+        <div className="empty-state-card">
+          <div className="empty-state-icon">📋</div>
+          <div className="empty-state-title">Aktif KK Zimmeti Bulunmuyor</div>
+          <div className="empty-state-desc">
+            Şu anda hiçbir KK personelinin elinde muayene sürecinde ürün bulunmuyor.
+          </div>
         </div>
       )}
 
-      {rows
-        .filter((r) => {
-          const s = search.trim().toLowerCase();
-          if (!s) return true;
-          return (
-            r.staff.name.toLowerCase().includes(s) ||
-            r.units.some(
-              (u) =>
-                u.erpSerial.toLowerCase().includes(s) ||
-                u.productName.toLowerCase().includes(s) ||
-                u.barcode.toLowerCase().includes(s),
-            )
-          );
-        })
-        .map((r) => (
+      {!q.isLoading && rows.length > 0 && filteredRows.length === 0 && (
+        <div className="empty-state-card">
+          <div className="empty-state-icon">🔍</div>
+          <div className="empty-state-title">Arama Kriterine Uygun Kayıt Bulunamadı</div>
+          <div className="empty-state-desc">
+            &ldquo;{search}&rdquo; ifadesiyle eşleşen personel, ERP seri no veya ürün bulunamadı.
+          </div>
+          <button type="button" className="sm" onClick={() => setSearch('')}>
+            Aramayı Temizle
+          </button>
+        </div>
+      )}
+
+      {filteredRows.map((r) => (
           <div key={r.staff.id} className="card flush" style={{ marginBottom: 16 }}>
             <div className="card-header">
               <div>
@@ -112,7 +143,11 @@ export function QcStaffTracking() {
                         <span className="badge neutral">{UNIT_STATUS_TR[u.status] ?? u.status}</span>
                       </td>
                       <td>
-                        <span className="badge ACTIVE">{u.inspectionStatus ?? 'KK Bekliyor'}</span>
+                        <span className="badge ACTIVE">
+                          {u.inspectionStatus
+                            ? (INSPECTION_STATUS_TR[u.inspectionStatus] ?? u.inspectionStatus)
+                            : 'KK Bekliyor'}
+                        </span>
                       </td>
                       <td>{u.qualityGrade ?? '—'}</td>
                       <td className="mono">{u.locationCode ?? '—'}</td>

@@ -352,7 +352,7 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
   const canWriteDocs = me.permissions.includes('document.write');
 
   const nav = useNavigate();
-  const { confirm } = useUiFeedback();
+  const { confirm, prompt } = useUiFeedback();
 
   const handleDeleteBatch = async () => {
     if (!b) return;
@@ -1466,15 +1466,16 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                             className="sm"
                             style={{ background: 'rgba(217, 119, 6, 0.14)', color: '#b45309', borderColor: 'rgba(217, 119, 6, 0.4)' }}
                             disabled={busy}
-                            onClick={() => {
-                              if (
-                                !window.confirm(
+                            onClick={async () => {
+                              const ok = await confirm({
+                                title: '⚠️ Eksik Kabul Onayı',
+                                message:
                                   'Eksik kalan ürünleri "Alınamadı / Faturadan Düşülecek" olarak işaretleyip dış kabulü kapatmak istediğinize emin misiniz?',
-                                )
-                              ) {
-                                return;
-                              }
-                              runAction(
+                                confirmLabel: 'Eksik Kabul Et',
+                                danger: true,
+                              });
+                              if (!ok) return;
+                              await runAction(
                                 () => api(`/workflow/trips/${t.id}/short-close-pre-accept`, { method: 'POST' }),
                                 'Eksik kabul onaylandı! Alınamayan ürünler faturadan düşülmek üzere işaretlendi.',
                               );
@@ -1487,10 +1488,14 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
                             className="sm danger"
                             disabled={busy}
                             onClick={async () => {
-                              const note = window.prompt(
-                                'Dış kabulü neden reddediyorsunuz? (Opsiyonel — dış kabulcüye iletilir)',
-                                'Ürün kontrolü / yeniden okutma gerekli',
-                              );
+                              const note = await prompt({
+                                title: 'Dış Kabulu Reddet',
+                                message: 'Dış kabulü neden reddediyorsunuz? (Opsiyonel — dış kabulcüye iletilir)',
+                                defaultValue: 'Ürün kontrolü / yeniden okutma gerekli',
+                                required: false,
+                                confirmLabel: 'Reddet',
+                                danger: true,
+                              });
                               if (note === null) return;
                               await runAction(
                                 () =>

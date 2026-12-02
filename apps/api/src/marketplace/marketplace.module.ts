@@ -6,6 +6,7 @@ import { N11Adapter } from './adapters/n11/n11.adapter';
 import { TrendyolAdapter } from './adapters/trendyol/trendyol.adapter';
 import { AdapterRegistryService } from './core/adapter-registry.service';
 import { CredentialCryptoService } from './core/credential-crypto.service';
+import { MarketplaceEventsService } from './events/marketplace-events.service';
 import { MarketplaceInvoiceService } from './invoicing/marketplace-invoice.service';
 import { MarketplaceListingService } from './listings/marketplace-listing.service';
 import { MarketplacePublishService } from './listings/marketplace-publish.service';
@@ -25,6 +26,7 @@ import { MarketplaceWebhookController } from './webhooks/marketplace-webhook.con
   controllers: [MarketplaceController, MarketplaceWebhookController],
   providers: [
     CredentialCryptoService,
+    MarketplaceEventsService,
     MarketplaceLogService,
     MarketplaceOutboxService,
     N11Adapter,
@@ -36,8 +38,8 @@ import { MarketplaceWebhookController } from './webhooks/marketplace-webhook.con
     MarketplacePricingService,
     MarketplaceStockService,
     MarketplaceMappingService,
-    MarketplaceListingService,
     MarketplacePublishService,
+    MarketplaceListingService,
     MarketplaceOrderService,
     MarketplaceReturnService,
     MarketplaceInvoiceService,
@@ -46,14 +48,15 @@ import { MarketplaceWebhookController } from './webhooks/marketplace-webhook.con
   ],
   exports: [
     CredentialCryptoService,
+    MarketplaceEventsService,
     MarketplaceLogService,
     MarketplaceOutboxService,
     AdapterRegistryService,
     MarketplacePricingService,
     MarketplaceStockService,
     MarketplaceMappingService,
-    MarketplaceListingService,
     MarketplacePublishService,
+    MarketplaceListingService,
     MarketplaceOrderService,
     MarketplaceReturnService,
     MarketplaceInvoiceService,

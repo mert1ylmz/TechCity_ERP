@@ -200,6 +200,12 @@ describe('QcAnalyticsService', () => {
     expect(aliHandheld.avgDurationSeconds).toBe(1800);
     expect(aliHandheld.categoryAvgDurationSeconds).toBe(2700);
     expect(aliHandheld.deltaPct).toBeCloseTo(-33.3, 1);
+
+    // Filtre seçeneklerinde yalnızca KK'dan geçmiş veya aktif KK'daki kategoriler yer almalı
+    const filterCatIds = res.filterOptions.categories.map((c) => c.id);
+    expect(filterCatIds).toEqual(expect.arrayContaining(['cat-handheld', 'cat-robot', 'cat-watch']));
+    expect(filterCatIds).not.toContain('cat-root');
+    expect(filterCatIds).not.toContain('cat-console');
   });
 
   it('filters inspections and active units hierarchically by parent categoryId', async () => {

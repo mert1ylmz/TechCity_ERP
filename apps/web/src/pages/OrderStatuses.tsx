@@ -83,26 +83,46 @@ export function OrderStatuses({ me: _me }: { me?: Me }) {
       </div>
 
       <div className="stats-grid" style={{ marginBottom: 14 }}>
-        <div className="stat-box">
+        <button
+          type="button"
+          className={`stat-box clickable ${stageFilter === 'ALL' ? 'active' : ''}`}
+          onClick={() => setStageFilter('ALL')}
+        >
           <div className="stat-label">Toplam Sipariş</div>
           <div className="stat-value">{counts.ALL}</div>
-        </div>
-        <div className="stat-box">
+        </button>
+        <button
+          type="button"
+          className={`stat-box clickable ${stageFilter === 'PENDING_PURCHASE' ? 'active' : ''}`}
+          onClick={() => setStageFilter('PENDING_PURCHASE')}
+        >
           <div className="stat-label">Satın Alma Bekleyen</div>
           <div className="stat-value">{counts.PENDING_PURCHASE}</div>
-        </div>
-        <div className="stat-box">
+        </button>
+        <button
+          type="button"
+          className={`stat-box clickable ${stageFilter === 'CARDS' ? 'active' : ''}`}
+          onClick={() => setStageFilter('CARDS')}
+        >
           <div className="stat-label">Kart Hazırlığı</div>
           <div className="stat-value">{counts.CARDS}</div>
-        </div>
-        <div className="stat-box">
+        </button>
+        <button
+          type="button"
+          className={`stat-box clickable ${stageFilter === 'PRE_ACCEPT' ? 'active' : ''}`}
+          onClick={() => setStageFilter('PRE_ACCEPT')}
+        >
           <div className="stat-label">Dış Kabulde</div>
           <div className="stat-value">{counts.PRE_ACCEPT}</div>
-        </div>
-        <div className="stat-box">
-          <div className="stat-label">Yolda / İç Kabul &amp; Biten</div>
-          <div className="stat-value">{counts.IN_WAREHOUSE + counts.COMPLETED}</div>
-        </div>
+        </button>
+        <button
+          type="button"
+          className={`stat-box clickable ${stageFilter === 'COMPLETED' ? 'active' : ''}`}
+          onClick={() => setStageFilter('COMPLETED')}
+        >
+          <div className="stat-label">Tamamlanan (İç Kabul)</div>
+          <div className="stat-value">{counts.COMPLETED}</div>
+        </button>
       </div>
 
       <div className="card" style={{ padding: '12px 16px', marginBottom: 14 }}>
@@ -152,16 +172,31 @@ export function OrderStatuses({ me: _me }: { me?: Me }) {
             </button>
           </div>
 
-          <input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Referans no, tedarikçi, irsaliye ara…"
-            style={{ width: 260, maxWidth: '100%' }}
-          />
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Referans no, tedarikçi, irsaliye ara…"
+              style={{ width: 260, maxWidth: '100%' }}
+            />
+            {(search.trim() || stageFilter !== 'ALL') && (
+              <button
+                type="button"
+                className="sm"
+                onClick={() => {
+                  setSearch('');
+                  setStageFilter('ALL');
+                }}
+              >
+                Temizle
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
       <div className="card flush">
+        <div className="table-scroll">
         <table>
           <thead>
             <tr>
@@ -287,6 +322,7 @@ export function OrderStatuses({ me: _me }: { me?: Me }) {
             )}
           </tbody>
         </table>
+        </div>
       </div>
     </>
   );

@@ -27,7 +27,7 @@ export class MarketplaceSchedulerService implements OnModuleInit, OnModuleDestro
     private readonly stockSvc: MarketplaceStockService,
     private readonly pricingSvc: MarketplacePricingService,
     private readonly invoiceSvc: MarketplaceInvoiceService,
-  ) {}
+  ) { }
 
   onModuleInit() {
     const enabled = (this.config.get<string>('MARKETPLACE_AUTO_SYNC_ENABLED') ?? 'false').trim().toLowerCase() === 'true';
@@ -35,10 +35,12 @@ export class MarketplaceSchedulerService implements OnModuleInit, OnModuleDestro
       this.logger.log('Otomatik pazaryeri döngüsü pasif (MARKETPLACE_AUTO_SYNC_ENABLED=false).');
       return;
     }
+    const rawSec = Number(this.config.get<string>('MARKETPLACE_SYNC_INTERVAL_SECONDS') ?? '60');
+    const intervalSec = Number.isFinite(rawSec) ? Math.max(30, Math.floor(rawSec)) : 60;
     this.timer = setInterval(() => {
       void this.runCycle({ userId: undefined });
-    }, 5 * 60_000);
-    this.logger.log('Otomatik pazaryeri senkron döngüsü başlatıldı (5 dk aralık).');
+    }, intervalSec * 1000);
+    this.logger.log(`Otomatik pazaryeri senkron döngüsü başlatıldı (${intervalSec} sn aralık).`);
   }
 
   onModuleDestroy() {

@@ -6,6 +6,7 @@ import { KeepAliveWorkspace } from './components/KeepAliveWorkspace';
 import { TabBar } from './components/TabBar';
 import { UniversalScanModal } from './components/UniversalScanModal';
 import { TabProvider, useTabs } from './context/TabContext';
+import { useUiFeedback } from './context/UiFeedbackContext';
 import { DEMO_ACCOUNTS, DEMO_PASSWORD } from './demo-accounts';
 import { Login } from './pages/Login';
 
@@ -30,6 +31,7 @@ function initials(name: string): string {
 
 function AppShell({ me, logout }: { me: Me; logout: () => void }) {
   const { activeTab } = useTabs();
+  const { toast } = useUiFeedback();
   const qc = useQueryClient();
   const [showPersonaModal, setShowPersonaModal] = useState(false);
   const [switching, setSwitching] = useState(false);
@@ -38,7 +40,9 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if (e.key === 'Escape' && showPersonaModal) {
+        setShowPersonaModal(false);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setShowScanModal(true);
       } else if (e.key === 'F2') {
@@ -48,7 +52,7 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [showPersonaModal]);
 
   const tasksQ = useQuery({
     queryKey: ['my-tasks'],
@@ -82,7 +86,7 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
       qc.clear();
       window.location.reload();
     } catch (err) {
-      alert('Kullanıcı değiştirilemedi: ' + (err as Error).message);
+      toast('Kullanıcı değiştirilemedi: ' + (err as Error).message, 'error');
       setSwitching(false);
     }
   };
@@ -261,7 +265,7 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
               <span className="persona-switch-arrow">▾</span>
             </button>
 
-            <span className="env-pill">On-Premise</span>
+            <span className="env-pill">Yerel Sunucu</span>
           </div>
         </header>
 
@@ -281,7 +285,7 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
         <div className="modal-backdrop" onClick={() => setShowPersonaModal(false)}>
           <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 580 }}>
             <div className="modal-header">
-              <h3 style={{ margin: 0, fontSize: 16 }}>🧪 Hızlı Rol Değiştirici (Persona Switcher)</h3>
+              <h3 style={{ margin: 0, fontSize: 16 }}>🧪 Hızlı Rol Değiştirici</h3>
               <button
                 type="button"
                 className="btn-icon"

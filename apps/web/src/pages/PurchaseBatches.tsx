@@ -11,6 +11,7 @@ export function PurchaseBatches({ me: propMe }: { me?: Me }) {
   const { confirm } = useUiFeedback();
   const [busyId, setBusyId] = useState('');
   const [error, setError] = useState('');
+  const [search, setSearch] = useState('');
   const [purchaseFilter, setPurchaseFilter] = useState<'ALL' | 'PENDING' | 'PURCHASED'>('ALL');
 
   const meQ = useQuery<Me>({
@@ -50,6 +51,20 @@ export function PurchaseBatches({ me: propMe }: { me?: Me }) {
     }
   };
 
+  const allBatches = q.data ?? [];
+  const filteredBatches = allBatches.filter((b) => {
+    const isPur = Boolean((b as any).isPurchased);
+    if (purchaseFilter === 'PENDING' && isPur) return false;
+    if (purchaseFilter === 'PURCHASED' && !isPur) return false;
+    const s = search.trim().toLowerCase();
+    if (!s) return true;
+    const hay = [b.referenceNo, b.supplierName, b.waybillNo, b.purchasedBy?.name, b.assignedTo?.name]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(s);
+  });
+
   return (
     <>
       <div className="page-header">
@@ -66,31 +81,56 @@ export function PurchaseBatches({ me: propMe }: { me?: Me }) {
 
       {error && <div className="error">{error}</div>}
 
-      <div className="tabs" style={{ marginBottom: 14 }}>
-        <button
-          type="button"
-          className={`tab-btn ${purchaseFilter === 'ALL' ? 'active' : ''}`}
-          onClick={() => setPurchaseFilter('ALL')}
-        >
-          Tümü ({q.data?.length ?? 0})
-        </button>
-        <button
-          type="button"
-          className={`tab-btn ${purchaseFilter === 'PENDING' ? 'active' : ''}`}
-          onClick={() => setPurchaseFilter('PENDING')}
-        >
-          ⏳ Satın Alma Bekleyen (Taslak) ({q.data?.filter((b) => !(b as any).isPurchased).length ?? 0})
-        </button>
-        <button
-          type="button"
-          className={`tab-btn ${purchaseFilter === 'PURCHASED' ? 'active' : ''}`}
-          onClick={() => setPurchaseFilter('PURCHASED')}
-        >
-          ✓ Satın Alındı (Dış Kabule Hazır) ({q.data?.filter((b) => Boolean((b as any).isPurchased)).length ?? 0})
-        </button>
+      <div className="card" style={{ padding: '12px 16px', marginBottom: 14 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <div className="tabs" style={{ marginBottom: 0 }}>
+            <button
+              type="button"
+              className={`tab-btn ${purchaseFilter === 'ALL' ? 'active' : ''}`}
+              onClick={() => setPurchaseFilter('ALL')}
+            >
+              Tümü ({allBatches.length})
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${purchaseFilter === 'PENDING' ? 'active' : ''}`}
+              onClick={() => setPurchaseFilter('PENDING')}
+            >
+              ⏳ Satın Alma Bekleyen (Taslak) ({allBatches.filter((b) => !(b as any).isPurchased).length})
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${purchaseFilter === 'PURCHASED' ? 'active' : ''}`}
+              onClick={() => setPurchaseFilter('PURCHASED')}
+            >
+              ✓ Satın Alındı (Dış Kabule Hazır) ({allBatches.filter((b) => Boolean((b as any).isPurchased)).length})
+            </button>
+          </div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Referans no, tedarikçi, irsaliye veya sorumlu ara…"
+              style={{ width: 280, maxWidth: '100%' }}
+            />
+            {(search.trim() || purchaseFilter !== 'ALL') && (
+              <button
+                type="button"
+                className="sm"
+                onClick={() => {
+                  setSearch('');
+                  setPurchaseFilter('ALL');
+                }}
+              >
+                Filtreyi Temizle
+              </button>
+            )}
+          </div>
+        </div>
       </div>
 
       <div className="card flush">
+        <div className="table-scroll">
         <table>
           <thead>
             <tr>
@@ -104,14 +144,7 @@ export function PurchaseBatches({ me: propMe }: { me?: Me }) {
             </tr>
           </thead>
           <tbody>
-            {q.data
-              ?.filter((b) => {
-                const isPur = Boolean((b as any).isPurchased);
-                if (purchaseFilter === 'PENDING') return !isPur;
-                if (purchaseFilter === 'PURCHASED') return isPur;
-                return true;
-              })
-              .map((b) => {
+            {filteredBatches.map((b) => {
                 const isPur = Boolean((b as any).isPurchased);
                 const totalExpected = b.items.filter((i: any) => !i.isCancelled).reduce((s, i) => s + i.expectedQty, 0);
                 const totalPre = b.items.filter((i: any) => !i.isCancelled).reduce((s, i) => s + i.receivedQty, 0);
@@ -208,15 +241,18 @@ export function PurchaseBatches({ me: propMe }: { me?: Me }) {
                 </td>
               </tr>
             )}
-            {q.data?.length === 0 && (
+            {!q.isLoading && filteredBatches.length === 0 && (
               <tr>
-                <td colSpan={7} className="muted">
-                  Henüz Excel içe aktarımıyla açılmış alım partisi yok.
+                <td colSpan={7} className="muted" style={{ textAlign: 'center', padding: 24 }}>
+                  {allBatches.length === 0
+                    ? 'Henüz Excel içe aktarımıyla açılmış alım partisi yok.'
+                    : 'Seçili filtre veya arama kriterine uygun alım partisi bulunamadı.'}
                 </td>
               </tr>
             )}
           </tbody>
         </table>
+        </div>
       </div>
     </>
   );

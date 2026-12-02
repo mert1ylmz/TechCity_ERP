@@ -40,6 +40,7 @@ interface PutawayUnit {
   altCode?: string | null;
   suggestedShelves?: { warehouseName: string; warehouseCategory: string; locationCode: string; count: number }[];
   qcGrade: string | null;
+  sourceType?: 'GOODS_RECEIPT_BATCH' | 'QC_RELEASE';
   qcNotes: string | null;
   suggestedWarehouseCategory: string;
   categoryPath?: string[];
@@ -57,6 +58,7 @@ interface UnitRow {
   barcodeCode: string | null;
   status: string;
   qcGrade: string | null;
+  sourceType?: 'GOODS_RECEIPT_BATCH' | 'QC_RELEASE';
   qcNotes?: string | null;
   location: { id: string; code: string; warehouse: { code: string | null; name: string } } | null;
   variant: {
@@ -71,6 +73,7 @@ interface SessionPlacedItem {
   erpSerial: string;
   barcodeCode: string | null;
   qcGrade: string | null;
+  sourceType?: 'GOODS_RECEIPT_BATCH' | 'QC_RELEASE';
   productName: string;
   productId: string;
   sku: string;
@@ -94,6 +97,7 @@ interface PendingGradeConfirmation {
     id: string;
     erpSerial: string;
     qcGrade: string | null;
+  sourceType?: 'GOODS_RECEIPT_BATCH' | 'QC_RELEASE';
     productName: string;
     sku: string;
     previousLocationCode: string | null;
@@ -111,6 +115,7 @@ interface AuditForeignItem {
   barcodeCode: string | null;
   status: string;
   qcGrade: string | null;
+  sourceType?: 'GOODS_RECEIPT_BATCH' | 'QC_RELEASE';
   productName: string;
   productId: string;
   sku: string;
@@ -233,6 +238,7 @@ export function Warehouses({ me }: { me: Me }) {
       warehouseCategory: string | null;
       locationCode: string | null;
       qcGrade: string | null;
+  sourceType?: 'GOODS_RECEIPT_BATCH' | 'QC_RELEASE';
       newStatus: string;
     }[];
     remainingGroupSellable: number;
@@ -288,7 +294,6 @@ export function Warehouses({ me }: { me: Me }) {
   );
 
   const allTargetLocations = allLocationsFlat
-    .filter((l) => ['SELLABLE_SHELF', 'SERVICE', 'EXTERNAL_SERVICE', 'SCRAP'].includes(l.type))
     .map((l) => ({
       ...l,
       label: `${l.warehouseCode ?? l.warehouseName} → Raf: ${l.code} (${l.currentCount}${l.capacity ? `/${l.capacity}` : ''} adet)${l.inferredGrade ? ` [Derece ${l.inferredGrade}]` : ''}`,
@@ -365,6 +370,7 @@ export function Warehouses({ me }: { me: Me }) {
           erpSerial: string;
           barcodeCode: string | null;
           qcGrade: string | null;
+  sourceType?: 'GOODS_RECEIPT_BATCH' | 'QC_RELEASE';
           productName: string;
           productId: string;
           sku: string;

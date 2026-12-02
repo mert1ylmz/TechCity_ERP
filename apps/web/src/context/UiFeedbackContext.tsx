@@ -136,6 +136,25 @@ export function UiFeedbackProvider({ children }: { children: React.ReactNode }) 
     resolve(null);
   };
 
+  // Açık onay veya metin giriş modalında Escape ile kapatma
+  useEffect(() => {
+    if (!confirmState && !promptState) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (promptState) {
+        const { resolve } = promptState;
+        setPromptState(null);
+        resolve(null);
+      } else if (confirmState) {
+        const { resolve } = confirmState;
+        setConfirmState(null);
+        resolve(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [confirmState, promptState]);
+
   return (
     <UiFeedbackContext.Provider value={{ toast, confirm, prompt }}>
       {children}
