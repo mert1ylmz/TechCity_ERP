@@ -300,6 +300,9 @@ export function SendToMarketplaceModal({
     <div className="modal-backdrop" onClick={onClose}>
       <div
         className="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Mağazaya Ürün Gönder"
         style={{ maxWidth: 640, width: '96%', maxHeight: '90vh', overflowY: 'auto' }}
         onClick={(e) => e.stopPropagation()}
       >

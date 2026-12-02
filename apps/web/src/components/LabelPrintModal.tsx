@@ -396,7 +396,14 @@ export function DirectPrinterSettingsPanel({ compact = false }: { compact?: bool
 export function DirectPrinterSettingsModal({ onClose }: { onClose: () => void }) {
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" style={{ width: 'min(620px, 95vw)' }} onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="USB Etiket Yazıcısı Ayarları"
+        style={{ width: 'min(620px, 95vw)' }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <h2>USB Etiket Yazıcısı Ayarları (Google Print Olmadan)</h2>
         <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>
           Depo bilgisayarında <code>tools/print-agent/start-windows.bat</code> (Windows) veya{' '}
@@ -481,7 +488,14 @@ export function LabelPrintModal({ labels, onClose }: { labels: PrintableLabel[];
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" style={{ width: 'min(640px, 95vw)', maxHeight: '90vh', overflowY: 'auto' }} onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Etiket Yazdır"
+        style={{ width: 'min(640px, 95vw)', maxHeight: '90vh', overflowY: 'auto' }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <h2>50×30 mm Etiket Baskısı ({labels.length} adet)</h2>
         <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>
           <strong>Yazdır (Önizleme)</strong> butonu doğrudan tarayıcı yazdırma ekranını açar; buradan USB ile bağlı{' '}

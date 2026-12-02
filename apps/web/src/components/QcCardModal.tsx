@@ -115,6 +115,9 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
     <div className="modal-backdrop" onClick={onClose}>
       <div
         className="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Kalite Kontrol Muayene Kartı ${identifier}`}
         onClick={(e) => e.stopPropagation()}
         style={{ maxWidth: 860, width: '95%', maxHeight: '90vh', overflowY: 'auto' }}
       >
@@ -130,7 +133,13 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
               Cihaz kabul, muayene, derece kararı ve depo teslimat zinciri kaydı
             </p>
           </div>
-          <button type="button" className="btn-icon" onClick={onClose} style={{ fontSize: 18, border: 'none', background: 'none', cursor: 'pointer' }}>
+          <button
+            type="button"
+            className="btn-icon"
+            aria-label="Muayene kartını kapat"
+            onClick={onClose}
+            style={{ fontSize: 18, border: 'none', background: 'none', cursor: 'pointer' }}
+          >
             ✕
           </button>
         </div>

@@ -496,9 +496,12 @@ export function ServiceDispatchPrintModal({ data, onClose }: Props) {
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose} style={{ zIndex: 1100 }}>
+    <div className="modal-backdrop" onClick={onClose}>
       <div
         className="modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Servis Sevk Formu ${data.dispatchNo}`}
         onClick={(e) => e.stopPropagation()}
         style={{ maxWidth: 960, width: '95vw', maxHeight: '92vh', display: 'flex', flexDirection: 'column' }}
       >

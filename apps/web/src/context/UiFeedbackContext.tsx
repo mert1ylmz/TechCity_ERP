@@ -76,7 +76,10 @@ export function UiFeedbackProvider({ children }: { children: React.ReactNode }) 
   // Sayfalardaki mevcut .error ve .success mesajlarını otomatik olarak sağ üst Toast bildirimine yansıtır
   useEffect(() => {
     const seenWeak = new WeakMap<Element, string>();
-    const observer = new MutationObserver(() => {
+    let rafId: number | null = null;
+
+    const scanMessages = () => {
+      rafId = null;
       const activePanel = document.querySelector('.tab-workspace-panel.active') ?? document.body;
       const nodes = activePanel.querySelectorAll('.error, .success');
       nodes.forEach((el) => {
@@ -87,9 +90,17 @@ export function UiFeedbackProvider({ children }: { children: React.ReactNode }) 
         const isErr = el.classList.contains('error');
         toast(text, isErr ? 'error' : 'success');
       });
+    };
+
+    const observer = new MutationObserver(() => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(scanMessages);
     });
     observer.observe(document.body, { childList: true, subtree: true, characterData: true });
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
   }, [toast]);
 
   const confirm = useCallback((raw: ConfirmOptions | string): Promise<boolean> => {
