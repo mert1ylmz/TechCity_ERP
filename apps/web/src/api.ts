@@ -54,7 +54,10 @@ async function request<T>(path: string, init: RequestInit, jsonMode: boolean, re
     const msg = Array.isArray(body.message) ? body.message.join(', ') : body.message ?? 'İşlem başarısız';
     throw new ApiError(res.status, msg, body.problems);
   }
-  return res.status === 204 ? (undefined as T) : res.json();
+  if (res.status === 204) return undefined as T;
+  const text = await res.text();
+  if (!text.trim()) return null as T;
+  return JSON.parse(text) as T;
 }
 
 export function api<T>(path: string, init: RequestInit = {}): Promise<T> {

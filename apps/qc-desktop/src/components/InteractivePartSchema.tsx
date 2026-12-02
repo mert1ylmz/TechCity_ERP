@@ -46,6 +46,7 @@ export function InteractivePartSchema({
   const [busy, setBusy] = useState(false);
   const [imgError, setImgError] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
+  const [corsRestricted, setCorsRestricted] = useState(false);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const onProgressChangeRef = useRef(onProgressChange);
   const onMissingPartIdsChangeRef = useRef(onMissingPartIdsChange);
@@ -64,6 +65,7 @@ export function InteractivePartSchema({
   useEffect(() => {
     setImgLoaded(false);
     setImgError(false);
+    setCorsRestricted(false);
     const el = imgRef.current;
     if (el && el.complete && el.naturalWidth > 0) {
       setImgLoaded(true);
@@ -125,15 +127,20 @@ export function InteractivePartSchema({
         src={resolvedImgUrl}
         alt=""
         aria-hidden="true"
-        crossOrigin="anonymous"
+        crossOrigin={corsRestricted ? undefined : 'anonymous'}
         style={{ position: 'absolute', width: 1, height: 1, opacity: 0, pointerEvents: 'none' }}
         onLoad={() => {
           setImgError(false);
           setImgLoaded(true);
         }}
         onError={() => {
-          setImgError(true);
-          setImgLoaded(false);
+          if (!corsRestricted) {
+            setCorsRestricted(true);
+            setImgLoaded(false);
+          } else {
+            setImgError(true);
+            setImgLoaded(false);
+          }
         }}
       />
 
@@ -142,6 +149,7 @@ export function InteractivePartSchema({
         imgElement={imgRef.current}
         imgLoaded={imgLoaded}
         imgError={imgError}
+        corsRestricted={corsRestricted}
         resolvedImgUrl={resolvedImgUrl}
         unitId={unitId}
         unitGrade={unitGrade}

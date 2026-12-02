@@ -45,7 +45,15 @@ async function bootstrap() {
   app.setGlobalPrefix('api');
   const uploadsDir = path.join(process.cwd(), 'uploads');
   fs.mkdirSync(path.join(uploadsDir, 'schemas'), { recursive: true });
-  app.use('/api/uploads', expressStatic(uploadsDir));
+  app.use(
+    '/api/uploads',
+    expressStatic(uploadsDir, {
+      setHeaders: (res) => {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      },
+    }),
+  );
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
   app.enableShutdownHooks();
   await app.listen(Number(process.env.PORT ?? 3000));

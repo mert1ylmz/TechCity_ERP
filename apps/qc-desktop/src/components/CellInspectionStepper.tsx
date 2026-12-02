@@ -8,6 +8,7 @@ import {
 } from '../qcTypes';
 import { playScanBeep, playScanTone } from '../utils/scanSound';
 import {
+  computeCssSliceStyle,
   normalizeCellBox,
   RenderedSliceRect,
   renderMagnifierToCanvas,
@@ -46,6 +47,7 @@ interface CellInspectionStepperProps {
   imgElement: HTMLImageElement | null;
   imgLoaded: boolean;
   imgError: boolean;
+  corsRestricted?: boolean;
   resolvedImgUrl: string;
   unitId?: string;
   unitGrade?: string | null;
@@ -139,6 +141,7 @@ export function CellInspectionStepper({
   imgElement,
   imgLoaded,
   imgError,
+  corsRestricted = false,
   resolvedImgUrl,
   unitId,
   unitGrade,
@@ -168,7 +171,9 @@ export function CellInspectionStepper({
   const [magnifierEnabled, setMagnifierEnabled] = useState(false);
   const [lensPos, setLensPos] = useState<{ x: number; y: number } | null>(null);
   const [sliceRect, setSliceRect] = useState<RenderedSliceRect | null>(null);
+  const [wrapSize, setWrapSize] = useState<{ width: number; height: number }>({ width: 640, height: 460 });
 
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lensCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const advanceTimerRef = useRef<number | null>(null);
@@ -260,15 +265,30 @@ export function CellInspectionStepper({
     onProgressChangeRef.current?.({ completed: completedCount, total: orderedParts.length, allDone });
   }, [decisions, missingIds, completedCount, orderedParts.length, allDone]);
 
+  const orderedPartsRef = useRef(orderedParts);
+  orderedPartsRef.current = orderedParts;
+
   const redrawActiveCanvas = useCallback(() => {
-    if (!activePart || !imgElement || !imgLoaded || imgError || !mainCanvasRef.current) return;
-    const box = normalizeCellBox(activePart);
+    if (corsRestricted || !activePart || !imgElement || !imgLoaded || imgError || !mainCanvasRef.current) return;
+    const box = normalizeCellBox(activePart, orderedPartsRef.current);
     const rect = renderSlicedCellToCanvas(mainCanvasRef.current, imgElement, box);
     setSliceRect(rect);
-  }, [activePart, imgElement, imgLoaded, imgError]);
+  }, [corsRestricted, activePart, imgElement, imgLoaded, imgError]);
 
   useEffect(() => {
     redrawActiveCanvas();
+    const wrap = canvasWrapRef.current;
+    if (wrap && typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver((entries) => {
+        const cr = entries[0]?.contentRect;
+        if (cr && cr.width > 0 && cr.height > 0) {
+          setWrapSize({ width: Math.round(cr.width), height: Math.round(cr.height) });
+        }
+        redrawActiveCanvas();
+      });
+      ro.observe(wrap);
+      return () => ro.disconnect();
+    }
     const onResize = () => redrawActiveCanvas();
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
@@ -441,7 +461,11 @@ export function CellInspectionStepper({
   const canGoNext = activeComplete && currentIndex < orderedParts.length - 1;
   const pct = orderedParts.length > 0 ? Math.round((completedCount / orderedParts.length) * 100) : 0;
   const typeMeta = PART_TYPE_META[activePartType];
-  const activeBox = normalizeCellBox(activePart);
+  const activeBox = normalizeCellBox(activePart, orderedParts);
+  const cssSliceStyle =
+    corsRestricted && imgLoaded && !imgError && imgElement
+      ? computeCssSliceStyle(activeBox, imgElement.naturalWidth, imgElement.naturalHeight, wrapSize.width, wrapSize.height)
+      : null;
   const subMeta = activeDecision && activeDecision.status !== 'INTACT' ? SUBQUESTION_META[activeDecision.status] : null;
   const awaitingSubAnswer = Boolean(subMeta && !activeComplete);
 
@@ -514,10 +538,11 @@ export function CellInspectionStepper({
           </div>
 
           <div
+            ref={canvasWrapRef}
             className="cell-canvas-wrap"
-            style={{ cursor: magnifierEnabled ? 'zoom-in' : 'default' }}
+            style={{ cursor: magnifierEnabled && !corsRestricted ? 'zoom-in' : 'default' }}
             onPointerMove={(e) => {
-              if (!magnifierEnabled || !imgElement || !sliceRect || !mainCanvasRef.current) return;
+              if (corsRestricted || !magnifierEnabled || !imgElement || !sliceRect || !mainCanvasRef.current) return;
               const rect = mainCanvasRef.current.getBoundingClientRect();
               const x = e.clientX - rect.left;
               const y = e.clientY - rect.top;
@@ -535,7 +560,24 @@ export function CellInspectionStepper({
                 Şema görseli yüklenemedi (<code className="code-pill">{resolvedImgUrl}</code>).
               </div>
             ) : !imgLoaded ? (
-              <div className="skeleton-line" style={{ width: '100%', height: 420 }} />
+              <div className="skeleton-line" style={{ width: '100%', height: 460 }} />
+            ) : corsRestricted && cssSliceStyle ? (
+              <div className="cell-css-slice-stage">
+                <img
+                  src={resolvedImgUrl}
+                  alt={`#${activePart.partCode} ${activePart.partName} odak görseli`}
+                  style={{
+                    position: 'absolute',
+                    width: `${cssSliceStyle.width}px`,
+                    height: `${cssSliceStyle.height}px`,
+                    left: `${cssSliceStyle.left}px`,
+                    top: `${cssSliceStyle.top}px`,
+                    maxWidth: 'none',
+                    pointerEvents: 'none',
+                    userSelect: 'none',
+                  }}
+                />
+              </div>
             ) : (
               <canvas
                 ref={mainCanvasRef}
@@ -548,7 +590,7 @@ export function CellInspectionStepper({
               ref={lensCanvasRef}
               className="cell-magnifier-lens"
               style={{
-                display: magnifierEnabled && lensPos ? 'block' : 'none',
+                display: !corsRestricted && magnifierEnabled && lensPos ? 'block' : 'none',
                 left: lensPos ? Math.max(8, lensPos.x - 98) : 0,
                 top: lensPos ? Math.max(8, lensPos.y - 210) : 0,
               }}

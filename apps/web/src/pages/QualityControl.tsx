@@ -1,7 +1,8 @@
-import { FormEvent, Fragment, useEffect, useMemo, useState } from 'react';
+import { FormEvent, Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
+import type { DerivedCellFindings, PartIssueStatus } from '../components/CellInspectionStepper';
 import { InteractivePartSchema } from '../components/InteractivePartSchema';
 import { Me } from '../App';
 import { useTabItem } from '../context/TabContext';
@@ -360,7 +361,13 @@ export function QualityControl({ me }: { me: Me }) {
   const [compatLinkPartId, setCompatLinkPartId] = useState<Record<string, string>>({});
   const [qcStep, setQcStep] = useState<1 | 2 | 3>(1);
   const [boxStatus, setBoxStatus] = useState<'INTACT' | 'DAMAGED' | null>(null);
-  const [schemaPartStatuses, setSchemaPartStatuses] = useState<Record<string, 'SCRATCH' | 'DAMAGED' | 'MISSING'>>({});
+  const [schemaPartStatuses, setSchemaPartStatuses] = useState<Record<string, PartIssueStatus>>({});
+  const [missingSchemaPartIds, setMissingSchemaPartIds] = useState<string[]>([]);
+  const [schemaProgress, setSchemaProgress] = useState<{ completed: number; total: number; allDone: boolean }>({
+    completed: 0,
+    total: 0,
+    allDone: true,
+  });
   const [scratchLevel, setScratchLevel] = useState<'LIGHT' | 'DEEP'>('LIGHT');
   const [missingFromStock, setMissingFromStock] = useState<boolean>(true);
   const [usedConsumables, setUsedConsumables] = useState<Record<string, number>>({});
@@ -376,6 +383,15 @@ export function QualityControl({ me }: { me: Me }) {
     powersOn: true,
     functionsProperly: true,
   });
+
+  const latestBoxRef = useRef<'INTACT' | 'DAMAGED' | null>(null);
+  const latestStatusesRef = useRef<Record<string, PartIssueStatus>>({});
+  const latestScratchRef = useRef<'LIGHT' | 'DEEP'>('LIGHT');
+  const latestTreeRef = useRef(qcTree);
+  latestBoxRef.current = boxStatus;
+  latestStatusesRef.current = schemaPartStatuses;
+  latestScratchRef.current = scratchLevel;
+  latestTreeRef.current = qcTree;
 
   // Tab 2: KK Elemanı Muayene
   const [scanSerial, setScanSerial] = useState('');
@@ -625,21 +641,27 @@ export function QualityControl({ me }: { me: Me }) {
   });
 
   const recomputeGradeFromSteps = (
-    nextTree: typeof qcTree,
-    nextBox: 'INTACT' | 'DAMAGED' | null = boxStatus,
-    nextStatuses: Record<string, 'SCRATCH' | 'DAMAGED' | 'MISSING'> = schemaPartStatuses,
-    nextScratch: 'LIGHT' | 'DEEP' = scratchLevel,
+    nextTree: typeof qcTree = latestTreeRef.current,
+    nextBox: 'INTACT' | 'DAMAGED' | null = latestBoxRef.current,
+    nextStatuses: Record<string, PartIssueStatus> = latestStatusesRef.current,
+    nextScratch: 'LIGHT' | 'DEEP' = latestScratchRef.current,
     nextMissingStock: boolean = missingFromStock,
   ) => {
+    void nextMissingStock;
+    latestTreeRef.current = nextTree;
+    latestBoxRef.current = nextBox;
+    latestStatusesRef.current = nextStatuses;
+    latestScratchRef.current = nextScratch;
     const vals = Object.values(nextStatuses);
     const hasScratch = vals.includes('SCRATCH');
-    const hasDamaged = vals.includes('DAMAGED');
+    const hasDamaged = vals.includes('DAMAGED') || vals.includes('CRACKED');
     const hasMissing = vals.includes('MISSING');
     const syncedTree = {
       ...nextTree,
       contentsComplete: !hasMissing,
       hasDamage: hasDamaged || hasScratch,
     };
+    latestTreeRef.current = syncedTree;
     setQcTree(syncedTree);
     const GRADE_RANK: Record<string, number> = {
       A: 1,
@@ -666,6 +688,16 @@ export function QualityControl({ me }: { me: Me }) {
       (GRADE_RANK[cur] ?? 0) > (GRADE_RANK[worst] ?? 0) ? cur : worst,
       'A');
     setGrade(worstGrade);
+  };
+
+  const handleDerivedFindingsChange = (findings: DerivedCellFindings) => {
+    const nextTree = {
+      ...latestTreeRef.current,
+      damageBlocksFunction: findings.damageBlocksFunction,
+      missingBlocksFunction: findings.missingBlocksFunction,
+    };
+    setScratchLevel(findings.scratchLevel);
+    recomputeGradeFromSteps(nextTree, latestBoxRef.current, latestStatusesRef.current, findings.scratchLevel);
   };
 
   const applyTreeAndSuggestGrade = (nextTree: typeof qcTree) => {
@@ -925,6 +957,8 @@ export function QualityControl({ me }: { me: Me }) {
       setQcStep(1);
       setBoxStatus(null);
       setSchemaPartStatuses({});
+      setMissingSchemaPartIds([]);
+      setSchemaProgress({ completed: 0, total: 0, allDone: true });
       setScratchLevel('LIGHT');
       setQcTree({
         contentsComplete: true,
@@ -952,6 +986,12 @@ export function QualityControl({ me }: { me: Me }) {
   const handleComplete = async (e: FormEvent) => {
     e.preventDefault();
     if (!activeUnit) return;
+    if (!schemaProgress.allDone) {
+      setQcStep(2);
+      const remaining = Math.max(1, schemaProgress.total - schemaProgress.completed);
+      setError(`2. Adımda henüz incelenmemiş ${remaining} hücre bulunuyor. Tüm hücreleri tamamlamadan QC kaydı yapılamaz.`);
+      return;
+    }
     const trimmedNotes = notes.trim();
     const wc = countQcWords(trimmedNotes);
     if (!trimmedNotes) {
@@ -1009,6 +1049,7 @@ export function QualityControl({ me }: { me: Me }) {
           grade,
           notes: trimmedNotes,
           warrantyNumber: warrantyNumber.trim() || undefined,
+          missingSchemaPartIds: missingSchemaPartIds.length > 0 ? missingSchemaPartIds : undefined,
           checkpoints: [...treeCheckpoints, ...matchingCheckpoints],
         }),
       });
@@ -2490,9 +2531,10 @@ export function QualityControl({ me }: { me: Me }) {
                   const prodId = (activeUnit as any)?.productId ?? (activeUnit as any)?.variant?.product?.id ?? null;
                   const statusVals = Object.values(schemaPartStatuses);
                   const scratchCount = statusVals.filter((v) => v === 'SCRATCH').length;
-                  const damagedCount = statusVals.filter((v) => v === 'DAMAGED').length;
+                  const damagedCount = statusVals.filter((v) => v === 'DAMAGED' || v === 'CRACKED').length;
                   const missingCount = statusVals.filter((v) => v === 'MISSING').length;
                   const markedCount = statusVals.length;
+                  const cellsRemaining = Math.max(0, schemaProgress.total - schemaProgress.completed);
 
                   return (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 14 }}>
@@ -2574,7 +2616,7 @@ export function QualityControl({ me }: { me: Me }) {
                         {qcStep === 2 && (
                           <div style={{ padding: '12px 14px', borderTop: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: 10 }}>
                             <div className="muted" style={{ fontSize: 12 }}>
-                              Görsel üzerindeki parçalarda sorun varsa <strong>Çizik</strong>, <strong>Kırık</strong> veya <strong>Yok</strong> olarak işaretleyin. Ufak parçalar için <strong>🔍 Büyüteç</strong> kullanabilirsiniz.
+                              Her hücreyi fiziksel ürünle karşılaştırarak <strong>Sağlam / Çizik / Çatlak / Kırık / Eksik (1-5)</strong> seçin; kusur veya eksikte açılan zorunlu alt soruyu <strong>(A/B)</strong> yanıtlayın.
                             </div>
                             {prodId && (
                               <InteractivePartSchema
@@ -2587,86 +2629,121 @@ export function QualityControl({ me }: { me: Me }) {
                                 onError={(e) => setError(e)}
                                 onPartStatusesChange={(nextStatuses) => {
                                   setSchemaPartStatuses(nextStatuses);
-                                  recomputeGradeFromSteps(qcTree, boxStatus, nextStatuses);
+                                  recomputeGradeFromSteps(latestTreeRef.current, latestBoxRef.current, nextStatuses, latestScratchRef.current);
                                 }}
+                                onMissingPartIdsChange={setMissingSchemaPartIds}
+                                onDerivedFindingsChange={handleDerivedFindingsChange}
+                                onProgressChange={setSchemaProgress}
                               />
                             )}
 
-                            {/* İşaretlenen duruma göre dinamik alt sorular */}
-                            {scratchCount > 0 && (
-                              <div style={{ padding: '8px 10px', borderRadius: 6, background: '#fffbeb', border: '1px solid #fcd34d', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                                <span style={{ fontSize: 12.5, fontWeight: 600 }}>↳ Çizik işaretlenen parça(lar) için çizik seviyesi nedir?</span>
-                                <div style={{ display: 'flex', gap: 6 }}>
-                                  <button
-                                    type="button"
-                                    className={scratchLevel === 'LIGHT' ? 'sm primary' : 'sm'}
-                                    onClick={() => {
-                                      setScratchLevel('LIGHT');
-                                      recomputeGradeFromSteps(qcTree, boxStatus, schemaPartStatuses, 'LIGHT');
-                                    }}
-                                  >
-                                    Kılcal / Hafif (C)
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className={scratchLevel === 'DEEP' ? 'sm danger' : 'sm'}
-                                    onClick={() => {
-                                      setScratchLevel('DEEP');
-                                      recomputeGradeFromSteps(qcTree, boxStatus, schemaPartStatuses, 'DEEP');
-                                    }}
-                                  >
-                                    Derin / Belirgin (D)
-                                  </button>
+                            {schemaProgress.total > 0 ? (
+                              (scratchCount > 0 || damagedCount > 0 || missingCount > 0) && (
+                                <div className="info-banner" style={{ marginBottom: 0 }}>
+                                  <span>
+                                    <strong>Hücre Alt Soru Özeti:</strong>{' '}
+                                    {[
+                                      scratchCount > 0
+                                        ? `${scratchCount} Çizik (${scratchLevel === 'DEEP' ? 'Derin D' : 'Kılcal C'})`
+                                        : null,
+                                      damagedCount > 0
+                                        ? `${damagedCount} Kırık/Çatlak (${qcTree.damageBlocksFunction ? 'İşlevi Engelliyor E2' : 'Kozmetik D2'})`
+                                        : null,
+                                      missingCount > 0
+                                        ? `${missingCount} Eksik (${qcTree.missingBlocksFunction ? 'Kullanıma Engel E3' : 'Engel Değil D3'})`
+                                        : null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ')}
+                                  </span>
                                 </div>
-                              </div>
+                              )
+                            ) : (
+                              <>
+                                {/* İşaretlenen duruma göre dinamik alt sorular */}
+                                {scratchCount > 0 && (
+                                  <div style={{ padding: '8px 10px', borderRadius: 6, background: '#fffbeb', border: '1px solid #fcd34d', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                    <span style={{ fontSize: 12.5, fontWeight: 600 }}>↳ Çizik işaretlenen parça(lar) için çizik seviyesi nedir?</span>
+                                    <div style={{ display: 'flex', gap: 6 }}>
+                                      <button
+                                        type="button"
+                                        className={scratchLevel === 'LIGHT' ? 'sm primary' : 'sm'}
+                                        onClick={() => {
+                                          setScratchLevel('LIGHT');
+                                          recomputeGradeFromSteps(latestTreeRef.current, latestBoxRef.current, latestStatusesRef.current, 'LIGHT');
+                                        }}
+                                      >
+                                        Kılcal / Hafif (C)
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className={scratchLevel === 'DEEP' ? 'sm danger' : 'sm'}
+                                        onClick={() => {
+                                          setScratchLevel('DEEP');
+                                          recomputeGradeFromSteps(latestTreeRef.current, latestBoxRef.current, latestStatusesRef.current, 'DEEP');
+                                        }}
+                                      >
+                                        Derin / Belirgin (D)
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {damagedCount > 0 && (
+                                  <div style={{ padding: '8px 10px', borderRadius: 6, background: '#fef2f2', border: '1px solid #fca5a5', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                    <span style={{ fontSize: 12.5, fontWeight: 600 }}>↳ Kırık parçanın durumu ürünün çalışmasını / ana işlevini engelliyor mu?</span>
+                                    <div style={{ display: 'flex', gap: 6 }}>
+                                      <button
+                                        type="button"
+                                        className={!qcTree.damageBlocksFunction ? 'sm primary' : 'sm'}
+                                        onClick={() => applyTreeAndSuggestGrade({ ...latestTreeRef.current, damageBlocksFunction: false })}
+                                      >
+                                        Hayır, Kozmetik (D2)
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className={qcTree.damageBlocksFunction ? 'sm danger' : 'sm'}
+                                        onClick={() => applyTreeAndSuggestGrade({ ...latestTreeRef.current, damageBlocksFunction: true })}
+                                      >
+                                        Evet, Engelliyor (E2)
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {missingCount > 0 && (
+                                  <div style={{ padding: '8px 10px', borderRadius: 6, background: '#f8fafc', border: '1px solid #94a3b8', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                    <span style={{ fontSize: 12.5, fontWeight: 600 }}>↳ Eksik (Yok) parça ürünün kullanımını / çalışmasını engelliyor mu?</span>
+                                    <div style={{ display: 'flex', gap: 6 }}>
+                                      <button
+                                        type="button"
+                                        className={!qcTree.missingBlocksFunction ? 'sm primary' : 'sm'}
+                                        onClick={() => applyTreeAndSuggestGrade({ ...latestTreeRef.current, missingBlocksFunction: false })}
+                                      >
+                                        Hayır, Engel Değil (D3)
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className={qcTree.missingBlocksFunction ? 'sm danger' : 'sm'}
+                                        onClick={() => applyTreeAndSuggestGrade({ ...latestTreeRef.current, missingBlocksFunction: true })}
+                                      >
+                                        Evet, Kullanıma Engel (E3)
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </>
                             )}
 
-                            {damagedCount > 0 && (
-                              <div style={{ padding: '8px 10px', borderRadius: 6, background: '#fef2f2', border: '1px solid #fca5a5', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                                <span style={{ fontSize: 12.5, fontWeight: 600 }}>↳ Kırık parçanın durumu ürünün çalışmasını / ana işlevini engelliyor mu?</span>
-                                <div style={{ display: 'flex', gap: 6 }}>
-                                  <button
-                                    type="button"
-                                    className={!qcTree.damageBlocksFunction ? 'sm primary' : 'sm'}
-                                    onClick={() => applyTreeAndSuggestGrade({ ...qcTree, damageBlocksFunction: false })}
-                                  >
-                                    Hayır, Kozmetik (D)
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className={qcTree.damageBlocksFunction ? 'sm danger' : 'sm'}
-                                    onClick={() => applyTreeAndSuggestGrade({ ...qcTree, damageBlocksFunction: true })}
-                                  >
-                                    Evet, Engelliyor (E2)
-                                  </button>
-                                </div>
-                              </div>
-                            )}
-
-                            {missingCount > 0 && (
-                              <div style={{ padding: '8px 10px', borderRadius: 6, background: '#f8fafc', border: '1px solid #94a3b8', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                                <span style={{ fontSize: 12.5, fontWeight: 600 }}>↳ Eksik (Yok) parça ürünün kullanımını / çalışmasını engelliyor mu?</span>
-                                <div style={{ display: 'flex', gap: 6 }}>
-                                  <button
-                                    type="button"
-                                    className={!qcTree.missingBlocksFunction ? 'sm primary' : 'sm'}
-                                    onClick={() => applyTreeAndSuggestGrade({ ...qcTree, missingBlocksFunction: false })}
-                                  >
-                                    Hayır, Engel Değil (D3)
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className={qcTree.missingBlocksFunction ? 'sm danger' : 'sm'}
-                                    onClick={() => applyTreeAndSuggestGrade({ ...qcTree, missingBlocksFunction: true })}
-                                  >
-                                    Evet, Kullanıma Engel (E3)
-                                  </button>
-                                </div>
-                              </div>
-                            )}
-
-                            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                              <button type="button" className="sm primary" onClick={() => setQcStep(3)}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                              {!schemaProgress.allDone ? (
+                                <span className="muted" style={{ fontSize: 12.5 }}>
+                                  Fonksiyon testine geçmek için kalan <strong>{cellsRemaining}</strong> hücreyi incelemelisiniz.
+                                </span>
+                              ) : (
+                                <span />
+                              )}
+                              <button type="button" className="sm primary" disabled={!schemaProgress.allDone} onClick={() => setQcStep(3)}>
                                 2. Adımı Tamamla &amp; Fonksiyon Testine Geç →
                               </button>
                             </div>

@@ -1,9 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import { useUiFeedback } from '../context/UiFeedbackContext';
-
-type SchemaPartType = 'CHASSIS_ANGLE' | 'ACCESSORY_CONSUMABLE' | 'SPARE_PART';
+import {
+  CellInspectionStepper,
+  DerivedCellFindings,
+  PartIssueStatus,
+  SchemaPartType,
+} from './CellInspectionStepper';
 
 interface SchemaPart {
   id: string;
@@ -46,13 +50,36 @@ interface Props {
   canManage?: boolean;
   onNotice?: (msg: string) => void;
   onError?: (msg: string) => void;
-  onPartStatusesChange?: (statuses: Record<string, 'SCRATCH' | 'DAMAGED' | 'MISSING'>) => void;
+  onPartStatusesChange?: (statuses: Record<string, PartIssueStatus>) => void;
+  onMissingPartIdsChange?: (missingIds: string[]) => void;
+  onDerivedFindingsChange?: (findings: DerivedCellFindings) => void;
+  onProgressChange?: (info: { completed: number; total: number; allDone: boolean }) => void;
 }
 
-export function InteractivePartSchema({ productId, unitId, unitGrade, defaultImageUrl, canManage, onNotice, onError, onPartStatusesChange }: Props) {
+export function InteractivePartSchema({
+  productId,
+  unitId,
+  unitGrade,
+  defaultImageUrl,
+  canManage,
+  onNotice,
+  onError,
+  onPartStatusesChange,
+  onMissingPartIdsChange,
+  onDerivedFindingsChange,
+  onProgressChange,
+}: Props) {
   const qc = useQueryClient();
   const { confirm, toast } = useUiFeedback();
   const [inlineError, setInlineError] = useState<string | null>(null);
+  const [imgLoaded, setImgLoaded] = useState(false);
+  const [imgError, setImgError] = useState(false);
+  const [corsRestricted, setCorsRestricted] = useState(false);
+  const inspectorImgRef = useRef<HTMLImageElement | null>(null);
+  const onProgressChangeRef = useRef(onProgressChange);
+  const onMissingPartIdsChangeRef = useRef(onMissingPartIdsChange);
+  onProgressChangeRef.current = onProgressChange;
+  onMissingPartIdsChangeRef.current = onMissingPartIdsChange;
   const notifySuccess = (msg: string) => {
     setInlineError(null);
     if (onNotice) onNotice(msg);
@@ -85,7 +112,7 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
   const [movingPinId, setMovingPinId] = useState<string | null>(null);
   const [draggingPin, setDraggingPin] = useState<{ id: string; x: number; y: number } | null>(null);
   const [showPins, setShowPins] = useState(false);
-  const [partStatusMap, setPartStatusMap] = useState<Record<string, 'SCRATCH' | 'DAMAGED' | 'MISSING'>>({});
+  const [partStatusMap, setPartStatusMap] = useState<Record<string, PartIssueStatus>>({});
   const [magnifierEnabled, setMagnifierEnabled] = useState(false);
   const [magnifierPos, setMagnifierPos] = useState<{ pxX: number; pxY: number; w: number; h: number } | null>(null);
   const [showSimilarModal, setShowSimilarModal] = useState(false);
@@ -138,6 +165,26 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
   });
 
   const schema = schemaQ.data;
+  const resolvedImgUrl = schema?.baseImageUrl || '';
+  const isInspectorMode = Boolean(unitId) && !canManage;
+
+  useEffect(() => {
+    setImgLoaded(false);
+    setImgError(false);
+    setCorsRestricted(false);
+    const el = inspectorImgRef.current;
+    if (el && el.complete && el.naturalWidth > 0) {
+      setImgLoaded(true);
+    }
+  }, [resolvedImgUrl]);
+
+  useEffect(() => {
+    if (schemaQ.isLoading) return;
+    if (!schema || !schema.parts || schema.parts.length === 0) {
+      onProgressChangeRef.current?.({ completed: 0, total: 0, allDone: true });
+      onMissingPartIdsChangeRef.current?.([]);
+    }
+  }, [schemaQ.isLoading, schema]);
 
   const handleGenerateAi = async (forceNewVersion = false) => {
     setInlineError(null);
@@ -322,6 +369,109 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
             <button type="button" className="sm" onClick={() => setInlineError(null)}>Kapat</button>
           </div>
         )}
+      </div>
+    );
+  }
+
+  if (isInspectorMode && schema.parts.length > 0) {
+    return (
+      <div style={{ marginBottom: 14 }}>
+        {inlineError && (
+          <div
+            role="alert"
+            style={{
+              marginBottom: 10,
+              padding: '8px 10px',
+              borderRadius: 6,
+              border: '1px solid #fca5a5',
+              background: '#fef2f2',
+              color: '#991b1b',
+              fontSize: 12.5,
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 8,
+            }}
+          >
+            <span>⚠️ {inlineError}</span>
+            <button type="button" className="sm" onClick={() => setInlineError(null)}>Kapat</button>
+          </div>
+        )}
+        <img
+          ref={inspectorImgRef}
+          src={resolvedImgUrl}
+          alt=""
+          aria-hidden="true"
+          crossOrigin={corsRestricted ? undefined : 'anonymous'}
+          style={{ position: 'absolute', width: 1, height: 1, opacity: 0, pointerEvents: 'none' }}
+          onLoad={() => {
+            setImgError(false);
+            setImgLoaded(true);
+          }}
+          onError={() => {
+            if (!corsRestricted) {
+              setCorsRestricted(true);
+              setImgLoaded(false);
+            } else {
+              setImgError(true);
+              setImgLoaded(false);
+            }
+          }}
+        />
+        <CellInspectionStepper
+          parts={schema.parts}
+          imgElement={inspectorImgRef.current}
+          imgLoaded={imgLoaded}
+          imgError={imgError}
+          corsRestricted={corsRestricted}
+          resolvedImgUrl={resolvedImgUrl}
+          unitId={unitId}
+          unitGrade={unitGrade}
+          busy={busy}
+          onPartStatusesChange={onPartStatusesChange}
+          onMissingPartIdsChange={onMissingPartIdsChange}
+          onDerivedFindingsChange={onDerivedFindingsChange}
+          onProgressChange={onProgressChange}
+          onReportDeficiency={async (missingPartId) => {
+            if (!unitId) return;
+            setBusy(true);
+            try {
+              const res = await api<{ availableInStock: boolean }>('/qc/deficiencies', {
+                method: 'POST',
+                body: JSON.stringify({ unitId, productId, missingSchemaPartId: missingPartId }),
+              });
+              notifySuccess(
+                res.availableInStock
+                  ? '✓ Eksik parça kaydedildi — Sarf stoğunda mevcut! Tamir için kullanılabilir.'
+                  : '✓ Eksik parça kaydedildi (WAITING_FOR_PART). Parça kurtarıldığında otomatik eşleşecektir.',
+              );
+            } catch (err) {
+              notifyError((err as Error).message);
+            } finally {
+              setBusy(false);
+            }
+          }}
+          onSalvageParts={async (partIds) => {
+            if (!unitId || partIds.length === 0) return;
+            setBusy(true);
+            try {
+              const res = await api<{ salvagedCount: number; matchedDeficiencies: { id: string }[] }>('/qc/salvage', {
+                method: 'POST',
+                body: JSON.stringify({ unitId, schemaPartIds: partIds, grade: unitGrade }),
+              });
+              const matchTxt =
+                res.matchedDeficiencies.length > 0
+                  ? ` 🔔 ${res.matchedDeficiencies.length} adet parça bekleyen ürünle otomatik eşleşti!`
+                  : '';
+              notifySuccess(`♻️ ${res.salvagedCount} adet parça sarf stoğuna eklendi.${matchTxt}`);
+              qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
+            } catch (err) {
+              notifyError((err as Error).message);
+            } finally {
+              setBusy(false);
+            }
+          }}
+        />
       </div>
     );
   }

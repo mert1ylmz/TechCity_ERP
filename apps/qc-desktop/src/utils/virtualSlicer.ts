@@ -14,7 +14,29 @@ export interface SliceablePartInput {
   bboxXmax?: number | null;
 }
 
-export function normalizeCellBox(part: SliceablePartInput): NormalizedBox2d {
+function clusterAxisCoords(values: number[], tolerance = 4): number[] {
+  const sorted = [...values].sort((a, b) => a - b);
+  const clusters: number[] = [];
+  for (const v of sorted) {
+    if (clusters.length === 0 || v - clusters[clusters.length - 1] > tolerance) {
+      clusters.push(v);
+    }
+  }
+  return clusters;
+}
+
+function inferMinAxisSpacing(clusters: number[], minSpacing: number, maxSpacing: number, fallback: number): number {
+  if (clusters.length < 2) return fallback;
+  let minDiff = Infinity;
+  for (let i = 1; i < clusters.length; i++) {
+    const diff = clusters[i] - clusters[i - 1];
+    if (diff > 4 && diff < minDiff) minDiff = diff;
+  }
+  if (!Number.isFinite(minDiff)) return fallback;
+  return Math.min(maxSpacing, Math.max(minSpacing, minDiff));
+}
+
+export function normalizeCellBox(part: SliceablePartInput, allParts?: SliceablePartInput[]): NormalizedBox2d {
   if (
     part.bboxYmin != null &&
     part.bboxXmin != null &&
@@ -31,13 +53,25 @@ export function normalizeCellBox(part: SliceablePartInput): NormalizedBox2d {
     };
   }
 
-  const cx = Math.min(92, Math.max(8, Number(part.coordX) || 50)) * 10;
-  const cy = Math.min(92, Math.max(8, Number(part.coordY) || 50)) * 10;
-  const half = 150;
-  const xmin = Math.max(0, Math.round(cx - half));
-  const ymin = Math.max(0, Math.round(cy - half));
-  const xmax = Math.min(1000, Math.max(xmin + 60, Math.round(cx + half)));
-  const ymax = Math.min(1000, Math.max(ymin + 60, Math.round(cy + half)));
+  const cx = Math.min(95, Math.max(5, Number(part.coordX) || 50)) * 10;
+  const cy = Math.min(95, Math.max(5, Number(part.coordY) || 50)) * 10;
+
+  let halfX = 140;
+  let halfY = 140;
+
+  if (allParts && allParts.length >= 2) {
+    const xs = clusterAxisCoords(allParts.map((p) => Number(p.coordX) || 50));
+    const ys = clusterAxisCoords(allParts.map((p) => Number(p.coordY) || 50));
+    const dx = inferMinAxisSpacing(xs, 12, 42, 28);
+    const dy = inferMinAxisSpacing(ys, 12, 46, 28);
+    halfX = Math.round(dx * 5);
+    halfY = Math.round(dy * 5);
+  }
+
+  const xmin = Math.max(0, Math.round(cx - halfX));
+  const ymin = Math.max(0, Math.round(cy - halfY));
+  const xmax = Math.min(1000, Math.max(xmin + 60, Math.round(cx + halfX)));
+  const ymax = Math.min(1000, Math.max(ymin + 60, Math.round(cy + halfY)));
   return { ymin, xmin, ymax, xmax };
 }
 
@@ -61,8 +95,8 @@ export function renderSlicedCellToCanvas(
   const natH = img.naturalHeight;
   if (!natW || !natH) return null;
 
-  const cssW = Math.max(280, canvas.clientWidth || 620);
-  const cssH = Math.max(320, canvas.clientHeight || 440);
+  const cssW = Math.max(280, canvas.clientWidth || 640);
+  const cssH = Math.max(360, canvas.clientHeight || 460);
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
   canvas.width = Math.round(cssW * dpr);
@@ -81,7 +115,7 @@ export function renderSlicedCellToCanvas(
   const srcW = Math.max(12, Math.round(((box.xmax - box.xmin) / 1000) * natW));
   const srcH = Math.max(12, Math.round(((box.ymax - box.ymin) / 1000) * natH));
 
-  const pad = 12;
+  const pad = 4;
   const availW = Math.max(40, cssW - pad * 2);
   const availH = Math.max(40, cssH - pad * 2);
   const scale = Math.min(availW / srcW, availH / srcH);
@@ -95,6 +129,37 @@ export function renderSlicedCellToCanvas(
   ctx.drawImage(img, srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH);
 
   return { dstX, dstY, dstW, dstH, srcX, srcY, srcW, srcH };
+}
+
+export function computeCssSliceStyle(
+  box: NormalizedBox2d,
+  natW: number,
+  natH: number,
+  containerW: number,
+  containerH: number,
+): { width: number; height: number; left: number; top: number } | null {
+  if (!natW || !natH || !containerW || !containerH) return null;
+  const srcX = (box.xmin / 1000) * natW;
+  const srcY = (box.ymin / 1000) * natH;
+  const srcW = Math.max(12, ((box.xmax - box.xmin) / 1000) * natW);
+  const srcH = Math.max(12, ((box.ymax - box.ymin) / 1000) * natH);
+
+  const pad = 8;
+  const availW = Math.max(40, containerW - pad * 2);
+  const availH = Math.max(40, containerH - pad * 2);
+  const scale = Math.min(availW / srcW, availH / srcH);
+
+  const dstW = srcW * scale;
+  const dstH = srcH * scale;
+  const dstX = (containerW - dstW) / 2;
+  const dstY = (containerH - dstH) / 2;
+
+  return {
+    width: Math.round(natW * scale),
+    height: Math.round(natH * scale),
+    left: Math.round(dstX - srcX * scale),
+    top: Math.round(dstY - srcY * scale),
+  };
 }
 
 export function renderMagnifierToCanvas(
