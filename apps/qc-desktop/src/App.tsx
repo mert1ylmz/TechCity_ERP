@@ -97,11 +97,11 @@ export function App() {
     setBusy(true);
     try {
       setApiBaseUrl(apiUrl.trim());
-      const res = await api<{ accessToken: string }>('/auth/login', {
+      const res = await api<{ accessToken: string; refreshToken?: string }>('/auth/login', {
         method: 'POST',
         body: JSON.stringify({ email: email.trim(), password }),
       });
-      setToken(res.accessToken);
+      setToken(res.accessToken, res.refreshToken ?? null);
       const user = await api<AuthMe>('/auth/me');
       setMe(user);
       await loadData();
@@ -113,7 +113,7 @@ export function App() {
   };
 
   const handleLogout = () => {
-    setToken(null);
+    setToken(null, null);
     setMe(null);
     setTransfers([]);
     setQueue([]);
@@ -362,6 +362,7 @@ export function App() {
               {step === 1 && (
                 <div style={{ display: 'flex', gap: 8 }}>
                   <input
+                    autoFocus
                     placeholder="ERP seri numarası okutun..."
                     value={scanInput}
                     onChange={(e) => setScanInput(e.target.value)}
@@ -377,8 +378,11 @@ export function App() {
 
               {step === 2 && activeUnit && (
                 <div style={{ display: 'grid', gap: 12 }}>
-                  <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <strong>Seçili Cihaz:</strong> {activeUnit.erpSerial} — {activeUnit.variant.product.name}
+                    {activeUnit.isPriorityQc && (
+                      <span className="badge priority">SİPARİŞİ VAR — ÖNCELİKLİ KK</span>
+                    )}
                   </div>
                   <div>
                     <label style={{ fontSize: 12, fontWeight: 600 }}>Garanti Numarası (Varsa)</label>
@@ -401,18 +405,45 @@ export function App() {
 
               {step === 3 && activeUnit && (
                 <div style={{ display: 'grid', gap: 12 }}>
-                  <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <strong>Cihaz:</strong> {activeUnit.erpSerial} — {activeUnit.variant.product.name}
+                    {activeUnit.isPriorityQc && (
+                      <span className="badge priority">SİPARİŞİ VAR — ÖNCELİKLİ KK</span>
+                    )}
                   </div>
                   <div>
-                    <label style={{ fontSize: 12, fontWeight: 600 }}>Kalite Derecesi</label>
-                    <select value={grade} onChange={(e) => setGrade(e.target.value as 'A' | 'B' | 'C' | 'D' | 'E')}>
-                      <option value="A">A - Sıfır / Kusursuz</option>
-                      <option value="B">B - Çok İyi</option>
-                      <option value="C">C - Outlet / Kozmetik Kusurlu</option>
-                      <option value="D">D - Yetkili Onaylı</option>
-                      <option value="E">E - Arızalı / Hurda</option>
-                    </select>
+                    <label style={{ fontSize: 12, fontWeight: 600, display: 'block', marginBottom: 8 }}>
+                      Kalite Derecesi Seçin
+                    </label>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, minmax(0, 1fr))', gap: 8 }}>
+                      {(
+                        [
+                          ['A', 'Sıfır / Kusursuz'],
+                          ['B', 'Çok İyi'],
+                          ['C', 'Outlet / Kozmetik'],
+                          ['D', 'Yetkili Onaylı'],
+                          ['E', 'Arızalı / Hurda'],
+                        ] as const
+                      ).map(([g, desc]) => (
+                        <button
+                          key={g}
+                          type="button"
+                          onClick={() => setGrade(g)}
+                          style={{
+                            padding: '10px 8px',
+                            borderRadius: 8,
+                            border: grade === g ? '2px solid #1d4ed8' : '1px solid #d0d5dd',
+                            background: grade === g ? '#eff6ff' : '#ffffff',
+                            color: grade === g ? '#1d4ed8' : '#344054',
+                            cursor: 'pointer',
+                            textAlign: 'center',
+                          }}
+                        >
+                          <div style={{ fontSize: 18, fontWeight: 800 }}>{g}</div>
+                          <div style={{ fontSize: 11 }}>{desc}</div>
+                        </button>
+                      ))}
+                    </div>
                   </div>
                   <div style={{ display: 'flex', gap: 8 }}>
                     <button type="button" className="btn" onClick={() => setStep(2)}>
