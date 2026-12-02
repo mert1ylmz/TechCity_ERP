@@ -64,6 +64,12 @@ export function InspectTab({
   const [qcStep, setQcStep] = useState<1 | 2 | 3>(1);
   const [boxStatus, setBoxStatus] = useState<'INTACT' | 'DAMAGED' | null>(null);
   const [schemaPartStatuses, setSchemaPartStatuses] = useState<Record<string, PartIssueStatus>>({});
+  const [missingSchemaPartIds, setMissingSchemaPartIds] = useState<string[]>([]);
+  const [schemaProgress, setSchemaProgress] = useState<{ completed: number; total: number; allDone: boolean }>({
+    completed: 0,
+    total: 0,
+    allDone: true,
+  });
   const [scratchLevel, setScratchLevel] = useState<'LIGHT' | 'DEEP'>('LIGHT');
   const [qcTree, setQcTree] = useState<QcDecisionTree>(DEFAULT_QC_TREE);
   const [grade, setGrade] = useState<string>('A');
@@ -81,6 +87,8 @@ export function InspectTab({
       setQcStep(1);
       setBoxStatus(null);
       setSchemaPartStatuses({});
+      setMissingSchemaPartIds([]);
+      setSchemaProgress({ completed: 0, total: 0, allDone: true });
       setScratchLevel('LIGHT');
       setQcTree(DEFAULT_QC_TREE);
       setGrade('A');
@@ -94,6 +102,8 @@ export function InspectTab({
     setQcStep(1);
     setBoxStatus(null);
     setSchemaPartStatuses({});
+    setMissingSchemaPartIds([]);
+    setSchemaProgress({ completed: 0, total: 0, allDone: true });
     setScratchLevel('LIGHT');
     setQcTree(DEFAULT_QC_TREE);
     setGrade(activeUnit.qcGrade || 'A');
@@ -210,6 +220,15 @@ export function InspectTab({
       return;
     }
 
+    if (!schemaProgress.allDone) {
+      setQcStep(2);
+      const remaining = Math.max(1, schemaProgress.total - schemaProgress.completed);
+      const msg = `2. Adımda henüz incelenmemiş ${remaining} hücre bulunuyor. Tüm hücreleri tamamlamadan QC kaydı yapılamaz.`;
+      setInlineError(msg);
+      toast(msg, 'error');
+      return;
+    }
+
     const trimmedNotes = notes.trim();
     const wc = countQcWords(trimmedNotes);
     if (!trimmedNotes) {
@@ -269,6 +288,7 @@ export function InspectTab({
           notes: trimmedNotes,
           warrantyNumber: warrantyNumber.trim() || undefined,
           checkpoints: [...treeCheckpoints, ...matchingCheckpoints],
+          ...(missingSchemaPartIds.length > 0 ? { missingSchemaPartIds } : {}),
         }),
       });
 
@@ -389,6 +409,9 @@ export function InspectTab({
             setSchemaPartStatuses(nextStatuses);
             recomputeGradeFromSteps(qcTree, boxStatus, nextStatuses);
           }}
+          onMissingPartIdsChange={setMissingSchemaPartIds}
+          schemaProgress={schemaProgress}
+          onSchemaProgressChange={setSchemaProgress}
           scratchLevel={scratchLevel}
           onScratchLevelChange={(lvl) => {
             setScratchLevel(lvl);

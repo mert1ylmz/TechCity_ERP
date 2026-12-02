@@ -24,6 +24,12 @@ import { loadCategoryPathMap } from '../catalog/category-path';
 import { MarketplaceStockService } from '../marketplace/sync/marketplace-stock.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
+  GEMINI_SCHEMA_RESPONSE_SCHEMA,
+  GEMINI_SCHEMA_SYSTEM_PROMPT,
+  normalizeGeminiSchemaCells,
+  NormalizedSchemaCell,
+} from './qc-schema-ai';
+import {
   AcceptQcReleaseDto,
   CompleteQcDto,
   CorrectQcDto,
@@ -1177,6 +1183,39 @@ export class QcService {
             passed: Boolean(c.passed),
           })),
         });
+      }
+
+      if (Array.isArray(dto.missingSchemaPartIds) && dto.missingSchemaPartIds.length > 0) {
+        const validMissingParts = await tx.schemaPart.findMany({
+          where: {
+            id: { in: dto.missingSchemaPartIds },
+            schema: { productId: unit.variant.product.id, isActive: true },
+            partType: { not: 'CHASSIS_ANGLE' },
+            allowMissing: true,
+          },
+          select: { id: true },
+        });
+        for (const mp of validMissingParts) {
+          const existingDef = await tx.unitPartDeficiency.findFirst({
+            where: {
+              unitId: unit.id,
+              missingSchemaPartId: mp.id,
+              status: { in: ['WAITING', 'RESERVED'] },
+            },
+            select: { id: true },
+          });
+          if (!existingDef) {
+            await tx.unitPartDeficiency.create({
+              data: {
+                unitId: unit.id,
+                productId: unit.variant.product.id,
+                missingSchemaPartId: mp.id,
+                status: 'WAITING',
+                note: 'KK hücre kontrolünde kutudan çıkmadı olarak işaretlendi',
+              },
+            });
+          }
+        }
       }
 
       const updated = await tx.unit.update({
@@ -2881,7 +2920,7 @@ export class QcService {
       orderBy: { version: 'desc' },
       include: {
         parts: {
-          orderBy: { partCode: 'asc' },
+          orderBy: [{ sequenceOrder: 'asc' }, { partCode: 'asc' }],
           include: {
             stocks: true,
             compatibilities: {
@@ -3244,27 +3283,17 @@ Sadece geçerli JSON döndür. En fazla 6 temel parça yaz.`;
     fsMod.writeFileSync(pathMod.join(schemasDir, fileName), Buffer.from(cleanB64, 'base64'));
     const baseImageUrl = `/api/uploads/schemas/${fileName}`;
 
-    let parts: { partCode: string; partName: string; coordX: number; coordY: number; isSalvageable: boolean }[] = [];
+    let parts: NormalizedSchemaCell[] = [];
     let aiCheckpoints: string[] = [];
     let aiMeta: any = { mode: 'MANUAL_UPLOAD' };
 
     const apiKey = process.env.GEMINI_API_KEY;
     if (apiKey) {
       try {
-        const visionPrompt = `Sen bir teknik servis parça şeması okuyucususun. Bu ürün ("${product.name}") için yüklenen şema görselini analiz et.
-Görseldeki numaralandırılmış veya ayrılmış tüm parçaları tespit et ve her birinin görsel üzerindeki merkez koordinatlarını (0-100 yüzde olarak sol-üstten) çıkar.
-Ayrıca bu ürünün işlevini doğru yapıp yapmadığını kontrol etmek için 4-5 adet kısa ve net fonksiyonel test sorusu öner (ör. kahve makinesi için "Elektrik alıp açılıyor mu?", "Kahve öğütüyor mu?", "Demleme ve buhar/köpürtme yapıyor mu?", "Su/buhar kaçağı yok mu?"). Her parça için ayrı ayrı soru yazma; genel kutu ve kozmetik soruları zaten sistemde var.
-Sadece geçerli JSON döndür:
-{
-  "parts": [
-    { "partCode": "1", "partName": "Parça Adı", "coordX": 45.5, "coordY": 30.0, "isSalvageable": true }
-  ],
-  "checkpoints": [
-    "Kontrol maddesi 1?"
-  ]
-}`;
+        const userPrompt = `Ürün: "${product.name}" (Kategori: "${product.category?.name ?? 'Genel'}").
+Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 bounding box koordinatlarıyla tespit et, sıra numarası ver, sarf/yedek/dış kasa olarak sınıflandır ve bu ürün için 4-5 adet kısa fonksiyonel test sorusu öner.`;
         let visRes: Response | null = null;
-        for (const modelName of ['gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-3.8-flash']) {
+        for (const modelName of ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-3.8-flash']) {
           try {
             const candidateRes = await fetch(
               `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -3272,17 +3301,24 @@ Sadece geçerli JSON döndür:
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
+                  systemInstruction: {
+                    parts: [{ text: GEMINI_SCHEMA_SYSTEM_PROMPT }],
+                  },
                   contents: [
                     {
                       parts: [
                         { inlineData: { mimeType, data: cleanB64 } },
-                        { text: visionPrompt },
+                        { text: userPrompt },
                       ],
                     },
                   ],
-                  generationConfig: { responseMimeType: 'application/json' },
+                  generationConfig: {
+                    temperature: 0.1,
+                    responseMimeType: 'application/json',
+                    responseSchema: GEMINI_SCHEMA_RESPONSE_SCHEMA,
+                  },
                 }),
-                signal: AbortSignal.timeout(15000),
+                signal: AbortSignal.timeout(20000),
               },
             );
             if (candidateRes.ok) {
@@ -3298,36 +3334,22 @@ Sadece geçerli JSON döndür:
           const visTxt = visJson?.candidates?.[0]?.content?.parts?.[0]?.text;
           if (visTxt) {
             const parsed = JSON.parse(visTxt);
-            if (Array.isArray(parsed.parts) && parsed.parts.length > 0) {
-              const seenCodes = new Set<string>();
-              const total = Math.min(parsed.parts.length, 60);
-              const cols = total <= 4 ? 2 : total <= 9 ? 3 : total <= 12 ? 4 : 5;
-              const rows = Math.ceil(total / cols);
-              for (let idx = 0; idx < total; idx++) {
-                const p = parsed.parts[idx];
-                let code = String(p.partCode || `P${idx + 1}`).trim().slice(0, 10).toUpperCase();
-                if (seenCodes.has(code)) code = `${code}_${idx + 1}`.slice(0, 10);
-                seenCodes.add(code);
-                const rawX = Number(p.coordX);
-                const rawY = Number(p.coordY);
-                const col = idx % cols;
-                const row = Math.floor(idx / cols);
-                const fallbackX = Number((2.5 + ((col + 0.5) / cols) * 95).toFixed(2));
-                const fallbackY = Number((16 + ((row + 0.5) / rows) * 81.5).toFixed(2));
-                const validX = Number.isFinite(rawX) && rawX >= 0 && rawX <= 100;
-                const validY = Number.isFinite(rawY) && rawY >= 0 && rawY <= 100;
-                parts.push({
-                  partCode: code,
-                  partName: String(p.partName || `Parça ${code}`).slice(0, 140),
-                  coordX: validX ? Math.min(95, Math.max(5, rawX)) : fallbackX,
-                  coordY: validY ? Math.min(95, Math.max(5, rawY)) : fallbackY,
-                  isSalvageable: p.isSalvageable !== false,
-                });
-              }
-              aiMeta = { mode: 'MANUAL_UPLOAD_VISION_PARSED', count: parts.length };
+            const normalized = normalizeGeminiSchemaCells(parsed, 60);
+            if (normalized.length > 0) {
+              parts = normalized;
+              aiMeta = {
+                mode: 'MANUAL_UPLOAD_STRUCTURED_BBOX',
+                count: parts.length,
+                summary: parsed.schemaSummary ?? null,
+              };
             }
-            if (Array.isArray(parsed.checkpoints)) {
-              aiCheckpoints = parsed.checkpoints
+            const cpSource = Array.isArray(parsed.suggestedFunctionalCheckpoints)
+              ? parsed.suggestedFunctionalCheckpoints
+              : Array.isArray(parsed.checkpoints)
+                ? parsed.checkpoints
+                : [];
+            if (cpSource.length > 0) {
+              aiCheckpoints = cpSource
                 .map((c: unknown) => String(c || '').trim())
                 .filter((c: string) => c.length >= 4)
                 .slice(0, 6);
@@ -3340,7 +3362,8 @@ Sadece geçerli JSON döndür:
     }
 
     if (parts.length === 0) {
-      parts = this.buildSmartFallbackParts(product.name, product.category?.name ?? '');
+      const fb = this.buildSmartFallbackParts(product.name, product.category?.name ?? '');
+      parts = normalizeGeminiSchemaCells({ parts: fb }, 60);
     }
 
     return this.prisma.$transaction(async (tx) => {
@@ -3365,15 +3388,16 @@ Sadece geçerli JSON döndür:
         },
         include: {
           parts: {
-            orderBy: { partCode: 'asc' },
+            orderBy: [{ sequenceOrder: 'asc' }, { partCode: 'asc' }],
             include: { stocks: true, compatibilities: { include: { group: true } } },
           },
         },
       });
 
-      // Şemadaki tüm parçaları Sarf Malzeme Listesine (0 stokla) kaydet
+      // Dış kasa açısı olmayan (sarf/yedek parça) hücreleri Sarf Malzeme Listesine (0 stokla) kaydet
       for (let idx = 0; idx < createdSchema.parts.length; idx++) {
         const sp = createdSchema.parts[idx];
+        if (sp.partType === 'CHASSIS_ANGLE') continue;
         await tx.sparePartInventory.upsert({
           where: { schemaPartId_warehouseLocation: { schemaPartId: sp.id, warehouseLocation: 'SARF-GENEL' } },
           create: { schemaPartId: sp.id, warehouseLocation: 'SARF-GENEL', quantityAvailable: 0 },
@@ -3426,11 +3450,24 @@ Sadece geçerli JSON döndür:
       targetY?: number | null;
       isSalvageable?: boolean;
       parentPartId?: string | null;
+      sequenceOrder?: number;
+      partType?: string;
+      consumableSubType?: string | null;
+      allowMissing?: boolean;
+      bboxYmin?: number | null;
+      bboxXmin?: number | null;
+      bboxYmax?: number | null;
+      bboxXmax?: number | null;
     },
   ) {
     if (!dto.partCode?.trim() || !dto.partName?.trim()) {
       throw new BadRequestException('Parça kodu ve parça adı zorunludur');
     }
+    const partType =
+      dto.partType === 'CHASSIS_ANGLE' || dto.partType === 'ACCESSORY_CONSUMABLE' || dto.partType === 'SPARE_PART'
+        ? dto.partType
+        : 'SPARE_PART';
+    const isChassis = partType === 'CHASSIS_ANGLE';
     return this.prisma.schemaPart.create({
       data: {
         schemaId,
@@ -3440,16 +3477,44 @@ Sadece geçerli JSON döndür:
         coordY: dto.coordY,
         targetX: dto.targetX ?? null,
         targetY: dto.targetY ?? null,
-        isSalvageable: dto.isSalvageable ?? true,
+        sequenceOrder: dto.sequenceOrder ?? 0,
+        partType,
+        consumableSubType: isChassis ? 'NONE' : dto.consumableSubType ?? null,
+        allowMissing: isChassis ? false : dto.allowMissing ?? true,
+        isSalvageable: isChassis ? false : dto.isSalvageable ?? true,
         parentPartId: dto.parentPartId || null,
+        bboxYmin: dto.bboxYmin ?? null,
+        bboxXmin: dto.bboxXmin ?? null,
+        bboxYmax: dto.bboxYmax ?? null,
+        bboxXmax: dto.bboxXmax ?? null,
       },
     });
   }
 
   async updateSchemaPart(
     partId: string,
-    dto: { partName?: string; coordX?: number; coordY?: number; targetX?: number | null; targetY?: number | null; isSalvageable?: boolean },
+    dto: {
+      partName?: string;
+      coordX?: number;
+      coordY?: number;
+      targetX?: number | null;
+      targetY?: number | null;
+      isSalvageable?: boolean;
+      sequenceOrder?: number;
+      partType?: string;
+      consumableSubType?: string | null;
+      allowMissing?: boolean;
+      bboxYmin?: number | null;
+      bboxXmin?: number | null;
+      bboxYmax?: number | null;
+      bboxXmax?: number | null;
+    },
   ) {
+    const validType =
+      dto.partType === 'CHASSIS_ANGLE' || dto.partType === 'ACCESSORY_CONSUMABLE' || dto.partType === 'SPARE_PART'
+        ? dto.partType
+        : undefined;
+    const isChassis = validType === 'CHASSIS_ANGLE';
     return this.prisma.schemaPart.update({
       where: { id: partId },
       data: {
@@ -3458,7 +3523,19 @@ Sadece geçerli JSON döndür:
         ...(dto.coordY !== undefined ? { coordY: dto.coordY } : {}),
         ...(dto.targetX !== undefined ? { targetX: dto.targetX } : {}),
         ...(dto.targetY !== undefined ? { targetY: dto.targetY } : {}),
-        ...(dto.isSalvageable !== undefined ? { isSalvageable: dto.isSalvageable } : {}),
+        ...(dto.sequenceOrder !== undefined ? { sequenceOrder: dto.sequenceOrder } : {}),
+        ...(validType !== undefined ? { partType: validType } : {}),
+        ...(dto.consumableSubType !== undefined ? { consumableSubType: dto.consumableSubType } : {}),
+        ...(isChassis
+          ? { allowMissing: false, isSalvageable: false }
+          : {
+              ...(dto.allowMissing !== undefined ? { allowMissing: dto.allowMissing } : {}),
+              ...(dto.isSalvageable !== undefined ? { isSalvageable: dto.isSalvageable } : {}),
+            }),
+        ...(dto.bboxYmin !== undefined ? { bboxYmin: dto.bboxYmin } : {}),
+        ...(dto.bboxXmin !== undefined ? { bboxXmin: dto.bboxXmin } : {}),
+        ...(dto.bboxYmax !== undefined ? { bboxYmax: dto.bboxYmax } : {}),
+        ...(dto.bboxXmax !== undefined ? { bboxXmax: dto.bboxXmax } : {}),
       },
     });
   }
@@ -4112,7 +4189,17 @@ Sadece geçerli JSON döndür:
     if (unitIds.length === 0) {
       throw new BadRequestException('İade edilecek en az 1 ürün seçilmelidir');
     }
-    await this.requireStaffWithAnyPermission(dto.toUserId, ['warehouse.handover'], 'Depo Yöneticisi');
+    const targetUser = await this.prisma.user.findUnique({
+      where: { id: dto.toUserId },
+      include: { roles: { include: { role: true } } },
+    });
+    if (!targetUser || !targetUser.isActive) {
+      throw new BadRequestException('Depocu olarak seçilen kullanıcı bulunamadı veya pasif');
+    }
+    const targetPerms = new Set(targetUser.roles.flatMap((r) => r.role.permissions));
+    if (!targetPerms.has('warehouse.handover')) {
+      throw new BadRequestException('Gün sonu iade ürünleri yalnızca depo elemanlarına (depoculara) teslim edilebilir.');
+    }
 
     return this.prisma.$transaction(async (tx) => {
       const units = await tx.unit.findMany({

@@ -83,4 +83,13 @@ export const DEMO_ACCOUNTS: DemoAccount[] = [
     color: '#475569',
     icon: '🛠️',
   },
+  {
+    role: 'Mağaza Personeli',
+    badge: 'Mağaza',
+    name: 'Merve Mağaza',
+    email: 'magaza@techcity.local',
+    desc: 'Fiziksel mağaza stoğu, TechCity stok sorgulama, indirim talebi ve kasa satışı',
+    color: '#ea580c',
+    icon: '🏪',
+  },
 ];

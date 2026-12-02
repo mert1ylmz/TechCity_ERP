@@ -3,14 +3,25 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import { useUiFeedback } from '../context/UiFeedbackContext';
 
+type SchemaPartType = 'CHASSIS_ANGLE' | 'ACCESSORY_CONSUMABLE' | 'SPARE_PART';
+
 interface SchemaPart {
   id: string;
+  sequenceOrder?: number;
   partCode: string;
   partName: string;
+  partType?: SchemaPartType;
+  consumableSubType?: string | null;
+  allowMissing?: boolean;
   coordX: number | string;
   coordY: number | string;
   targetX?: number | string | null;
   targetY?: number | string | null;
+  bboxYmin?: number | null;
+  bboxXmin?: number | null;
+  bboxYmax?: number | null;
+  bboxXmax?: number | null;
+  aiConfidence?: number | string | null;
   isSalvageable: boolean;
   compatibleStock?: number;
   stocks: { id: string; warehouseLocation: string; quantityAvailable: number }[];
@@ -46,6 +57,16 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
   const [pendingTarget, setPendingTarget] = useState<{ x: number; y: number } | null>(null);
   const [pinCode, setPinCode] = useState('');
   const [pinName, setPinName] = useState('');
+  const [editingCellId, setEditingCellId] = useState<string | null>(null);
+  const [cellForm, setCellForm] = useState<{
+    partName: string;
+    partType: SchemaPartType;
+    allowMissing: boolean;
+    bboxYmin: number;
+    bboxXmin: number;
+    bboxYmax: number;
+    bboxXmax: number;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [generatingAi, setGeneratingAi] = useState(false);
   const [linkGroupId, setLinkGroupId] = useState('');
@@ -443,6 +464,68 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
           }}
         >
           <img src={schema.baseImageUrl} alt="Parça Şeması" draggable={false} style={{ width: '100%', display: 'block', pointerEvents: 'none' }} />
+          {canManage && schema.parts.some((pt) => pt.bboxYmin != null && pt.bboxXmin != null && pt.bboxYmax != null && pt.bboxXmax != null) && (
+            <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 3 }}>
+              {schema.parts.map((pt) => {
+                if (pt.bboxYmin == null || pt.bboxXmin == null || pt.bboxYmax == null || pt.bboxXmax == null) return null;
+                const isEditing = editingCellId === pt.id;
+                const pType = pt.partType ?? 'SPARE_PART';
+                const strokeColor =
+                  pType === 'CHASSIS_ANGLE' ? '#1d4ed8' : pType === 'ACCESSORY_CONSUMABLE' ? '#d97706' : '#15803d';
+                return (
+                  <button
+                    key={`bbox-${pt.id}`}
+                    type="button"
+                    title={`#${pt.partCode} ${pt.partName} (${pType})`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      setEditingCellId(pt.id);
+                      setSelectedIds([pt.id]);
+                      setCellForm({
+                        partName: pt.partName,
+                        partType: pType,
+                        allowMissing: pType === 'CHASSIS_ANGLE' ? false : pt.allowMissing !== false,
+                        bboxYmin: pt.bboxYmin ?? 0,
+                        bboxXmin: pt.bboxXmin ?? 0,
+                        bboxYmax: pt.bboxYmax ?? 1000,
+                        bboxXmax: pt.bboxXmax ?? 1000,
+                      });
+                    }}
+                    style={{
+                      position: 'absolute',
+                      top: `${pt.bboxYmin / 10}%`,
+                      left: `${pt.bboxXmin / 10}%`,
+                      width: `${Math.max(2, (pt.bboxXmax - pt.bboxXmin) / 10)}%`,
+                      height: `${Math.max(2, (pt.bboxYmax - pt.bboxYmin) / 10)}%`,
+                      border: `${isEditing ? '2.5px' : '1.5px'} dashed ${strokeColor}`,
+                      background: isEditing ? 'rgba(29, 78, 216, 0.14)' : 'rgba(255, 255, 255, 0.06)',
+                      borderRadius: 4,
+                      pointerEvents: 'auto',
+                      cursor: 'pointer',
+                      padding: 0,
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      justifyContent: 'flex-start',
+                    }}
+                  >
+                    <span
+                      style={{
+                        background: strokeColor,
+                        color: '#fff',
+                        fontSize: 10,
+                        fontWeight: 700,
+                        padding: '1px 5px',
+                        borderRadius: '3px 0 4px 0',
+                        lineHeight: 1.3,
+                      }}
+                    >
+                      #{pt.partCode}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
           {showPins && (
             <svg
               viewBox="0 0 100 100"
@@ -660,6 +743,146 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
         </div>
 
         <div>
+          {canManage && editingCellId && cellForm && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setBusy(true);
+                try {
+                  const isChassis = cellForm.partType === 'CHASSIS_ANGLE';
+                  await api(`/qc/schema-parts/${editingCellId}`, {
+                    method: 'PATCH',
+                    body: JSON.stringify({
+                      partName: cellForm.partName,
+                      partType: cellForm.partType,
+                      allowMissing: isChassis ? false : cellForm.allowMissing,
+                      bboxYmin: cellForm.bboxYmin,
+                      bboxXmin: cellForm.bboxXmin,
+                      bboxYmax: cellForm.bboxYmax,
+                      bboxXmax: cellForm.bboxXmax,
+                      coordX: Number((((cellForm.bboxXmin + cellForm.bboxXmax) / 2) / 10).toFixed(2)),
+                      coordY: Number((((cellForm.bboxYmin + cellForm.bboxYmax) / 2) / 10).toFixed(2)),
+                    }),
+                  });
+                  onNotice?.('✓ Hücre koordinatı ve parça tipi güncellendi.');
+                  setEditingCellId(null);
+                  setCellForm(null);
+                  qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
+                } catch (err) {
+                  onError?.((err as Error).message);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              style={{
+                marginBottom: 12,
+                padding: '10px 12px',
+                borderRadius: 8,
+                background: '#fff',
+                border: '1.5px solid var(--accent)',
+                display: 'grid',
+                gap: 8,
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <strong style={{ fontSize: 13 }}>Hücre Düzenleme (Virtual Slicing &amp; RBAC)</strong>
+                <button
+                  type="button"
+                  className="sm"
+                  onClick={() => {
+                    setEditingCellId(null);
+                    setCellForm(null);
+                  }}
+                >
+                  Kapat
+                </button>
+              </div>
+              <div className="row" style={{ gap: 8 }}>
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label>Parça Adı</label>
+                  <input
+                    required
+                    value={cellForm.partName}
+                    onChange={(e) => setCellForm({ ...cellForm, partName: e.target.value })}
+                  />
+                </div>
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label>Hücre Sınıflandırması</label>
+                  <select
+                    value={cellForm.partType}
+                    onChange={(e) => {
+                      const nextType = e.target.value as SchemaPartType;
+                      setCellForm({
+                        ...cellForm,
+                        partType: nextType,
+                        allowMissing: nextType === 'CHASSIS_ANGLE' ? false : cellForm.allowMissing,
+                      });
+                    }}
+                  >
+                    <option value="SPARE_PART">Yedek Parça (Sarf Stok)</option>
+                    <option value="ACCESSORY_CONSUMABLE">Aksesuar / Sarf Malzeme</option>
+                    <option value="CHASSIS_ANGLE">Dış Kasa Açısı (Yok Kapalı)</option>
+                  </select>
+                </div>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 6 }}>
+                <div>
+                  <label style={{ fontSize: 11 }}>Ymin (0-1000)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={965}
+                    value={cellForm.bboxYmin}
+                    onChange={(e) => setCellForm({ ...cellForm, bboxYmin: Number(e.target.value) })}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: 11 }}>Xmin (0-1000)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={965}
+                    value={cellForm.bboxXmin}
+                    onChange={(e) => setCellForm({ ...cellForm, bboxXmin: Number(e.target.value) })}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: 11 }}>Ymax (0-1000)</label>
+                  <input
+                    type="number"
+                    min={35}
+                    max={1000}
+                    value={cellForm.bboxYmax}
+                    onChange={(e) => setCellForm({ ...cellForm, bboxYmax: Number(e.target.value) })}
+                  />
+                </div>
+                <div>
+                  <label style={{ fontSize: 11 }}>Xmax (0-1000)</label>
+                  <input
+                    type="number"
+                    min={35}
+                    max={1000}
+                    value={cellForm.bboxXmax}
+                    onChange={(e) => setCellForm({ ...cellForm, bboxXmax: Number(e.target.value) })}
+                  />
+                </div>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <label className="check-inline" style={{ fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    disabled={cellForm.partType === 'CHASSIS_ANGLE'}
+                    checked={cellForm.partType === 'CHASSIS_ANGLE' ? false : cellForm.allowMissing}
+                    onChange={(e) => setCellForm({ ...cellForm, allowMissing: e.target.checked })}
+                  />
+                  <span>KK personeli &quot;Kutudan Çıkmadı (Yok)&quot; seçebilsin</span>
+                </label>
+                <button type="submit" className="sm primary" disabled={busy}>
+                  Hücreyi Kaydet
+                </button>
+              </div>
+            </form>
+          )}
           {pendingTarget && canManage && (
             <div style={{ marginBottom: 8, padding: '6px 10px', borderRadius: 6, background: '#fff7ed', border: '1px solid #fdba74', fontSize: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span>📍 1. nokta (parça üzeri) işaretlendi. Şimdi numaranın duracağı yere tıklayın.</span>

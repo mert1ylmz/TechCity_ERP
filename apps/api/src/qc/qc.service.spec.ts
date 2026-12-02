@@ -874,6 +874,7 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
         id: 'ret-1',
         transferNo: 'IADE-20261202-0001',
         status: 'PENDING_ACCEPTANCE',
+        handedOverToId: whManager.id,
         items: [{ unitId: 'u-1' }, { unitId: 'u-2' }],
       });
       tx.qcTransfer.update.mockResolvedValue({ id: 'ret-1', status: 'ACCEPTED' });
@@ -917,6 +918,22 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
       await expect(svc.acceptReturnToWarehouse(whManager, ctx, 'tr-1')).rejects.toThrow(BadRequestException);
     });
 
+    it('acceptReturnToWarehouse: fişteki alıcı depocu dışındaki kullanıcının (ör. KK yöneticisi) onayını reddeder', async () => {
+      const { prisma, tx, audit } = makePrismaMock();
+      tx.qcTransfer.findUnique.mockResolvedValue({
+        id: 'ret-1',
+        transferNo: 'IADE-20261202-0001',
+        status: 'PENDING_ACCEPTANCE',
+        handedOverToId: whManager.id,
+        items: [{ unitId: 'u-1' }],
+      });
+
+      const svc = new QcService(prisma, audit as any);
+      await expect(svc.acceptReturnToWarehouse(qcManager, ctx, 'ret-1')).rejects.toThrow(
+        'Bu iade fişini yalnızca teslim alacak depocu onaylayabilir.',
+      );
+    });
+
     it('acceptTransfer: IADE- gün sonu iade fişini KK teslim alma akışında reddeder', async () => {
       const { prisma, tx, audit } = makePrismaMock();
       tx.qcTransfer.findUnique.mockResolvedValue({
@@ -951,6 +968,21 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
       await expect(
         svc.createReturnToWarehouse(qcStaff, ctx, { toUserId: whManager.id, unitIds: ['u-1'] }),
       ).rejects.toThrow(BadRequestException);
+    });
+
+    it('createReturnToWarehouse: depo yetkisi (warehouse.handover) olmayan kullanıcıya iade fişi açılmasını reddeder', async () => {
+      const { prisma, audit } = makePrismaMock();
+      prisma.user.findUnique.mockResolvedValue({
+        id: qcManager.id,
+        fullName: qcManager.fullName,
+        isActive: true,
+        roles: [{ role: { permissions: ['qc.read', 'qc.write', 'qc.manage', 'user.manage'] } }],
+      });
+
+      const svc = new QcService(prisma, audit as any);
+      await expect(
+        svc.createReturnToWarehouse(qcStaff, ctx, { toUserId: qcManager.id, unitIds: ['u-1'] }),
+      ).rejects.toThrow('Gün sonu iade ürünleri yalnızca depo elemanlarına (depoculara) teslim edilebilir.');
     });
   });
 });

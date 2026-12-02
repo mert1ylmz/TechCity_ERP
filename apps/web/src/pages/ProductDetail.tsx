@@ -1,4 +1,4 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, ApiError } from '../api';
@@ -11,6 +11,7 @@ import { DescriptionEditor, RichDescription } from '../components/RichDescriptio
 import { SearchableCategorySelect } from '../components/SearchableCategorySelect';
 import { SendToMarketplaceModal } from '../components/SendToMarketplaceModal';
 import { UniversalScanModal } from '../components/UniversalScanModal';
+import { useTabItem } from '../context/TabContext';
 import { useUiFeedback } from '../context/UiFeedbackContext';
 import { BARCODE_TYPE_TR, Product, SERIAL_TR, STATUS_TR, SUPPLIER_CHANNEL_TR, Variant } from '../types';
 
@@ -50,6 +51,7 @@ export function ProductDetail({ me }: { me: Me }) {
   const nav = useNavigate();
   const qc = useQueryClient();
   const { confirm, prompt } = useUiFeedback();
+  const { setTitle, setDirty } = useTabItem();
   const [error, setError] = useState<{ message: string; problems?: string[] } | null>(null);
   const [warning, setWarning] = useState('');
   const [success, setSuccess] = useState('');
@@ -108,6 +110,20 @@ export function ProductDetail({ me }: { me: Me }) {
 
   const key = ['product', id];
   const q = useQuery({ queryKey: key, queryFn: () => api<Product>(`/catalog/products/${id}`) });
+
+  useEffect(() => {
+    const p = q.data;
+    if (!p) return;
+    const primaryBarcode = p.variants?.[0]?.barcodes?.find((b) => b.isPrimary)?.code ?? p.variants?.[0]?.barcodes?.[0]?.code;
+    const sku = p.variants?.[0]?.sku;
+    const label = primaryBarcode || sku || p.name.slice(0, 24);
+    setTitle(`Ürün · ${label}`);
+  }, [q.data, setTitle]);
+
+  useEffect(() => {
+    setDirty(modal !== null);
+    return () => setDirty(false);
+  }, [modal, setDirty]);
   const brands = useQuery({ queryKey: ['brands'], queryFn: () => api<{ id: string; name: string }[]>('/catalog/brands') });
   const cats = useQuery({ queryKey: ['cats'], queryFn: () => api<{ id: string; name: string; parentId?: string | null }[]>('/catalog/categories') });
   const existingGroupsQ = useQuery({

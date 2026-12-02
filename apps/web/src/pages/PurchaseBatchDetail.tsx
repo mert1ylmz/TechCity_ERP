@@ -1,4 +1,4 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, apiForm, ApiError, tokens } from '../api';
@@ -6,6 +6,7 @@ import type { Me } from '../App';
 import { AmazonReconciliationPanel } from '../components/AmazonReconciliationPanel';
 import { CategoryPath } from '../components/CategoryPath';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
+import { useTabItem } from '../context/TabContext';
 import { useUiFeedback } from '../context/UiFeedbackContext';
 import { BARCODE_TYPE_TR, BATCH_ITEM_RESOLUTION_TR, BATCH_STAGE_TR, DOCUMENT_TYPE_TR, PersonRef, STATUS_TR, TRIP_STATUS_TR, UNIT_RECEIPT_KIND_TR, UNIT_STATUS_TR } from '../types';
 
@@ -388,6 +389,13 @@ export function PurchaseBatchDetail({ me }: { me: Me }) {
       return hasLivePreAccept ? 4000 : false;
     },
   });
+
+  const { setTitle } = useTabItem();
+  useEffect(() => {
+    if (q.data?.referenceNo) {
+      setTitle(`Parti · ${q.data.referenceNo}`);
+    }
+  }, [q.data?.referenceNo, setTitle]);
 
   const allStaffQ = useQuery({
     queryKey: ['staff-all'],

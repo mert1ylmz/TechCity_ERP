@@ -256,7 +256,18 @@ export function checkUnitWarrantyRequired(unit?: WarrantyCheckUnit | null): bool
   return CLIENT_WARRANTY_PATTERNS.some((rx) => rx.test(hay));
 }
 
-export type PartIssueStatus = 'SCRATCH' | 'DAMAGED' | 'MISSING';
+export type PartIssueStatus = 'SCRATCH' | 'CRACKED' | 'DAMAGED' | 'MISSING';
+
+export type SchemaPartType = 'CHASSIS_ANGLE' | 'ACCESSORY_CONSUMABLE' | 'SPARE_PART';
+
+export type CellCondition = 'INTACT' | 'SCRATCH' | 'CRACKED' | 'DAMAGED';
+
+export interface CellDecision {
+  partId: string;
+  presence: 'PRESENT' | 'MISSING';
+  condition: CellCondition | null;
+  decidedAt: number;
+}
 
 export interface QcDecisionTree {
   contentsComplete: boolean;
@@ -302,7 +313,7 @@ export function computeGradeFromSteps(
 ): { syncedTree: QcDecisionTree; grade: string } {
   const vals = Object.values(nextStatuses);
   const hasScratch = vals.includes('SCRATCH');
-  const hasDamaged = vals.includes('DAMAGED');
+  const hasDamaged = vals.includes('DAMAGED') || vals.includes('CRACKED');
   const hasMissing = vals.includes('MISSING');
   const syncedTree: QcDecisionTree = {
     ...nextTree,

@@ -121,10 +121,15 @@ export class TrendyolAdapter
     const rawList = Array.isArray(res.data?.content) ? res.data.content : [];
     const products: RemoteStoreProduct[] = rawList.map((entry) => {
       const item = (entry ?? {}) as Record<string, unknown>;
+      const str = (v: unknown): string | undefined => {
+        if (typeof v === 'string' && v.trim()) return v.trim();
+        if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+        return undefined;
+      };
       return {
         externalProductId: item.productContentId != null ? String(item.productContentId) : item.id != null ? String(item.id) : undefined,
-        stockCode: typeof item.stockCode === 'string' ? item.stockCode : undefined,
-        barcode: typeof item.barcode === 'string' ? item.barcode : undefined,
+        stockCode: str(item.stockCode) ?? str(item.productMainId),
+        barcode: str(item.barcode),
         title: typeof item.title === 'string' ? item.title : '(İsimsiz Ürün)',
         salePrice: typeof item.salePrice === 'number' ? item.salePrice : Number(item.salePrice) || undefined,
         listPrice: typeof item.listPrice === 'number' ? item.listPrice : Number(item.listPrice) || undefined,

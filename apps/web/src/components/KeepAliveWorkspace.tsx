@@ -22,6 +22,7 @@ const QualityControl = React.lazy(() => import('../pages/QualityControl').then((
 const ServiceTickets = React.lazy(() => import('../pages/ServiceTickets').then((m) => ({ default: m.ServiceTickets })));
 const Units = React.lazy(() => import('../pages/Units').then((m) => ({ default: m.Units })));
 const Warehouses = React.lazy(() => import('../pages/Warehouses').then((m) => ({ default: m.Warehouses })));
+const PhysicalStore = React.lazy(() => import('../pages/PhysicalStore').then((m) => ({ default: m.PhysicalStore })));
 const MarketplacePanel = React.lazy(() => import('../pages/MarketplacePanel').then((m) => ({ default: m.MarketplacePanel })));
 
 interface KeepAliveWorkspaceProps {
@@ -64,6 +65,8 @@ function renderComponentByPattern(pattern: string, isActive: boolean, me: Me) {
       return <ServiceTickets />;
     case '/depolar':
       return <Warehouses me={me} />;
+    case '/fiziksel-magaza':
+      return <PhysicalStore me={me} />;
     case '/pazaryeri':
       return <MarketplacePanel me={me} />;
     case '/yonetim':
@@ -78,10 +81,11 @@ interface TabPanelItemProps {
   isActive: boolean;
   me: Me;
   setTabTitle: (tabId: string, title: string) => void;
+  setTabDirty: (tabId: string, dirty: boolean) => void;
 }
 
 const TabPanelItem = React.memo(
-  function TabPanelItem({ tab, isActive, me, setTabTitle }: TabPanelItemProps) {
+  function TabPanelItem({ tab, isActive, me, setTabTitle, setTabDirty }: TabPanelItemProps) {
     // Lazy mount: Sekme ilk kez aktif olana kadar gereksiz yükleme/render yapmaz
     const [hasBeenActive, setHasBeenActive] = React.useState(isActive);
 
@@ -133,8 +137,9 @@ const TabPanelItem = React.memo(
         isActive,
         path: tab.path,
         setTitle: (title: string) => setTabTitle(tab.id, title),
+        setDirty: (dirty: boolean) => setTabDirty(tab.id, dirty),
       }),
-      [tab.id, isActive, tab.path, setTabTitle],
+      [tab.id, isActive, tab.path, setTabTitle, setTabDirty],
     );
 
     if (!hasBeenActive) {
@@ -182,7 +187,7 @@ const TabPanelItem = React.memo(
 );
 
 export function KeepAliveWorkspace({ me }: KeepAliveWorkspaceProps) {
-  const { tabs, activeTabId, setTabTitle } = useTabs();
+  const { tabs, activeTabId, setTabTitle, setTabDirty } = useTabs();
 
   return (
     <div className="keep-alive-workspace" style={{ position: 'relative', width: '100%', minHeight: 'calc(100vh - 100px)' }}>
@@ -193,6 +198,7 @@ export function KeepAliveWorkspace({ me }: KeepAliveWorkspaceProps) {
           isActive={tab.id === activeTabId}
           me={me}
           setTabTitle={setTabTitle}
+          setTabDirty={setTabDirty}
         />
       ))}
     </div>

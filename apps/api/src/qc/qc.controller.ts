@@ -217,13 +217,13 @@ export class QcController {
     return this.svc.createProductSchema(body);
   }
 
-  @RequirePermissions('qc.read')
+  @RequirePermissions('qc.manage')
   @Post('schemas/generate-ai')
   generateAiProductSchema(@Body() body: { productId: string; forceNewVersion?: boolean }) {
     return this.svc.generateAiProductSchema(body.productId, body.forceNewVersion);
   }
 
-  @RequirePermissions('qc.read')
+  @RequirePermissions('qc.manage')
   @Post('schemas/upload')
   uploadAndAnalyzeProductSchema(
     @Body() body: { productId: string; imageBase64: string; mimeType?: string },
@@ -243,7 +243,7 @@ export class QcController {
     return this.svc.deleteProductSchema(schemaId);
   }
 
-  @RequirePermissions('qc.read')
+  @RequirePermissions('qc.manage')
   @Post('schemas/:schemaId/parts')
   addSchemaPart(
     @Param('schemaId', ParseUUIDPipe) schemaId: string,
@@ -257,16 +257,40 @@ export class QcController {
       targetY?: number | null;
       isSalvageable?: boolean;
       parentPartId?: string | null;
+      sequenceOrder?: number;
+      partType?: string;
+      consumableSubType?: string | null;
+      allowMissing?: boolean;
+      bboxYmin?: number | null;
+      bboxXmin?: number | null;
+      bboxYmax?: number | null;
+      bboxXmax?: number | null;
     },
   ) {
     return this.svc.addSchemaPart(schemaId, body);
   }
 
-  @RequirePermissions('qc.read')
+  @RequirePermissions('qc.manage')
   @Patch('schema-parts/:partId')
   updateSchemaPart(
     @Param('partId', ParseUUIDPipe) partId: string,
-    @Body() body: { partName?: string; coordX?: number; coordY?: number; targetX?: number | null; targetY?: number | null; isSalvageable?: boolean },
+    @Body()
+    body: {
+      partName?: string;
+      coordX?: number;
+      coordY?: number;
+      targetX?: number | null;
+      targetY?: number | null;
+      isSalvageable?: boolean;
+      sequenceOrder?: number;
+      partType?: string;
+      consumableSubType?: string | null;
+      allowMissing?: boolean;
+      bboxYmin?: number | null;
+      bboxXmin?: number | null;
+      bboxYmax?: number | null;
+      bboxXmax?: number | null;
+    },
   ) {
     return this.svc.updateSchemaPart(partId, body);
   }

@@ -38,6 +38,9 @@ interface ActiveInspectionPanelProps {
   onSelectBoxStatus: (status: 'INTACT' | 'DAMAGED') => void;
   schemaPartStatuses: Record<string, PartIssueStatus>;
   onPartStatusesChange: (statuses: Record<string, PartIssueStatus>) => void;
+  onMissingPartIdsChange: (missingIds: string[]) => void;
+  schemaProgress: { completed: number; total: number; allDone: boolean };
+  onSchemaProgressChange: (info: { completed: number; total: number; allDone: boolean }) => void;
   scratchLevel: 'LIGHT' | 'DEEP';
   onScratchLevelChange: (level: 'LIGHT' | 'DEEP') => void;
   qcTree: QcDecisionTree;
@@ -69,6 +72,9 @@ export function ActiveInspectionPanel({
   onSelectBoxStatus,
   schemaPartStatuses,
   onPartStatusesChange,
+  onMissingPartIdsChange,
+  schemaProgress,
+  onSchemaProgressChange,
   scratchLevel,
   onScratchLevelChange,
   qcTree,
@@ -90,11 +96,12 @@ export function ActiveInspectionPanel({
   const prodId = unit.variant?.product?.id ?? null;
   const statusVals = Object.values(schemaPartStatuses);
   const scratchCount = statusVals.filter((v) => v === 'SCRATCH').length;
-  const damagedCount = statusVals.filter((v) => v === 'DAMAGED').length;
+  const damagedCount = statusVals.filter((v) => v === 'DAMAGED' || v === 'CRACKED').length;
   const missingCount = statusVals.filter((v) => v === 'MISSING').length;
   const markedCount = statusVals.length;
   const wordCount = countQcWords(notes);
   const warrantyReq = checkUnitWarrantyRequired(unit);
+  const cellsRemaining = Math.max(0, schemaProgress.total - schemaProgress.completed);
 
   return (
     <form className="card flush card-active-inspection" onSubmit={onSubmit}>
@@ -254,7 +261,7 @@ export function ActiveInspectionPanel({
             {qcStep === 2 && (
               <div className="step-body">
                 <div className="muted" style={{ fontSize: 12.5 }}>
-                  Sağdaki parça listesinden sorunlu parçaları <strong>Çizik</strong>, <strong>Kırık</strong> veya <strong>Yok</strong> olarak işaretleyin. Küçük detaylar için 4x Büyüteç kullanabilirsiniz.
+                  Her hücreyi fiziksel ürünle karşılaştırarak <strong>Varlık (1/2)</strong> ve <strong>Fiziksel Durum (Q/W/E/R)</strong> kararını işaretleyin. Tüm hücreler tamamlanmadan sonraki adıma geçilemez.
                 </div>
 
                 {prodId && (
@@ -266,6 +273,8 @@ export function ActiveInspectionPanel({
                     onNotice={onNotice}
                     onError={onError}
                     onPartStatusesChange={onPartStatusesChange}
+                    onMissingPartIdsChange={onMissingPartIdsChange}
+                    onProgressChange={onSchemaProgressChange}
                   />
                 )}
 
@@ -341,8 +350,20 @@ export function ActiveInspectionPanel({
                   </div>
                 )}
 
-                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                  <button type="button" className="btn primary" onClick={() => setQcStep(3)}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  {!schemaProgress.allDone ? (
+                    <span className="muted" style={{ fontSize: 12.5 }}>
+                      Fonksiyon testine geçmek için kalan <strong>{cellsRemaining}</strong> hücreyi incelemelisiniz.
+                    </span>
+                  ) : (
+                    <span />
+                  )}
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={!schemaProgress.allDone}
+                    onClick={() => setQcStep(3)}
+                  >
                     Fonksiyon Testine Geç
                   </button>
                 </div>
@@ -495,7 +516,8 @@ export function ActiveInspectionPanel({
           <button
             type="submit"
             className="btn primary"
-            disabled={busy || wordCount > QC_NOTE_MAX_WORDS || !notes.trim()}
+            disabled={busy || !schemaProgress.allDone || wordCount > QC_NOTE_MAX_WORDS || !notes.trim()}
+            title={!schemaProgress.allDone ? `Önce kalan ${cellsRemaining} hücre kontrolünü tamamlayın` : undefined}
           >
             <IconCheck size={16} />
             <span>{busy ? 'Kaydediliyor…' : `QC Tamamla ve Derece ${grade} Etiketi Bas`}</span>

@@ -28,6 +28,11 @@ export const PERMISSIONS = {
   MARKETPLACE_MANAGE: 'marketplace.manage',
   MARKETPLACE_FULFILL: 'marketplace.fulfill',
   MARKETPLACE_RETURNS_DECIDE: 'marketplace.returns_decide',
+  STORE_READ: 'store.read',
+  STORE_MANAGE: 'store.manage',
+  STORE_SELL: 'store.sell',
+  STORE_DISCOUNT_REQUEST: 'store.discount_request',
+  STORE_DISCOUNT_APPROVE: 'store.discount_approve',
 } as const;
 
 export type Permission = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];
@@ -60,11 +65,16 @@ export const PERMISSION_META: Record<Permission, { group: string; label: string 
   'marketplace.manage': { group: 'Pazaryeri', label: 'Pazaryeri hesap, bağlantı testi, kill-switch ve DLQ replay yönetimi' },
   'marketplace.fulfill': { group: 'Pazaryeri', label: 'Pazaryeri sipariş toplama, kargo etiketi ve fatura gönderimi' },
   'marketplace.returns_decide': { group: 'Pazaryeri', label: 'Pazaryeri iade ve hak talebi onay/red kararı' },
+  'store.read': { group: 'Fiziksel Mağaza', label: 'Fiziksel mağaza stoğu, satış geçmişi ve merkez depo stoklarını görüntüleme' },
+  'store.manage': { group: 'Fiziksel Mağaza', label: 'Mağaza/raf tanımlama, sevkiyat başlatma/teslim alma ve raf transferi' },
+  'store.sell': { group: 'Fiziksel Mağaza', label: 'Fiziksel mağaza kasasından onaylı fiyattan satış yapma' },
+  'store.discount_request': { group: 'Fiziksel Mağaza', label: 'Fiziksel mağazada indirim talebi oluşturma' },
+  'store.discount_approve': { group: 'Fiziksel Mağaza', label: 'Fiziksel mağaza ürün fiyatı belirleme ve indirim taleplerini onaylama' },
 };
 
 export const DEFAULT_ROLES: Record<string, Permission[]> = {
   Yönetici: ALL_PERMISSIONS,
-  'Finans/Ticari': ['catalog.read', 'audit.read'],
+  'Finans/Ticari': ['catalog.read', 'audit.read', 'store.read', 'store.discount_approve'],
   'Satın Alma': [
     'catalog.read',
     'catalog.write',
@@ -73,6 +83,8 @@ export const DEFAULT_ROLES: Record<string, Permission[]> = {
     'finance.view_cost',
     'document.read',
     'document.write',
+    'store.read',
+    'store.discount_approve',
   ],
   'Katalog Sorumlusu': ['catalog.read', 'catalog.write', 'catalog.activate', 'receiving.read', 'document.read', 'marketplace.read'],
   'Ön Kabul Görevlisi': ['receiving.read', 'preaccept.write', 'document.read', 'document.write'],
@@ -93,6 +105,8 @@ export const DEFAULT_ROLES: Record<string, Permission[]> = {
     'document.write',
     'marketplace.read',
     'marketplace.fulfill',
+    'store.read',
+    'store.manage',
   ],
   'Depo Elemanı': ['catalog.read', 'receiving.read', 'goods_receipt.write', 'qc.read', 'document.read'],
   Depo: [
@@ -117,5 +131,7 @@ export const DEFAULT_ROLES: Record<string, Permission[]> = {
   'KK Elemanı': ['catalog.read', 'receiving.read', 'qc.read', 'qc.write', 'service.read'],
   'Kalite Kontrol': ['catalog.read', 'receiving.read', 'qc.read', 'qc.write', 'service.read'],
   'Teknik Servis': ['catalog.read', 'receiving.read', 'qc.read', 'service.read', 'service.write'],
+  'Mağaza Personeli': ['store.read', 'store.sell', 'store.discount_request'],
+  'Mağaza Sorumlusu': ['store.read', 'store.sell', 'store.discount_request'],
   Denetçi: ['catalog.read', 'receiving.read', 'qc.read', 'service.read', 'audit.read', 'document.read'],
 };

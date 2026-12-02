@@ -463,6 +463,8 @@ export function QualityControl({ me }: { me: Me }) {
           note: string | null;
           createdAt: string;
           acceptedAt: string | null;
+          fromUserId?: string;
+          toUserId?: string;
           fromName: string;
           toName: string;
           items: { unitId: string; erpSerial: string; productName: string; locationCode: string | null }[];
@@ -3256,7 +3258,7 @@ export function QualityControl({ me }: { me: Me }) {
                               </span>
                             </td>
                             <td>
-                              {r.status === 'PENDING_ACCEPTANCE' && canHandover ? (
+                              {r.status === 'PENDING_ACCEPTANCE' && canHandover && r.toUserId === me.id ? (
                                 <form
                                   onSubmit={async (e) => {
                                     e.preventDefault();

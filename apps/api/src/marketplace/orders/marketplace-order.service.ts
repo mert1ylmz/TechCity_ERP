@@ -39,7 +39,14 @@ export class MarketplaceOrderService {
         items: {
           include: {
             listing: { select: { id: true, allowedGrades: true, equivalenceGroupId: true } },
-            variant: { select: { id: true, sku: true, name: true } },
+            variant: {
+              select: {
+                id: true,
+                sku: true,
+                name: true,
+                product: { select: { id: true, name: true, imageUrl: true } },
+              },
+            },
             allocations: {
               where: { releasedAt: null },
               include: {

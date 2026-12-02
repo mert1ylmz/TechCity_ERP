@@ -205,6 +205,7 @@ export function MyTasks({ me: propMe }: { me?: Me }) {
   const [typeFilter, setTypeFilter] = useState<string>('');
   const [search, setSearch] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'NEEDS_ACTION' | 'IN_PROGRESS' | 'REJECTION_PENDING'>('ALL');
+  const [quickBucket, setQuickBucket] = useState<'ALL' | 'URGENT' | 'MINE' | 'RECEIPT' | 'QC'>('ALL');
   const [sortBy, setSortBy] = useState<'NEWEST' | 'OLDEST' | 'TITLE'>('NEWEST');
 
   // Personel listesi (yalnızca yöneticiler için)
@@ -373,8 +374,34 @@ export function MyTasks({ me: propMe }: { me?: Me }) {
   };
 
   const rawTasks = q.data ?? [];
+  const nowMs = Date.now();
+  const isUrgentTask = (t: TaskItem) =>
+    t.type === 'QC_REQUEST_ALERT' ||
+    Boolean(t.metadata?.rejectionPendingApproval) ||
+    (t.since ? nowMs - new Date(t.since).getTime() > 24 * 60 * 60 * 1000 : false);
+  const isMineTask = (t: TaskItem) =>
+    Boolean(
+      currentMe?.id &&
+        (t.assignee?.id === currentMe.id || t.assignees?.some((a) => a.id === currentMe.id)),
+    );
+  const isReceiptTask = (t: TaskItem) =>
+    t.type === 'PRE_ACCEPT_TRIP' || t.type === 'GOODS_RECEIPT' || t.type === 'PUTAWAY';
+  const isQcTask = (t: TaskItem) =>
+    t.type === 'QC_TRANSFER' || t.type === 'QC_RELEASE' || t.type === 'QC_INSPECT' || t.type === 'QC_REQUEST';
+
+  const summaryCounts = {
+    urgent: rawTasks.filter(isUrgentTask).length,
+    mine: rawTasks.filter(isMineTask).length,
+    receipt: rawTasks.filter(isReceiptTask).length,
+    qc: rawTasks.filter(isQcTask).length,
+  };
+
   const tasks = rawTasks
     .filter((t) => {
+      if (quickBucket === 'URGENT' && !isUrgentTask(t)) return false;
+      if (quickBucket === 'MINE' && !isMineTask(t)) return false;
+      if (quickBucket === 'RECEIPT' && !isReceiptTask(t)) return false;
+      if (quickBucket === 'QC' && !isQcTask(t)) return false;
       if (typeFilter && t.type !== typeFilter) return false;
       const rejectionPending = Boolean(t.metadata?.rejectionPendingApproval);
       const needsAccept =
@@ -429,6 +456,50 @@ export function MyTasks({ me: propMe }: { me?: Me }) {
         canWithdraw={Boolean(currentMe?.permissions?.includes('catalog.write') || currentMe?.permissions?.includes('user.manage'))}
         onChanged={() => qc.invalidateQueries({ queryKey: ['urgent-clearance-alerts'] })}
       />
+
+      {/* Öncelik & Durum Özet Çubuğu */}
+      <div className="stats-grid" role="region" aria-label="Görev Öncelik Özeti">
+        <button
+          type="button"
+          className={`stat-box clickable ${quickBucket === 'URGENT' ? 'active' : ''}`}
+          aria-pressed={quickBucket === 'URGENT'}
+          onClick={() => setQuickBucket((b) => (b === 'URGENT' ? 'ALL' : 'URGENT'))}
+        >
+          <div className="stat-label">Acil / Geciken</div>
+          <div className="stat-value" style={{ color: summaryCounts.urgent > 0 ? 'var(--danger)' : 'var(--text)' }}>
+            {summaryCounts.urgent}
+          </div>
+        </button>
+        <button
+          type="button"
+          className={`stat-box clickable ${quickBucket === 'MINE' ? 'active' : ''}`}
+          aria-pressed={quickBucket === 'MINE'}
+          onClick={() => setQuickBucket((b) => (b === 'MINE' ? 'ALL' : 'MINE'))}
+        >
+          <div className="stat-label">Bana Atanan</div>
+          <div className="stat-value" style={{ color: 'var(--accent)' }}>
+            {summaryCounts.mine}
+          </div>
+        </button>
+        <button
+          type="button"
+          className={`stat-box clickable ${quickBucket === 'RECEIPT' ? 'active' : ''}`}
+          aria-pressed={quickBucket === 'RECEIPT'}
+          onClick={() => setQuickBucket((b) => (b === 'RECEIPT' ? 'ALL' : 'RECEIPT'))}
+        >
+          <div className="stat-label">Bekleyen Kabul</div>
+          <div className="stat-value">{summaryCounts.receipt}</div>
+        </button>
+        <button
+          type="button"
+          className={`stat-box clickable ${quickBucket === 'QC' ? 'active' : ''}`}
+          aria-pressed={quickBucket === 'QC'}
+          onClick={() => setQuickBucket((b) => (b === 'QC' ? 'ALL' : 'QC'))}
+        >
+          <div className="stat-label">Bekleyen KK</div>
+          <div className="stat-value">{summaryCounts.qc}</div>
+        </button>
+      </div>
 
       {/* Yönetici Filtre ve Ekip Kontrol Paneli */}
       {isManager && (

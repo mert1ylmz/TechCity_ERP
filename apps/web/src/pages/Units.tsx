@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../api';
+import { BulkActionBar } from '../components/BulkActionBar';
 import { CategoryPath } from '../components/CategoryPath';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { QcCardModal } from '../components/QcCardModal';
@@ -160,14 +161,15 @@ export function Units() {
               <th style={{ width: 36 }}>
                 <input
                   type="checkbox"
+                  aria-label="Tüm cihazları seç"
                   checked={items.length > 0 && selected.length === items.length}
                   onChange={toggleAll}
                 />
               </th>
               <th>ERP Seri No</th>
               <th>Ürün Adı</th>
-              <th>SKU</th>
-              <th>Barkod</th>
+              <th className="col-hide-tablet">SKU</th>
+              <th className="col-hide-tablet">Barkod</th>
               <th>Lokasyon</th>
               <th>Durum</th>
               <th>Etiket</th>
@@ -177,13 +179,21 @@ export function Units() {
             {items.map((u) => (
               <tr key={u.id}>
                 <td>
-                  <input type="checkbox" checked={selected.includes(u.id)} onChange={() => toggle(u.id)} />
+                  <input
+                    type="checkbox"
+                    aria-label={`Cihazı seç: ${u.erpSerial.trim()}`}
+                    checked={selected.includes(u.id)}
+                    onChange={() => toggle(u.id)}
+                  />
                 </td>
                 <td>
                   <span className="code-pill">{u.erpSerial.trim()}</span>
                 </td>
                 <td>
                   <Link to={`/urunler/${u.variant.product.id}`}>{u.variant.product.name}</Link>
+                  <div className="mobile-row-meta">
+                    SKU: {u.variant.sku} · Barkod: {u.originalBarcodeCode ?? u.barcodeCode ?? u.variant.barcodes[0]?.code ?? '—'}
+                  </div>
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 3, alignItems: 'center' }}>
                     {u.altCode && (
                       <Link
@@ -204,10 +214,10 @@ export function Units() {
                     <CategoryPath categoryPath={u.categoryPath} style={{ marginTop: 2 }} />
                   )}
                 </td>
-                <td>
+                <td className="col-hide-tablet">
                   <span className="code-pill">{u.variant.sku}</span>
                 </td>
-                <td>
+                <td className="col-hide-tablet">
                   <span className="code-pill">{u.originalBarcodeCode ?? u.barcodeCode ?? u.variant.barcodes[0]?.code ?? '—'}</span>
                 </td>
                 <td>
@@ -286,6 +296,12 @@ export function Units() {
           </div>
         )}
       </div>
+
+      <BulkActionBar selectedCount={selected.length} entityLabel="cihaz" onClear={() => setSelected([])}>
+        <button type="button" className="sm primary" onClick={handlePrintSelected}>
+          🏷️ Seçilenlere Etiket Yazdır ({selected.length})
+        </button>
+      </BulkActionBar>
 
       {printLabels && <LabelPrintModal labels={printLabels} onClose={() => setPrintLabels(null)} />}
       {selectedCardSerial && (

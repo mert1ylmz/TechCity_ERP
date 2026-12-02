@@ -3,8 +3,10 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, tokens } from '../api';
 import type { Me } from '../App';
+import { BulkActionBar } from '../components/BulkActionBar';
 import { buildCategorySelectOptions, CategoryPath } from '../components/CategoryPath';
 import { ImageLightbox } from '../components/ImageLightbox';
+import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { SearchableCategorySelect } from '../components/SearchableCategorySelect';
 import { UniversalScanModal } from '../components/UniversalScanModal';
 import { useUiFeedback } from '../context/UiFeedbackContext';
@@ -26,6 +28,8 @@ export function ProductList({ me }: { me: Me }) {
   const [groupByEquivalence, setGroupByEquivalence] = useState(false);
   const [scanAltCode, setScanAltCode] = useState<string | null>(null);
   const [previewImage, setPreviewImage] = useState<{ src: string; alt?: string } | null>(null);
+  const [selectedProductIds, setSelectedProductIds] = useState<string[]>([]);
+  const [bulkPrintLabels, setBulkPrintLabels] = useState<PrintableLabel[] | null>(null);
   const [purgeMsg, setPurgeMsg] = useState('');
   const [hbMsg, setHbMsg] = useState('');
   const [exportingExcel, setExportingExcel] = useState(false);
@@ -677,15 +681,27 @@ export function ProductList({ me }: { me: Me }) {
       {scanAltCode !== null && <UniversalScanModal initialCode={scanAltCode} onClose={() => setScanAltCode(null)} />}
 
       <div className="card flush">
+        <div className="table-scroll">
         <table>
           <thead>
             <tr>
+              <th style={{ width: 36 }}>
+                <input
+                  type="checkbox"
+                  aria-label="Sayfadaki tüm ürünleri seç"
+                  checked={(q.data?.items?.length ?? 0) > 0 && selectedProductIds.length === (q.data?.items?.length ?? 0)}
+                  onChange={() => {
+                    const allIds = (q.data?.items ?? []).map((x) => x.id);
+                    setSelectedProductIds((prev) => (prev.length === allIds.length ? [] : allIds));
+                  }}
+                />
+              </th>
               <th>Ürün Adı &amp; Kategori</th>
               <th>Barkod / Mağaza Kodu</th>
-              <th>Marka / Model</th>
-              <th>Varyant</th>
+              <th className="col-hide-tablet">Marka / Model</th>
+              <th className="col-hide-tablet">Varyant</th>
               <th>Stok Durumu</th>
-              <th>Seri Takip</th>
+              <th className="col-hide-tablet">Seri Takip</th>
               <th>Durum</th>
             </tr>
           </thead>
@@ -722,6 +738,18 @@ export function ProductList({ me }: { me: Me }) {
                 return (
                   <tr key={p.id}>
                     <td>
+                      <input
+                        type="checkbox"
+                        aria-label={`Ürünü seç: ${p.name}`}
+                        checked={selectedProductIds.includes(p.id)}
+                        onChange={() =>
+                          setSelectedProductIds((prev) =>
+                            prev.includes(p.id) ? prev.filter((x) => x !== p.id) : [...prev, p.id],
+                          )
+                        }
+                      />
+                    </td>
+                    <td>
                       <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
                         {p.imageUrl && (
                           <img
@@ -752,6 +780,9 @@ export function ProductList({ me }: { me: Me }) {
                           <Link to={`/urunler/${p.id}`} style={{ fontWeight: 500 }}>
                             {isCollapsedGroup ? p.equivalenceGroupSummary!.canonicalName : p.name}
                           </Link>
+                          <div className="mobile-row-meta">
+                            {p.brand.name}{p.model ? ` · ${p.model}` : ''} · {p.variants.length} varyant
+                          </div>
                           <CategoryPath categoryPath={p.categoryPath} category={p.category} style={{ marginTop: 2 }} />
                           {p.equivalenceGroupSummary && (
                             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 4 }}>
@@ -863,11 +894,11 @@ export function ProductList({ me }: { me: Me }) {
                       </div>
                     )}
                   </td>
-                  <td>
+                  <td className="col-hide-tablet">
                     <div>{p.brand.name}</div>
                     {p.model && <div className="muted" style={{ fontSize: 12 }}>{p.model}</div>}
                   </td>
-                  <td>
+                  <td className="col-hide-tablet">
                     <span className="code-pill">{p.variants.length}</span>
                   </td>
                   <td>
@@ -884,7 +915,7 @@ export function ProductList({ me }: { me: Me }) {
                       )}
                     </div>
                   </td>
-                  <td>{SERIAL_TR[p.serialPolicy]}</td>
+                  <td className="col-hide-tablet">{SERIAL_TR[p.serialPolicy]}</td>
                   <td>
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', flexDirection: 'column' }}>
                       <span className={`badge ${p.status}`}>{STATUS_TR[p.status]}</span>
@@ -932,20 +963,21 @@ export function ProductList({ me }: { me: Me }) {
             })()}
             {q.isLoading && (
               <tr>
-                <td colSpan={7} className="muted">
+                <td colSpan={8} className="muted">
                   Kayıtlar yükleniyor…
                 </td>
               </tr>
             )}
             {q.data?.items.length === 0 && (
               <tr>
-                <td colSpan={7} className="muted">
+                <td colSpan={8} className="muted">
                   Eşleşen ürün kaydı bulunamadı.
                 </td>
               </tr>
             )}
           </tbody>
         </table>
+        </div>
         {q.data && totalPages > 1 && (
           <div className="pagination">
             <span>
@@ -962,6 +994,43 @@ export function ProductList({ me }: { me: Me }) {
           </div>
         )}
       </div>
+
+      <BulkActionBar
+        selectedCount={selectedProductIds.length}
+        entityLabel="ürün"
+        onClear={() => setSelectedProductIds([])}
+      >
+        <button
+          type="button"
+          className="sm primary"
+          onClick={() => {
+            const chosen = (q.data?.items ?? [])
+              .filter((p) => selectedProductIds.includes(p.id))
+              .map((p): PrintableLabel => {
+                const v = p.variants[0];
+                const primaryBc =
+                  v?.barcodes.find((b) => b.isPrimary)?.code ??
+                  v?.barcodes[0]?.code ??
+                  v?.sku ??
+                  p.id.slice(0, 10);
+                return {
+                  unitId: p.id,
+                  erpSerial: primaryBc,
+                  barcodeCode: primaryBc,
+                  productName: p.name,
+                  altCode: p.equivalenceGroupSummary?.altCode ?? undefined,
+                };
+              });
+            if (chosen.length > 0) setBulkPrintLabels(chosen);
+          }}
+        >
+          🏷️ Seçilenlere Barkod Yazdır ({selectedProductIds.length})
+        </button>
+      </BulkActionBar>
+
+      {bulkPrintLabels && (
+        <LabelPrintModal labels={bulkPrintLabels} onClose={() => setBulkPrintLabels(null)} />
+      )}
 
       {rescanModal && (
         <div
@@ -1402,12 +1471,12 @@ function NewProduct({ onClose }: { onClose: () => void }) {
 
     const resolvedBarcode =
       (sameExceptLeadingZero ? eanFallback : eanDataBarcode || eanFallback) || normalizeBarcode(f.initialBarcode);
-    // Amazon ASIN (B0...) veya satış yeri stok kodu varsa SKU alanına yazılır, barkod alanına yazılmaz
+    // Amazon ASIN (B0...) veya satış yeri stok kodu varsa SKU alanına yazılır; yoksa EAN barkodu doğrudan yazılır
     const resolvedSellerSku = asinFromData
       ? f.initialSku || asinFromData
       : data.matchedVia === 'SELLER_CODE' && data.hbSku
         ? f.initialSku || data.hbSku
-        : f.initialSku;
+        : f.initialSku || resolvedBarcode;
     const catText = (data.categoryPath ?? []).join(' ').toLocaleLowerCase('tr-TR');
     const nameText = (data.name ?? '').toLocaleLowerCase('tr-TR');
     const combinedVatText = `${catText} ${nameText}`.trim();
@@ -1723,7 +1792,7 @@ function NewProduct({ onClose }: { onClose: () => void }) {
             </div>
             <div className="field">
               <label>Stok Kodu / SKU (Opsiyonel)</label>
-              <input className="mono" value={f.initialSku} onChange={(e) => setF({ ...f, initialSku: e.target.value })} placeholder="Boşsa otomatik üretilir" />
+              <input className="mono" value={f.initialSku} onChange={(e) => setF({ ...f, initialSku: e.target.value })} placeholder="Boşsa barkod yazılır" />
             </div>
             <div className="field">
               <label>Model Kodu</label>

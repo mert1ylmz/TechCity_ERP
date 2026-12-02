@@ -2,7 +2,10 @@
   "name": "techcity-erp",
   "private": true,
   "version": "0.1.0",
-  "workspaces": ["apps/*", "packages/*"],
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
     "dev:api": "npm run start:dev -w @techcity/api",
     "dev:web": "npm run dev -w @techcity/web",
@@ -12,5 +15,10 @@
     "db:migrate": "npm run prisma:migrate -w @techcity/api",
     "db:seed": "npm run prisma:seed -w @techcity/api"
   },
-  "engines": { "node": ">=20" }
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2"
+  }
 }

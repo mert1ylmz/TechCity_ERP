@@ -345,9 +345,9 @@ export function EquivalenceGroups({ me }: { me: Me }) {
       </div>
 
       {tab === 'groups' && (
-        <div style={{ display: 'grid', gridTemplateColumns: detail ? 'minmax(320px, 400px) 1fr' : '1fr', gap: 14, alignItems: 'start' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: detail ? 'minmax(240px, 270px) minmax(0, 1fr)' : 'minmax(0, 1fr)', gap: 14, alignItems: 'start', width: '100%' }}>
           {/* Sol Panel: Grup Listesi */}
-          <div className="card">
+          <div className="card" style={{ minWidth: 0 }}>
             <div style={{ display: 'flex', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
               <input
                 value={search}
@@ -415,7 +415,7 @@ export function EquivalenceGroups({ me }: { me: Me }) {
 
           {/* Sağ Panel: Seçili Grup Detayı + Kaynak x Aşama x Seri Matrisi */}
           {detail && (
-            <div className="card">
+            <div className="card" style={{ minWidth: 0, overflow: 'hidden' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, flexWrap: 'wrap' }}>
                 <div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -523,18 +523,18 @@ export function EquivalenceGroups({ me }: { me: Me }) {
               <h3 style={{ fontSize: 14, marginBottom: 8 }}>
                 Kaynak Tedarikçiler × Aşama Matrisi ({detail.members.length} Kaynak · {detail.totalsByStage.total} Toplam Cihaz)
               </h3>
-              <div className="table-wrap" style={{ marginBottom: 16 }}>
-                <table>
+              <div className="table-scroll" style={{ marginBottom: 16 }}>
+                <table style={{ width: '100%', fontSize: 12 }}>
                   <thead>
                     <tr>
-                      <th>Tedarikçi / Kaynak</th>
+                      <th>Kaynak</th>
                       <th>Ürün &amp; Orijinal EAN</th>
-                      <th>Dış Kabul</th>
-                      <th>Mal Kabul</th>
-                      <th>Kalite Kontrol</th>
-                      <th>Rafa Kalkacak</th>
-                      <th>Rafta (Satılabilir)</th>
-                      <th>Satıldı</th>
+                      <th style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>D.Kabul</th>
+                      <th style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>M.Kabul</th>
+                      <th style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>KK</th>
+                      <th style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>Rafa</th>
+                      <th style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>Rafta</th>
+                      <th style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>Satıldı</th>
                       <th>İşlem</th>
                     </tr>
                   </thead>
@@ -551,11 +551,11 @@ export function EquivalenceGroups({ me }: { me: Me }) {
                             <td>
                               <strong>{m.sourceChannel ? SUPPLIER_CHANNEL_TR[m.sourceChannel] ?? m.sourceChannel : 'Diğer'}</strong>
                             </td>
-                            <td>
+                            <td style={{ wordBreak: 'break-word' }}>
                               <Link to={`/urunler/${m.productId}`} style={{ fontWeight: 600 }}>
                                 {m.productName}
                               </Link>
-                              <div className="muted" style={{ fontSize: 11.5 }}>
+                              <div className="muted" style={{ fontSize: 11, wordBreak: 'break-all' }}>
                                 EAN: <span className="mono">{m.primaryBarcode ?? '—'}</span> · SKU:{' '}
                                 <span className="mono">{m.sku}</span>
                               </div>
@@ -695,8 +695,8 @@ export function EquivalenceGroups({ me }: { me: Me }) {
                                 {visibleUnits.length === 0 ? (
                                   <div className="muted" style={{ fontSize: 12 }}>Bu aşamada cihaz bulunmuyor.</div>
                                 ) : (
-                                  <div className="table-wrap">
-                                    <table>
+                                  <div className="table-scroll">
+                                    <table style={{ width: '100%', fontSize: 12 }}>
                                       <thead>
                                         <tr>
                                           <th>ERP Seri No</th>

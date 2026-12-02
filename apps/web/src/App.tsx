@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { NavLink, Route, Routes, useNavigate } from 'react-router-dom';
+import { NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, tokens } from './api';
 import { KeepAliveWorkspace } from './components/KeepAliveWorkspace';
@@ -10,6 +10,7 @@ import { TabProvider, useTabs } from './context/TabContext';
 import { useUiFeedback } from './context/UiFeedbackContext';
 import { DEMO_ACCOUNTS, DEMO_PASSWORD } from './demo-accounts';
 import { Login } from './pages/Login';
+import { PhysicalStore } from './pages/PhysicalStore';
 
 export interface Me {
   id: string;
@@ -34,8 +35,26 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
   const { activeTab } = useTabs();
   const { toast } = useUiFeedback();
   const qc = useQueryClient();
+  const location = useLocation();
+  const navigate = useNavigate();
   const [showPersonaModal, setShowPersonaModal] = useState(false);
   const [switching, setSwitching] = useState(false);
+  const [compactMode, setCompactMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('tc_ui_density') === 'compact';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.dataset.density = compactMode ? 'compact' : 'comfortable';
+    try {
+      localStorage.setItem('tc_ui_density', compactMode ? 'compact' : 'comfortable');
+    } catch {
+      // sessiz geç
+    }
+  }, [compactMode]);
   const [showScanModal, setShowScanModal] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -55,17 +74,34 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showPersonaModal]);
 
+  const perms = me.permissions;
+  const has = (p: string) => perms.includes(p);
+  const isStoreOnlyUser =
+    has('store.read') &&
+    !has('user.manage') &&
+    !has('warehouse.manage') &&
+    !has('catalog.read') &&
+    !has('receiving.read') &&
+    !has('qc.read') &&
+    !has('marketplace.read') &&
+    !has('batch.assign');
+
+  useEffect(() => {
+    if (isStoreOnlyUser && location.pathname !== '/fiziksel-magaza') {
+      navigate('/fiziksel-magaza', { replace: true });
+    }
+  }, [isStoreOnlyUser, location.pathname, navigate]);
+
   const tasksQ = useQuery({
     queryKey: ['my-tasks'],
     queryFn: () => api<{ id: string }[]>('/workflow/tasks'),
     refetchInterval: 60_000,
+    enabled: !isStoreOnlyUser,
   });
 
-  const perms = me.permissions;
-  const has = (p: string) => perms.includes(p);
   const isManager = has('user.manage') || has('batch.assign');
   const taskCount = tasksQ.data?.length ?? 0;
-  const pageName = activeTab?.title ?? 'Görevlerim';
+  const pageName = isStoreOnlyUser ? 'Fiziksel Mağaza' : activeTab?.title ?? 'Görevlerim';
 
   const primaryRole = me.roles?.[0] || 'Kullanıcı';
   const activeDemo = DEMO_ACCOUNTS.find((a) => a.email === me.email || a.role === primaryRole);
@@ -119,12 +155,14 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
           </button>
         </div>
 
-        <nav className="nav" style={{ paddingTop: 10 }}>
-          <NavLink to="/gorevlerim" style={{ display: 'flex', alignItems: 'center' }}>
-            <span>Görevlerim</span>
-            {taskCount > 0 && <span className="nav-badge">{taskCount}</span>}
-          </NavLink>
-        </nav>
+        {!isStoreOnlyUser && (
+          <nav className="nav" style={{ paddingTop: 10 }}>
+            <NavLink to="/gorevlerim" style={{ display: 'flex', alignItems: 'center' }}>
+              <span>Görevlerim</span>
+              {taskCount > 0 && <span className="nav-badge">{taskCount}</span>}
+            </NavLink>
+          </nav>
+        )}
 
         {(has('catalog.read') || has('catalog.write')) && (
           <>
@@ -179,11 +217,22 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
           </>
         )}
 
-        {(has('marketplace.read') || has('marketplace.manage') || has('user.manage')) && (
+        {(has('marketplace.read') ||
+          has('marketplace.manage') ||
+          has('store.read') ||
+          has('store.manage') ||
+          has('store.sell') ||
+          has('warehouse.manage') ||
+          has('user.manage')) && (
           <>
-            <div className="nav-section">Pazaryeri</div>
+            <div className="nav-section">Satış Kanalları</div>
             <nav className="nav">
-              <NavLink to="/pazaryeri">Pazaryeri Entegrasyonu</NavLink>
+              {(has('store.read') || has('store.manage') || has('store.sell') || has('warehouse.manage') || has('user.manage')) && (
+                <NavLink to="/fiziksel-magaza">Fiziksel Mağaza</NavLink>
+              )}
+              {(has('marketplace.read') || has('marketplace.manage') || has('user.manage')) && (
+                <NavLink to="/pazaryeri">Pazaryeri Entegrasyonu</NavLink>
+              )}
             </nav>
           </>
         )}
@@ -238,6 +287,17 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
               🔍 <span className="hide-on-xs">Barkod / </span>Sorgula
             </button>
 
+            {/* Kompakt / Rahat Görünüm Yoğunluğu */}
+            <button
+              type="button"
+              className="btn-topbar-action hide-on-xs"
+              aria-pressed={compactMode}
+              onClick={() => setCompactMode((v) => !v)}
+              title="Tablo ve kart yoğunluğunu değiştir (Kompakt modda tek ekranda ~%30 daha fazla satır görünür)"
+            >
+              {compactMode ? '▤ Kompakt' : '☰ Rahat'}
+            </button>
+
             {/* Manuel Yenile Butonu (Diğer sekmelerdeki değişiklikleri çekmek için) */}
             <button
               type="button"
@@ -271,11 +331,10 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
         </header>
 
         {/* Çoklu Görev ve Sekmeli Çalışma Alanı Çubuğu */}
-        <TabBar />
+        {!isStoreOnlyUser && <TabBar />}
 
         <main className="main">
-          {/* Unmount edilmeyen, durumları canlı tutan sekmeli çalışma alanı */}
-          <KeepAliveWorkspace me={me} />
+          {isStoreOnlyUser ? <PhysicalStore me={me} /> : <KeepAliveWorkspace me={me} />}
         </main>
       </div>
 

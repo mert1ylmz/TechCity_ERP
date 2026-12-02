@@ -50,6 +50,11 @@ export class CompleteQcDto {
   @IsOptional()
   @IsArray()
   checkpoints?: { templateId?: string; label: string; passed: boolean }[];
+
+  @IsOptional()
+  @IsArray()
+  @IsUUID('4', { each: true })
+  missingSchemaPartIds?: string[];
 }
 
 export class CorrectQcDto {

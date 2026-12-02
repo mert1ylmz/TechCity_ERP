@@ -1,5 +1,6 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { matchPath, useLocation, useNavigate } from 'react-router-dom';
+import { useUiFeedback } from './UiFeedbackContext';
 
 export interface TabItem {
   id: string; // Benzersiz kimlik (örn. '/urunler/123' veya '/excel-aktarim')
@@ -9,6 +10,15 @@ export interface TabItem {
   icon: string; // Sekme ikonu / simgesi
   closable: boolean; // false ise 'Görevlerim' gibi sabit sekmedir
   lastActiveAt: number; // En son aktif olma zamanı (LRU yönetimi için)
+}
+
+export interface RecentTabEntry {
+  id: string;
+  path: string;
+  search?: string;
+  title: string;
+  icon: string;
+  closedAt: number;
 }
 
 export interface RouteDefinition {
@@ -37,6 +47,7 @@ export const ERP_ROUTES: RouteDefinition[] = [
   { pattern: '/kk-personel-takip', title: 'KK Personel Takip', icon: '👥', closable: true },
   { pattern: '/teknik-servis', title: 'Teknik Servis', icon: '🛠️', closable: true },
   { pattern: '/depolar', title: 'Depolar & Raflar', icon: '🏢', closable: true },
+  { pattern: '/fiziksel-magaza', title: 'Fiziksel Mağaza', icon: '🏪', closable: true },
   { pattern: '/pazaryeri', title: 'Pazaryeri Entegrasyonu', icon: '🛒', closable: true },
   { pattern: '/yonetim', title: 'Yönetim Paneli', icon: '⚙️', closable: true },
   { pattern: '/gorevlerim', title: 'Görevlerim', icon: '✓', closable: false },
@@ -54,6 +65,8 @@ export function resolveRoute(pathname: string): { route: RouteDefinition; params
 
 export interface TabContextType {
   tabs: TabItem[];
+  recentTabs: RecentTabEntry[];
+  dirtyTabs: Record<string, boolean>;
   activeTabId: string;
   activeTab: TabItem | undefined;
   switchToTab: (tabId: string) => void;
@@ -61,6 +74,8 @@ export interface TabContextType {
   closeOtherTabs: (tabId: string) => void;
   closeAllTabs: () => void;
   setTabTitle: (tabId: string, newTitle: string) => void;
+  setTabDirty: (tabId: string, dirty: boolean) => void;
+  reopenRecentTab: (entry: RecentTabEntry) => void;
 }
 
 const TabContext = createContext<TabContextType | null>(null);
@@ -70,11 +85,13 @@ export const TabItemContext = createContext<{
   isActive: boolean;
   path: string;
   setTitle: (title: string) => void;
+  setDirty: (dirty: boolean) => void;
 }>({
   tabId: '',
   isActive: true,
   path: '',
   setTitle: () => {},
+  setDirty: () => {},
 });
 
 export const useTabItem = () => useContext(TabItemContext);
@@ -86,7 +103,9 @@ export const useTabs = () => {
 };
 
 const STORAGE_KEY = 'tc_erp_tabs_v1';
+const RECENT_STORAGE_KEY = 'tc_erp_recent_tabs_v1';
 const MAX_TABS = 10; // Bellek optimizasyonu: en fazla 10 açık sekme
+const MAX_RECENT_TABS = 8;
 
 const PINNED_DEFAULT_TAB: TabItem = {
   id: '/gorevlerim',
@@ -103,7 +122,6 @@ function loadStoredTabs(): TabItem[] {
     if (!raw) return [PINNED_DEFAULT_TAB];
     const parsed = JSON.parse(raw) as TabItem[];
     if (!Array.isArray(parsed) || parsed.length === 0) return [PINNED_DEFAULT_TAB];
-    // Sabit sekme daima ilk sırada bulunmalıdır
     const hasPinned = parsed.some((t) => t.id === '/gorevlerim');
     return hasPinned ? parsed : [PINNED_DEFAULT_TAB, ...parsed];
   } catch {
@@ -111,11 +129,61 @@ function loadStoredTabs(): TabItem[] {
   }
 }
 
+function loadRecentTabs(): RecentTabEntry[] {
+  try {
+    const raw = sessionStorage.getItem(RECENT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as RecentTabEntry[];
+    return Array.isArray(parsed) ? parsed.slice(0, MAX_RECENT_TABS) : [];
+  } catch {
+    return [];
+  }
+}
+
 export function TabProvider({ children }: { children: React.ReactNode }) {
   const loc = useLocation();
   const nav = useNavigate();
+  const { confirm } = useUiFeedback();
   const [tabs, setTabs] = useState<TabItem[]>(loadStoredTabs);
+  const [recentTabs, setRecentTabs] = useState<RecentTabEntry[]>(loadRecentTabs);
+  const [dirtyTabs, setDirtyTabs] = useState<Record<string, boolean>>({});
   const [activeTabId, setActiveTabId] = useState<string>(loc.pathname || '/gorevlerim');
+
+  const pushRecentTabs = useCallback((closedItems: TabItem[]) => {
+    const closables = closedItems.filter((t) => t.closable);
+    if (closables.length === 0) return;
+    setRecentTabs((prev) => {
+      const now = Date.now();
+      const incoming: RecentTabEntry[] = closables.map((t) => ({
+        id: t.id,
+        path: t.path,
+        search: t.search,
+        title: t.title,
+        icon: t.icon,
+        closedAt: now,
+      }));
+      const incomingIds = new Set(incoming.map((x) => x.id));
+      const merged = [...incoming, ...prev.filter((x) => !incomingIds.has(x.id))].slice(0, MAX_RECENT_TABS);
+      try {
+        sessionStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(merged));
+      } catch {
+        // sessiz geç
+      }
+      return merged;
+    });
+  }, []);
+
+  // Tarayıcı kapatma / yenileme koruması (herhangi bir sekmede kaydedilmemiş değişiklik varsa)
+  useEffect(() => {
+    const hasDirty = Object.values(dirtyTabs).some(Boolean);
+    if (!hasDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirtyTabs]);
 
   // URL değiştikçe sekmeyi aç veya aktif sekme olarak işaretle
   useEffect(() => {
@@ -134,16 +202,13 @@ export function TabProvider({ children }: { children: React.ReactNode }) {
       let nextTabs: TabItem[];
 
       if (existingIdx !== -1) {
-        // Mevcut sekmeyi güncelle ve son aktivite zamanını yenile
         nextTabs = prev.map((t, idx) =>
           idx === existingIdx
             ? { ...t, lastActiveAt: Date.now(), search: loc.search }
             : t,
         );
       } else {
-        // Yeni sekme ekle
         let baseTabs = prev;
-        // Limit aşıldıysa en eski inaktif kapatılabilir sekmeyi düşür (LRU)
         const closableCount = baseTabs.filter((t) => t.closable).length;
         if (closableCount >= MAX_TABS) {
           const lruTab = [...baseTabs]
@@ -177,53 +242,113 @@ export function TabProvider({ children }: { children: React.ReactNode }) {
     setActiveTabId(tabId);
   }, [loc.pathname, loc.search]);
 
-  // Sekmeler arasında geçiş
-  const switchToTab = (tabId: string) => {
-    const target = tabs.find((t) => t.id === tabId);
-    if (!target) return;
-    setActiveTabId(tabId);
-    nav(target.path + (target.search || ''));
-  };
+  const switchToTab = useCallback(
+    (tabId: string) => {
+      const target = tabs.find((t) => t.id === tabId);
+      if (!target) return;
+      setActiveTabId(tabId);
+      nav(target.path + (target.search || ''));
+    },
+    [tabs, nav],
+  );
 
-  // Tekil sekme kapatma
-  const closeTab = (tabId: string) => {
-    const target = tabs.find((t) => t.id === tabId);
-    if (!target || !target.closable) return;
+  const setTabDirty = useCallback((tabId: string, dirty: boolean) => {
+    setDirtyTabs((prev) => {
+      if (!!prev[tabId] === dirty) return prev;
+      const next = { ...prev };
+      if (dirty) next[tabId] = true;
+      else delete next[tabId];
+      return next;
+    });
+  }, []);
 
-    const targetIdx = tabs.findIndex((t) => t.id === tabId);
-    const nextTabs = tabs.filter((t) => t.id !== tabId);
-    setTabs(nextTabs);
-    try {
-      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(nextTabs));
-    } catch {
-      // sessiz geç
+  const closeTab = useCallback(
+    async (tabId: string) => {
+      const target = tabs.find((t) => t.id === tabId);
+      if (!target || !target.closable) return;
+
+      if (dirtyTabs[tabId]) {
+        const ok = await confirm({
+          title: 'Kaydedilmemiş Değişiklikler',
+          message: `"${target.title}" sekmesinde kaydedilmemiş değişiklikler var. Sekmeyi kapatmak istediğinizden emin misiniz?`,
+          confirmLabel: 'Yine de Kapat',
+          cancelLabel: 'Sekmede Kal',
+          danger: true,
+        });
+        if (!ok) return;
+      }
+
+      const targetIdx = tabs.findIndex((t) => t.id === tabId);
+      const nextTabs = tabs.filter((t) => t.id !== tabId);
+      setTabs(nextTabs);
+      setTabDirty(tabId, false);
+      pushRecentTabs([target]);
+
+      try {
+        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(nextTabs));
+      } catch {
+        // sessiz geç
+      }
+
+      if (activeTabId === tabId) {
+        const fallbackIdx = Math.max(0, targetIdx - 1);
+        const fallbackTab = nextTabs[fallbackIdx] || PINNED_DEFAULT_TAB;
+        setActiveTabId(fallbackTab.id);
+        nav(fallbackTab.path + (fallbackTab.search || ''));
+      }
+    },
+    [tabs, dirtyTabs, confirm, setTabDirty, pushRecentTabs, activeTabId, nav],
+  );
+
+  const closeOtherTabs = useCallback(
+    async (tabId: string) => {
+      const closing = tabs.filter((t) => t.closable && t.id !== tabId);
+      const dirtyClosing = closing.filter((t) => dirtyTabs[t.id]);
+      if (dirtyClosing.length > 0) {
+        const ok = await confirm({
+          title: 'Kaydedilmemiş Değişiklikler',
+          message: `${dirtyClosing.length} sekmede kaydedilmemiş değişiklikler var. Diğer sekmeleri kapatmak istediğinizden emin misiniz?`,
+          confirmLabel: 'Yine de Kapat',
+          cancelLabel: 'Vazgeç',
+          danger: true,
+        });
+        if (!ok) return;
+      }
+
+      const nextTabs = tabs.filter((t) => !t.closable || t.id === tabId);
+      setTabs(nextTabs);
+      closing.forEach((t) => setTabDirty(t.id, false));
+      pushRecentTabs(closing);
+
+      try {
+        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(nextTabs));
+      } catch {
+        // sessiz geç
+      }
+      switchToTab(tabId);
+    },
+    [tabs, dirtyTabs, confirm, setTabDirty, pushRecentTabs, switchToTab],
+  );
+
+  const closeAllTabs = useCallback(async () => {
+    const closing = tabs.filter((t) => t.closable);
+    const dirtyClosing = closing.filter((t) => dirtyTabs[t.id]);
+    if (dirtyClosing.length > 0) {
+      const ok = await confirm({
+        title: 'Kaydedilmemiş Değişiklikler',
+        message: `${dirtyClosing.length} sekmede kaydedilmemiş değişiklikler var. Tüm sekmeleri kapatmak istediğinizden emin misiniz?`,
+        confirmLabel: 'Tümünü Kapat',
+        cancelLabel: 'Vazgeç',
+        danger: true,
+      });
+      if (!ok) return;
     }
 
-    // Kapatılan sekme aktif sekme idiyse en yakın sekmeye geçiş yap
-    if (activeTabId === tabId) {
-      const fallbackIdx = Math.max(0, targetIdx - 1);
-      const fallbackTab = nextTabs[fallbackIdx] || PINNED_DEFAULT_TAB;
-      setActiveTabId(fallbackTab.id);
-      nav(fallbackTab.path + (fallbackTab.search || ''));
-    }
-  };
-
-  // Aktif sekme haricindeki tüm diğer sekmeleri kapat
-  const closeOtherTabs = (tabId: string) => {
-    const nextTabs = tabs.filter((t) => !t.closable || t.id === tabId);
-    setTabs(nextTabs);
-    try {
-      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(nextTabs));
-    } catch {
-      // sessiz geç
-    }
-    switchToTab(tabId);
-  };
-
-  // Tüm sekmeleri kapat ve sabit Görevlerim sekmesine dön
-  const closeAllTabs = () => {
     const nextTabs = tabs.filter((t) => !t.closable);
     setTabs(nextTabs);
+    closing.forEach((t) => setTabDirty(t.id, false));
+    pushRecentTabs(closing);
+
     try {
       sessionStorage.setItem(STORAGE_KEY, JSON.stringify(nextTabs));
     } catch {
@@ -232,22 +357,52 @@ export function TabProvider({ children }: { children: React.ReactNode }) {
     const pinned = nextTabs[0] || PINNED_DEFAULT_TAB;
     setActiveTabId(pinned.id);
     nav(pinned.path);
-  };
+  }, [tabs, dirtyTabs, confirm, setTabDirty, pushRecentTabs, nav]);
 
-  // Dinamik sekme başlığı güncelleme (örneğin ürün adı yüklendiğinde)
-  const setTabTitle = (tabId: string, newTitle: string) => {
-    setTabs((prev) =>
-      prev.map((t) => (t.id === tabId ? { ...t, title: newTitle } : t)),
-    );
-  };
+  const setTabTitle = useCallback((tabId: string, newTitle: string) => {
+    const clean = newTitle.trim();
+    if (!clean) return;
+    setTabs((prev) => {
+      let changed = false;
+      const next = prev.map((t) => {
+        if (t.id === tabId && t.title !== clean) {
+          changed = true;
+          return { ...t, title: clean };
+        }
+        return t;
+      });
+      if (!changed) return prev;
+      try {
+        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // sessiz geç
+      }
+      return next;
+    });
+  }, []);
+
+  const reopenRecentTab = useCallback(
+    (entry: RecentTabEntry) => {
+      setRecentTabs((prev) => {
+        const next = prev.filter((x) => x.id !== entry.id);
+        try {
+          sessionStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // sessiz geç
+        }
+        return next;
+      });
+      nav(entry.path + (entry.search || ''));
+    },
+    [nav],
+  );
 
   // Klavye kısayolları dinleyicisi (Alt+W ile sekme kapat, Alt+PageUp/Down ile sekme değiştir)
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
-      // Input veya textarea içindeyse sekme kısayollarını engelleme (Alt tuş kombinasyonları hariç)
       if (e.altKey && e.key.toLowerCase() === 'w') {
         e.preventDefault();
-        closeTab(activeTabId);
+        void closeTab(activeTabId);
       } else if (e.altKey && (e.key === 'ArrowRight' || e.key === 'PageDown')) {
         e.preventDefault();
         const curIdx = tabs.findIndex((t) => t.id === activeTabId);
@@ -264,7 +419,7 @@ export function TabProvider({ children }: { children: React.ReactNode }) {
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [activeTabId, tabs]);
+  }, [activeTabId, tabs, closeTab, switchToTab]);
 
   const activeTab = useMemo(() => tabs.find((t) => t.id === activeTabId), [tabs, activeTabId]);
 
@@ -272,6 +427,8 @@ export function TabProvider({ children }: { children: React.ReactNode }) {
     <TabContext.Provider
       value={{
         tabs,
+        recentTabs,
+        dirtyTabs,
         activeTabId,
         activeTab,
         switchToTab,
@@ -279,6 +436,8 @@ export function TabProvider({ children }: { children: React.ReactNode }) {
         closeOtherTabs,
         closeAllTabs,
         setTabTitle,
+        setTabDirty,
+        reopenRecentTab,
       }}
     >
       {children}

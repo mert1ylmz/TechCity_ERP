@@ -156,6 +156,7 @@ export const WAREHOUSE_CATEGORY_TR: Record<string, string> = {
   OUTLET: 'Outlet Deposu',
   DAMAGED_BOX: 'Kutu Hasarlı Deposu',
   SERVICE: 'Servis Deposu',
+  PHYSICAL_STORE: 'Fiziksel Mağaza Deposu',
   GENERAL: 'Genel Depo',
 };
 
@@ -176,6 +177,8 @@ export const LOCATION_TYPE_TR: Record<string, string> = {
   EXTERNAL_SERVICE: 'Dış Servis',
   IN_TRANSIT: 'Yolda (Transfer)',
   SCRAP: 'Hurda',
+  STORE_BACKROOM: 'Mağaza Arka Depo',
+  STORE_SHELF: 'Mağaza Vitrin / Satış Alanı',
 };
 
 export interface SharedBarcodeRef {

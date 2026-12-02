@@ -1069,7 +1069,7 @@ export class CatalogService {
 
       if (needsVariant) {
         const cleanCode = initialBarcode ? normalizeBarcode(initialBarcode) : '';
-        const baseSku = (initialSku?.trim() || `PRD-${cleanCode || Date.now()}`)
+        const baseSku = (initialSku?.trim() || cleanCode || String(Date.now()))
           .toUpperCase()
           .replace(/[^A-Z0-9._-]/g, '-')
           .slice(0, 48);

@@ -1,14 +1,43 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useTabs } from '../context/TabContext';
 
 export function TabBar() {
-  const { tabs, activeTabId, switchToTab, closeTab, closeOtherTabs, closeAllTabs } = useTabs();
+  const {
+    tabs,
+    recentTabs,
+    dirtyTabs,
+    activeTabId,
+    switchToTab,
+    closeTab,
+    closeOtherTabs,
+    closeAllTabs,
+    reopenRecentTab,
+  } = useTabs();
   const listRef = useRef<HTMLDivElement>(null);
+  const recentRef = useRef<HTMLDivElement>(null);
+  const [recentOpen, setRecentOpen] = useState(false);
 
   const closableTabs = tabs.filter((t) => t.closable);
 
+  useEffect(() => {
+    if (!recentOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (recentRef.current && !recentRef.current.contains(e.target as Node)) {
+        setRecentOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setRecentOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [recentOpen]);
+
   const handleAuxClick = (e: React.MouseEvent, tabId: string, closable: boolean) => {
-    // Fare orta tuşu (tekerlek) ile tıklandığında sekmeyi kapat
     if (e.button === 1 && closable) {
       e.preventDefault();
       closeTab(tabId);
@@ -43,6 +72,7 @@ export function TabBar() {
       <div className="erp-tab-list" ref={listRef} role="tablist" aria-label="Açık Sayfa Sekmeleri">
         {tabs.map((tab, index) => {
           const isActive = tab.id === activeTabId;
+          const isDirty = !!dirtyTabs[tab.id];
           return (
             <div
               key={tab.id}
@@ -57,12 +87,19 @@ export function TabBar() {
                 className="erp-tab-trigger"
                 onClick={() => switchToTab(tab.id)}
                 onKeyDown={(e) => handleTabKeyDown(e, index)}
-                title={`${tab.title} (${tab.path})`}
+                title={`${tab.title}${isDirty ? ' · Kaydedilmemiş değişiklikler var' : ''} (${tab.path})`}
               >
                 <span className="erp-tab-icon" aria-hidden="true">
                   {tab.icon}
                 </span>
                 <span className="erp-tab-title">{tab.title}</span>
+                {isDirty && (
+                  <span
+                    className="erp-tab-dirty-dot"
+                    title="Kaydedilmemiş değişiklikler var"
+                    aria-label="Kaydedilmemiş değişiklikler"
+                  />
+                )}
               </button>
               {tab.closable ? (
                 <button
@@ -83,6 +120,41 @@ export function TabBar() {
       </div>
 
       <div className="erp-tab-actions">
+        {recentTabs.length > 0 && (
+          <div className="erp-recent-wrap" ref={recentRef}>
+            <button
+              type="button"
+              className="erp-tab-btn-action"
+              aria-expanded={recentOpen}
+              aria-haspopup="menu"
+              onClick={() => setRecentOpen((v) => !v)}
+              title="Son kapatılan sekmeleri hızlıca yeniden aç"
+            >
+              Son Çalışılanlar ({recentTabs.length})
+            </button>
+            {recentOpen && (
+              <div className="erp-recent-menu" role="menu" aria-label="Son Çalışılan Sekmeler">
+                <div className="erp-recent-menu-header">Son Kapatılan Sekmeler</div>
+                {recentTabs.map((item) => (
+                  <button
+                    key={`${item.id}-${item.closedAt}`}
+                    type="button"
+                    role="menuitem"
+                    className="erp-recent-item"
+                    onClick={() => {
+                      setRecentOpen(false);
+                      reopenRecentTab(item);
+                    }}
+                  >
+                    <span aria-hidden="true">{item.icon}</span>
+                    <span className="erp-recent-item-title">{item.title}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         <span className="erp-tab-badge" title="Açık sekme sayısı / maksimum sınır">
           {tabs.length} / 10
         </span>

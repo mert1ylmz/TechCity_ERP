@@ -14,6 +14,7 @@ import { WorkflowModule } from './workflow/workflow.module';
 import { AdminModule } from './admin/admin.module';
 import { DocumentsModule } from './documents/documents.module';
 import { MarketplaceModule } from './marketplace/marketplace.module';
+import { StoreModule } from './store/store.module';
 import { HealthController } from './health.controller';
 
 @Module({
@@ -30,6 +31,7 @@ import { HealthController } from './health.controller';
     AdminModule,
     DocumentsModule,
     MarketplaceModule,
+    StoreModule,
   ],
   controllers: [HealthController],
   providers: [

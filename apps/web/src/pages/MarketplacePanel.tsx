@@ -2,6 +2,7 @@ import { FormEvent, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import type { Me } from '../App';
+import { InlineCatalogMatchModal, UnmatchedOrderItemTarget } from '../components/InlineCatalogMatchModal';
 import { MarketplaceCatalogView } from '../components/MarketplaceCatalogView';
 import { ChannelEmblem } from '../components/MarketplaceEmblems';
 import { useUiFeedback } from '../context/UiFeedbackContext';
@@ -10,29 +11,29 @@ import {
   SendToMarketplaceVariantOption,
 } from '../components/SendToMarketplaceModal';
 
-const PIXA_NAVY = '#2c3856';
+const PIXA_NAVY = 'var(--accent)';
 
 const pixaTableWrapStyle: React.CSSProperties = {
-  background: '#ffffff',
-  borderRadius: 12,
-  border: '1px solid #eaecf0',
-  boxShadow: '0 1px 3px rgba(16, 24, 40, 0.05)',
-  overflow: 'hidden',
+  background: 'var(--surface)',
+  borderRadius: 'var(--radius-lg)',
+  border: '1px solid var(--border)',
+  boxShadow: 'var(--shadow-sm)',
+  overflowX: 'auto',
 };
 
 const pixaThStyle: React.CSSProperties = {
   padding: '12px 14px',
   fontSize: 12,
   fontWeight: 600,
-  color: '#475467',
-  background: '#f9fafb',
-  borderBottom: '1px solid #eaecf0',
+  color: 'var(--text-secondary)',
+  background: 'var(--surface-subtle)',
+  borderBottom: '1px solid var(--border)',
   textAlign: 'left',
 };
 
 const pixaTdStyle: React.CSSProperties = {
   padding: '14px',
-  borderBottom: '1px solid #f2f4f7',
+  borderBottom: '1px solid var(--border)',
   verticalAlign: 'top',
 };
 
@@ -41,10 +42,10 @@ const pixaNavyBtnStyle: React.CSSProperties = {
   alignItems: 'center',
   gap: 6,
   padding: '7px 13px',
-  borderRadius: 8,
-  background: PIXA_NAVY,
+  borderRadius: 'var(--radius)',
+  background: 'var(--accent)',
   color: '#ffffff',
-  border: `1px solid ${PIXA_NAVY}`,
+  border: '1px solid var(--accent)',
   fontWeight: 600,
   fontSize: 12.5,
   cursor: 'pointer',
@@ -55,10 +56,10 @@ const pixaOutlineBtnStyle: React.CSSProperties = {
   alignItems: 'center',
   gap: 6,
   padding: '7px 12px',
-  borderRadius: 8,
-  background: '#ffffff',
-  color: '#344054',
-  border: '1px solid #d0d5dd',
+  borderRadius: 'var(--radius)',
+  background: 'var(--surface)',
+  color: 'var(--text-secondary)',
+  border: '1px solid var(--border-strong)',
   fontWeight: 600,
   fontSize: 12.5,
   cursor: 'pointer',
@@ -66,11 +67,11 @@ const pixaOutlineBtnStyle: React.CSSProperties = {
 
 function pixaPillStyle(tone: 'success' | 'warning' | 'danger' | 'neutral' | 'indigo'): React.CSSProperties {
   const map = {
-    success: { bg: '#ecfdf3', fg: '#027a48' },
-    warning: { bg: '#fffaeb', fg: '#b54708' },
-    danger: { bg: '#fef3f2', fg: '#b42318' },
-    indigo: { bg: '#eef2ff', fg: '#3730a3' },
-    neutral: { bg: '#f2f4f7', fg: '#344054' },
+    success: { bg: 'var(--ok-bg)', fg: 'var(--ok)', border: 'var(--ok-border)' },
+    warning: { bg: 'var(--warn-bg)', fg: 'var(--warn)', border: 'var(--warn-border)' },
+    danger: { bg: 'var(--danger-bg)', fg: 'var(--danger)', border: 'var(--danger-border)' },
+    indigo: { bg: 'var(--accent-soft)', fg: 'var(--accent-hover)', border: 'var(--border)' },
+    neutral: { bg: 'var(--surface-subtle)', fg: 'var(--text-secondary)', border: 'var(--border)' },
   }[tone];
   return {
     display: 'inline-flex',
@@ -82,6 +83,7 @@ function pixaPillStyle(tone: 'success' | 'warning' | 'danger' | 'neutral' | 'ind
     fontWeight: 600,
     background: map.bg,
     color: map.fg,
+    border: `1px solid ${map.border}`,
   };
 }
 
@@ -425,7 +427,11 @@ interface MarketplaceOrderRow {
     productName?: string | null;
     quantity: number;
     cancelledQty: number;
-    variant?: { sku: string; name: string } | null;
+    variant?: {
+      sku: string;
+      name: string;
+      product?: { id: string; name: string; imageUrl?: string | null } | null;
+    } | null;
     allocations: Array<{
       id: string;
       pickedAt?: string | null;
@@ -530,10 +536,14 @@ export function MarketplacePanel({ me }: { me: Me }) {
   const [listingAccountFilter, setListingAccountFilter] = useState('');
   const [orderSearch, setOrderSearch] = useState('');
   const [orderStatusFilter, setOrderStatusFilter] = useState('');
+  const [inlineMatchTarget, setInlineMatchTarget] = useState<UnmatchedOrderItemTarget | null>(null);
   const [returnSearch, setReturnSearch] = useState('');
   const [returnDecisionFilter, setReturnDecisionFilter] = useState('');
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
+  const [unmatchedReconcileItems, setUnmatchedReconcileItems] = useState<
+    Array<{ stockCode?: string; barcode?: string; title: string }>
+  >([]);
 
   const [returnModal, setReturnModal] = useState<{
     accountId: string;
@@ -871,13 +881,19 @@ export function MarketplacePanel({ me }: { me: Me }) {
 
   const reconcileMut = useMutation({
     mutationFn: (accountId: string) =>
-      api<{ fetched: number; matched: number; unmatchedCount: number }>(
+      api<{
+        fetched: number;
+        matched: number;
+        unmatchedCount: number;
+        unmatched?: Array<{ stockCode?: string; barcode?: string; title: string }>;
+      }>(
         `/marketplace/accounts/${accountId}/reconcile`,
         { method: 'POST' },
       ),
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ['mp-listings'] });
       setErr('');
+      setUnmatchedReconcileItems(res.unmatched ?? []);
       setMsg(`Eşleştirme tamamlandı: ${res.fetched} üründen ${res.matched} tanesi ERP'ye bağlandı (${res.unmatchedCount} eşleşmedi).`);
     },
     onError: (e: Error) => setErr(e.message),
@@ -1536,6 +1552,52 @@ export function MarketplacePanel({ me }: { me: Me }) {
         {/* Sağ Ana İçerik Alanı */}
         <div style={{ flex: 1, minWidth: 0 }}>
           {msg && <div className="success" style={{ marginBottom: 12 }}>{msg}</div>}
+          {unmatchedReconcileItems.length > 0 && (
+            <div
+              style={{
+                marginBottom: 16,
+                padding: 12,
+                border: '1px solid #e2e8f0',
+                borderRadius: 8,
+                backgroundColor: '#fffbeb',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                <strong style={{ fontSize: 13 }}>
+                  Eşleşmeyen Pazaryeri Ürünleri ({unmatchedReconcileItems.length})
+                </strong>
+                <button
+                  type="button"
+                  style={{ ...pixaOutlineBtnStyle, padding: '2px 8px', fontSize: 12 }}
+                  onClick={() => setUnmatchedReconcileItems([])}
+                >
+                  Kapat
+                </button>
+              </div>
+              <div style={{ maxHeight: 260, overflowY: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                  <thead>
+                    <tr style={{ textAlign: 'left', borderBottom: '1px solid #cbd5e1' }}>
+                      <th style={{ padding: '4px 6px' }}>#</th>
+                      <th style={{ padding: '4px 6px' }}>Ürün Adı</th>
+                      <th style={{ padding: '4px 6px' }}>Barkod</th>
+                      <th style={{ padding: '4px 6px' }}>Stok Kodu</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {unmatchedReconcileItems.map((item, idx) => (
+                      <tr key={`${item.barcode ?? ''}-${item.stockCode ?? ''}-${idx}`} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                        <td style={{ padding: '4px 6px' }}>{idx + 1}</td>
+                        <td style={{ padding: '4px 6px' }}>{item.title || '—'}</td>
+                        <td style={{ padding: '4px 6px', fontFamily: 'monospace' }}>{item.barcode || '—'}</td>
+                        <td style={{ padding: '4px 6px', fontFamily: 'monospace' }}>{item.stockCode || '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
           {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
 
       {tab === 'settings' && (
@@ -1881,15 +1943,15 @@ export function MarketplacePanel({ me }: { me: Me }) {
                   onClick={() => setOrderStatusFilter(k.status)}
                   style={{
                     padding: '14px 16px',
-                    borderRadius: 12,
-                    background: '#ffffff',
-                    border: `1.5px solid ${active ? PIXA_NAVY : '#eaecf0'}`,
-                    boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)',
+                    borderRadius: 'var(--radius-lg)',
+                    background: 'var(--surface)',
+                    border: `1.5px solid ${active ? 'var(--accent)' : 'var(--border)'}`,
+                    boxShadow: 'var(--shadow-sm)',
                     textAlign: 'left',
                     cursor: 'pointer',
                   }}
                 >
-                  <div style={{ fontSize: 12.5, color: '#475467', fontWeight: 500 }}>{k.label}</div>
+                  <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', fontWeight: 500 }}>{k.label}</div>
                   <div style={{ fontSize: 22, fontWeight: 700, color: k.tone, marginTop: 6 }}>{k.val}</div>
                 </button>
               );
@@ -1987,27 +2049,71 @@ export function MarketplacePanel({ me }: { me: Me }) {
                     )}
                   </td>
                   <td style={{ ...pixaTdStyle, fontSize: 12.5 }}>
-                    {o.items.map((item) => (
-                      <div key={item.id} style={{ marginBottom: 6 }}>
-                        <div style={{ color: '#101828' }}>
-                          <strong>{item.variant?.sku || item.externalSku || item.externalBarcode || 'Kalem'}</strong> ×{' '}
-                          {item.quantity}
-                        </div>
-                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 4 }}>
-                          {item.allocations.map((a) => (
-                            <span
-                              key={a.id}
-                              style={pixaPillStyle(a.pickedAt ? 'success' : 'neutral')}
-                            >
-                              {a.unit.erpSerial} ({a.unit.qcGrade || '—'}) {a.pickedAt ? '✓' : '⏳'}
-                            </span>
-                          ))}
-                          {item.allocations.length === 0 && (
-                            <span className="muted">Tahsis yok</span>
+                    {o.items.map((item) => {
+                      const imgUrl = item.variant?.product?.imageUrl;
+                      const prodTitle = item.variant?.product?.name || item.productName;
+                      return (
+                        <div key={item.id} style={{ marginBottom: 8, display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+                          {imgUrl && (
+                            <img
+                              src={imgUrl}
+                              alt={prodTitle || item.variant?.sku || 'Ürün'}
+                              style={{
+                                width: 38,
+                                height: 38,
+                                objectFit: 'contain',
+                                borderRadius: 6,
+                                border: '1px solid #e4e7ec',
+                                background: '#fff',
+                                flexShrink: 0,
+                              }}
+                            />
                           )}
+                          <div style={{ minWidth: 0 }}>
+                            {prodTitle && (
+                              <div style={{ fontWeight: 600, color: '#101828', lineHeight: 1.3 }}>
+                                {prodTitle}
+                              </div>
+                            )}
+                            <div style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
+                              <strong>{item.variant?.sku || item.externalSku || item.externalBarcode || 'Kalem'}</strong> ×{' '}
+                              {item.quantity}
+                            </div>
+                            {!item.variant && (item.externalBarcode || item.externalSku) && (
+                              <button
+                                type="button"
+                                className="sm secondary"
+                                style={{ marginTop: 4 }}
+                                onClick={() =>
+                                  setInlineMatchTarget({
+                                    externalBarcode: item.externalBarcode,
+                                    externalSku: item.externalSku,
+                                    productName: item.productName,
+                                    channel: o.account.channel,
+                                    orderNumber: o.externalOrderNumber || o.externalOrderId,
+                                  })
+                                }
+                              >
+                                🔗 Katalogdan Eşleştir
+                              </button>
+                            )}
+                            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 4 }}>
+                              {item.allocations.map((a) => (
+                                <span
+                                  key={a.id}
+                                  style={pixaPillStyle(a.pickedAt ? 'success' : 'neutral')}
+                                >
+                                  {a.unit.erpSerial} ({a.unit.qcGrade || '—'}) {a.pickedAt ? '✓' : '⏳'}
+                                </span>
+                              ))}
+                              {item.allocations.length === 0 && (
+                                <span className="muted">Tahsis yok</span>
+                              )}
+                            </div>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </td>
                   <td style={pixaTdStyle}>
                     {canFulfill && o.status !== 'CANCELLED' && o.status !== 'SHIPPED' && (
@@ -2410,15 +2516,15 @@ export function MarketplacePanel({ me }: { me: Me }) {
                   onClick={() => setReturnDecisionFilter(k.filter)}
                   style={{
                     padding: '14px 16px',
-                    borderRadius: 12,
-                    background: '#ffffff',
-                    border: `1.5px solid ${active ? PIXA_NAVY : '#eaecf0'}`,
-                    boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)',
+                    borderRadius: 'var(--radius-lg)',
+                    background: 'var(--surface)',
+                    border: `1.5px solid ${active ? 'var(--accent)' : 'var(--border)'}`,
+                    boxShadow: 'var(--shadow-sm)',
                     textAlign: 'left',
                     cursor: 'pointer',
                   }}
                 >
-                  <div style={{ fontSize: 12.5, color: '#475467', fontWeight: 500 }}>{k.label}</div>
+                  <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', fontWeight: 500 }}>{k.label}</div>
                   <div style={{ fontSize: 22, fontWeight: 700, color: k.color, marginTop: 6 }}>{k.val}</div>
                 </button>
               );
@@ -3793,6 +3899,16 @@ export function MarketplacePanel({ me }: { me: Me }) {
             </div>
           </div>
         </div>
+      )}
+
+      {inlineMatchTarget && (
+        <InlineCatalogMatchModal
+          target={inlineMatchTarget}
+          onClose={() => setInlineMatchTarget(null)}
+          onMatched={() => {
+            void ordersQ.refetch();
+          }}
+        />
       )}
     </>
   );
