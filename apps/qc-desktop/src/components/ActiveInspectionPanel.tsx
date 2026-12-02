@@ -1,0 +1,525 @@
+import React from 'react';
+import { AuthMe } from '../api';
+import {
+  checkUnitWarrantyRequired,
+  countQcWords,
+  fmtDateTime,
+  formatDuration,
+  PartIssueStatus,
+  QC_GRADE_DESC,
+  QC_GRADES,
+  QC_NOTE_MAX_WORDS,
+  QcDecisionTree,
+  QueueUnit,
+} from '../qcTypes';
+import {
+  IconAlert,
+  IconBox,
+  IconCheck,
+  IconClipboard,
+  IconClock,
+  IconLayers,
+  IconPrinter,
+  IconSwap,
+  IconZap,
+} from './Icons';
+import { InteractivePartSchema } from './InteractivePartSchema';
+import { PrintableLabel } from './LabelPrintModal';
+
+interface ActiveInspectionPanelProps {
+  me: AuthMe;
+  unit: QueueUnit;
+  canWriteQc: boolean;
+  busy: boolean;
+  elapsedSeconds: number;
+  qcStep: 1 | 2 | 3;
+  setQcStep: (step: 1 | 2 | 3) => void;
+  boxStatus: 'INTACT' | 'DAMAGED' | null;
+  onSelectBoxStatus: (status: 'INTACT' | 'DAMAGED') => void;
+  schemaPartStatuses: Record<string, PartIssueStatus>;
+  onPartStatusesChange: (statuses: Record<string, PartIssueStatus>) => void;
+  scratchLevel: 'LIGHT' | 'DEEP';
+  onScratchLevelChange: (level: 'LIGHT' | 'DEEP') => void;
+  qcTree: QcDecisionTree;
+  onTreeChange: (tree: QcDecisionTree) => void;
+  grade: string;
+  onGradeChange: (grade: string) => void;
+  notes: string;
+  onNotesChange: (notes: string) => void;
+  warrantyNumber: string;
+  onWarrantyChange: (val: string) => void;
+  onNotice: (msg: string) => void;
+  onError: (msg: string) => void;
+  onSubmit: (e: React.FormEvent) => void;
+  onClose: () => void;
+  onOpenCard: (erpSerial: string) => void;
+  onOpenReassign: () => void;
+  onOpenPrintPreview: (labels: PrintableLabel[]) => void;
+}
+
+export function ActiveInspectionPanel({
+  me,
+  unit,
+  canWriteQc,
+  busy,
+  elapsedSeconds,
+  qcStep,
+  setQcStep,
+  boxStatus,
+  onSelectBoxStatus,
+  schemaPartStatuses,
+  onPartStatusesChange,
+  scratchLevel,
+  onScratchLevelChange,
+  qcTree,
+  onTreeChange,
+  grade,
+  onGradeChange,
+  notes,
+  onNotesChange,
+  warrantyNumber,
+  onWarrantyChange,
+  onNotice,
+  onError,
+  onSubmit,
+  onClose,
+  onOpenCard,
+  onOpenReassign,
+  onOpenPrintPreview,
+}: ActiveInspectionPanelProps) {
+  const prodId = unit.variant?.product?.id ?? null;
+  const statusVals = Object.values(schemaPartStatuses);
+  const scratchCount = statusVals.filter((v) => v === 'SCRATCH').length;
+  const damagedCount = statusVals.filter((v) => v === 'DAMAGED').length;
+  const missingCount = statusVals.filter((v) => v === 'MISSING').length;
+  const markedCount = statusVals.length;
+  const wordCount = countQcWords(notes);
+  const warrantyReq = checkUnitWarrantyRequired(unit);
+
+  return (
+    <form className="card flush card-active-inspection" onSubmit={onSubmit}>
+      <div className="card-header">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <h2 className="card-title">
+            <span>Aktif QC Muayenesi</span>
+            <span className="code-pill">{unit.erpSerial}</span>
+          </h2>
+          {unit.isPriorityQc && <span className="badge priority">SİPARİŞİ VAR — ÖNCELİKLİ</span>}
+          {unit.qcStartedAt && (
+            <span className="badge info" style={{ gap: 5 }}>
+              <IconClock size={12} />
+              <span>Süre: {formatDuration(elapsedSeconds)}</span>
+            </span>
+          )}
+        </div>
+
+        <div className="toolbar">
+          {canWriteQc && (
+            <button
+              type="button"
+              className="sm warn"
+              onClick={onOpenReassign}
+              title="Kutu içinden farklı renk/model ürün çıktıysa ERP serisine bağlı EAN / SKU / ürünü zorunlu yorumla değiştirin"
+            >
+              <IconSwap size={14} />
+              <span>Ürün / EAN / SKU Değiştir</span>
+            </button>
+          )}
+          <button type="button" className="sm secondary" onClick={onClose}>
+            Kapat
+          </button>
+        </div>
+      </div>
+
+      <div className="card-body">
+        <div className="meta-grid" style={{ marginBottom: 16 }}>
+          <div className="meta-item">
+            <label>Ürün Adı</label>
+            <div className="meta-value" style={{ fontWeight: 600 }}>
+              {unit.variant.product.name}
+            </div>
+            {unit.categoryPath && unit.categoryPath.length > 0 && (
+              <span className="category-path" style={{ marginTop: 4 }}>
+                {unit.categoryPath.join(' › ')}
+              </span>
+            )}
+          </div>
+
+          <div className="meta-item">
+            <label>SKU / Barkod</label>
+            <div className="meta-value">
+              <span className="code-pill">{unit.variant.sku}</span>{' '}
+              <span className="code-pill">
+                {unit.barcodeCode ?? unit.variant.barcodes[0]?.code ?? unit.variant.sku}
+              </span>
+            </div>
+          </div>
+
+          <div className="meta-item">
+            <label>Muayeneyi Yapan KK Personeli</label>
+            <div className="meta-value">
+              <strong>{unit.inspectorName || me.fullName || 'Kalite Kontrol Personeli'}</strong>
+            </div>
+          </div>
+
+          <div className="meta-item">
+            <label>Teslim Alma Saati (KK Elemanı)</label>
+            <div className="meta-value">{fmtDateTime(unit.qcStartedAt)}</div>
+          </div>
+
+          <div className="meta-item" style={{ gridColumn: '1 / -1' }}>
+            <label>Depodan Teslim Eden ve KK Teslim Alan</label>
+            <div className="meta-value" style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              {unit.latestTransfer ? (
+                <>
+                  <span>
+                    Depo: <strong>{unit.latestTransfer.handedOverByName ?? 'Depo Sorumlusu'}</strong>
+                  </span>
+                  <span aria-hidden="true">→</span>
+                  <span>
+                    KK: <strong>{unit.latestTransfer.acceptedByName ?? 'KK Sorumlusu'}</strong>
+                  </span>
+                  <span className="muted">({unit.latestTransfer.transferNo})</span>
+                </>
+              ) : (
+                <span className="muted">Teslim zinciri kaydı hazırlanıyor</span>
+              )}
+              <button
+                type="button"
+                className="sm secondary"
+                style={{ marginLeft: 'auto' }}
+                onClick={() => onOpenCard(unit.erpSerial)}
+              >
+                <IconClipboard size={14} />
+                <span>Detaylı Muayene Kartı ve Zincir</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="qc-steps">
+          <div className={`step-card ${qcStep === 1 ? 'open' : ''}`}>
+            <button type="button" className="step-head" aria-expanded={qcStep === 1} onClick={() => setQcStep(1)}>
+              <span className="step-head-title">
+                <IconBox size={16} />
+                <span>1. Kutu İncelemesi</span>
+              </span>
+              <span
+                className={`badge ${
+                  boxStatus === 'DAMAGED' ? 'WARNING' : boxStatus === 'INTACT' ? 'ACTIVE' : 'DRAFT'
+                }`}
+              >
+                {boxStatus === 'INTACT' ? 'Kutu Sağlam' : boxStatus === 'DAMAGED' ? 'Kutu Hasarlı' : 'Seçim Bekliyor'}
+              </span>
+            </button>
+            {qcStep === 1 && (
+              <div className="step-body">
+                <div className="decision-row">
+                  <span style={{ fontSize: 13.5, fontWeight: 500 }}>Kutu sağlam mı, hasar almış mı? *</span>
+                  <div className="toolbar">
+                    <button
+                      type="button"
+                      aria-pressed={boxStatus === 'INTACT'}
+                      className={boxStatus === 'INTACT' ? 'btn primary' : 'btn'}
+                      onClick={() => onSelectBoxStatus('INTACT')}
+                    >
+                      <IconCheck size={15} />
+                      <span>Kutu Sağlam</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={boxStatus === 'DAMAGED'}
+                      className={boxStatus === 'DAMAGED' ? 'btn danger' : 'btn'}
+                      onClick={() => onSelectBoxStatus('DAMAGED')}
+                    >
+                      <IconAlert size={15} />
+                      <span>Kutu Hasar Almış</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className={`step-card ${qcStep === 2 ? 'open' : ''}`}>
+            <button type="button" className="step-head" aria-expanded={qcStep === 2} onClick={() => setQcStep(2)}>
+              <span className="step-head-title">
+                <IconLayers size={16} />
+                <span>2. Ürün İçeriği ve Parça İncelemesi</span>
+              </span>
+              <span className={`badge ${markedCount > 0 ? 'WARNING' : 'ACTIVE'}`}>
+                {markedCount === 0 ? 'Tüm Parçalar Tam / Sağlam' : `${markedCount} Parça İşaretli`}
+              </span>
+            </button>
+            {qcStep === 2 && (
+              <div className="step-body">
+                <div className="muted" style={{ fontSize: 12.5 }}>
+                  Sağdaki parça listesinden sorunlu parçaları <strong>Çizik</strong>, <strong>Kırık</strong> veya <strong>Yok</strong> olarak işaretleyin. Küçük detaylar için 4x Büyüteç kullanabilirsiniz.
+                </div>
+
+                {prodId && (
+                  <InteractivePartSchema
+                    key={`${unit.id}-${prodId}`}
+                    productId={prodId}
+                    unitId={unit.id}
+                    unitGrade={unit.qcGrade ?? grade}
+                    onNotice={onNotice}
+                    onError={onError}
+                    onPartStatusesChange={onPartStatusesChange}
+                  />
+                )}
+
+                {scratchCount > 0 && (
+                  <div className="subquestion-box warn">
+                    <span>Çizik işaretlenen parça(lar) için çizik seviyesi nedir?</span>
+                    <div className="toolbar">
+                      <button
+                        type="button"
+                        aria-pressed={scratchLevel === 'LIGHT'}
+                        className={scratchLevel === 'LIGHT' ? 'sm primary' : 'sm'}
+                        onClick={() => onScratchLevelChange('LIGHT')}
+                      >
+                        Kılcal / Hafif (C)
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={scratchLevel === 'DEEP'}
+                        className={scratchLevel === 'DEEP' ? 'sm danger' : 'sm'}
+                        onClick={() => onScratchLevelChange('DEEP')}
+                      >
+                        Derin / Belirgin (D)
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {damagedCount > 0 && (
+                  <div className="subquestion-box danger">
+                    <span>Kırık parçanın durumu ürünün çalışmasını / ana işlevini engelliyor mu?</span>
+                    <div className="toolbar">
+                      <button
+                        type="button"
+                        aria-pressed={!qcTree.damageBlocksFunction}
+                        className={!qcTree.damageBlocksFunction ? 'sm primary' : 'sm'}
+                        onClick={() => onTreeChange({ ...qcTree, damageBlocksFunction: false })}
+                      >
+                        Hayır, Kozmetik (D2)
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={qcTree.damageBlocksFunction}
+                        className={qcTree.damageBlocksFunction ? 'sm danger' : 'sm'}
+                        onClick={() => onTreeChange({ ...qcTree, damageBlocksFunction: true })}
+                      >
+                        Evet, Engelliyor (E2)
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {missingCount > 0 && (
+                  <div className="subquestion-box neutral">
+                    <span>Eksik (Yok) parça ürünün kullanımını / çalışmasını engelliyor mu?</span>
+                    <div className="toolbar">
+                      <button
+                        type="button"
+                        aria-pressed={!qcTree.missingBlocksFunction}
+                        className={!qcTree.missingBlocksFunction ? 'sm primary' : 'sm'}
+                        onClick={() => onTreeChange({ ...qcTree, missingBlocksFunction: false })}
+                      >
+                        Hayır, Engel Değil (D3)
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={qcTree.missingBlocksFunction}
+                        className={qcTree.missingBlocksFunction ? 'sm danger' : 'sm'}
+                        onClick={() => onTreeChange({ ...qcTree, missingBlocksFunction: true })}
+                      >
+                        Evet, Kullanıma Engel (E3)
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button type="button" className="btn primary" onClick={() => setQcStep(3)}>
+                    Fonksiyon Testine Geç
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className={`step-card ${qcStep === 3 ? 'open' : ''}`}>
+            <button type="button" className="step-head" aria-expanded={qcStep === 3} onClick={() => setQcStep(3)}>
+              <span className="step-head-title">
+                <IconZap size={16} />
+                <span>3. Fonksiyon Testi ve Kalite Derecesi</span>
+              </span>
+              <span className="badge ACTIVE">Önerilen Derece: {grade}</span>
+            </button>
+            {qcStep === 3 && (
+              <div className="step-body">
+                <div className="decision-row">
+                  <strong style={{ fontSize: 13 }}>Ürün elektrik alıyor ve açılıyor mu?</strong>
+                  <div className="toolbar">
+                    <button
+                      type="button"
+                      aria-pressed={qcTree.powersOn}
+                      className={qcTree.powersOn ? 'sm primary' : 'sm'}
+                      onClick={() => onTreeChange({ ...qcTree, powersOn: true })}
+                    >
+                      Evet
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={!qcTree.powersOn}
+                      className={!qcTree.powersOn ? 'sm danger' : 'sm'}
+                      onClick={() => onTreeChange({ ...qcTree, powersOn: false })}
+                    >
+                      Hayır (E1)
+                    </button>
+                  </div>
+                </div>
+
+                <div className="decision-row">
+                  <strong style={{ fontSize: 13 }}>Ürün ana işlevini yerine getiriyor mu?</strong>
+                  <div className="toolbar">
+                    <button
+                      type="button"
+                      aria-pressed={qcTree.functionsProperly}
+                      className={qcTree.functionsProperly ? 'sm primary' : 'sm'}
+                      onClick={() => onTreeChange({ ...qcTree, functionsProperly: true })}
+                    >
+                      Evet
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={!qcTree.functionsProperly}
+                      className={!qcTree.functionsProperly ? 'sm danger' : 'sm'}
+                      onClick={() => onTreeChange({ ...qcTree, functionsProperly: false })}
+                    >
+                      Hayır (E)
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    padding: '9px 12px',
+                    borderRadius: 8,
+                    background: 'var(--ok-bg)',
+                    border: '1px solid var(--ok-border)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                  }}
+                >
+                  <span style={{ fontSize: 13, fontWeight: 600 }}>Hesaplanan Kalite Derecesi:</span>
+                  <span className="badge ACTIVE" style={{ fontSize: 13 }}>
+                    Derece {grade}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="row">
+          <div className="field">
+            <label htmlFor="qc-grade-select">Kalite Derecesi *</label>
+            <select id="qc-grade-select" value={grade} onChange={(e) => onGradeChange(e.target.value)}>
+              {QC_GRADES.map((g) => (
+                <option key={g} value={g}>
+                  {g} — {QC_GRADE_DESC[g] ?? g}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field" style={{ flex: 2 }}>
+            <label htmlFor="qc-notes-input" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span>QC Yorumu * (En fazla {QC_NOTE_MAX_WORDS} kelime)</span>
+              <span
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  color: wordCount > QC_NOTE_MAX_WORDS ? 'var(--danger)' : 'var(--muted)',
+                }}
+              >
+                {wordCount} / {QC_NOTE_MAX_WORDS} kelime
+              </span>
+            </label>
+            <input
+              id="qc-notes-input"
+              required
+              value={notes}
+              onChange={(e) => onNotesChange(e.target.value)}
+              placeholder="Kozmetik, kutu, aksesuar veya arıza/servis gözlemi…"
+            />
+            {wordCount > QC_NOTE_MAX_WORDS && (
+              <div className="field-error">Yorum {QC_NOTE_MAX_WORDS} kelime sınırını aşıyor.</div>
+            )}
+          </div>
+        </div>
+
+        <div className="row" style={{ marginTop: 2 }}>
+          <div className="field" style={{ maxWidth: 540 }}>
+            <label
+              htmlFor="qc-warranty-input"
+              style={{
+                color: warrantyReq ? 'var(--warn)' : undefined,
+                fontWeight: warrantyReq ? 700 : undefined,
+              }}
+            >
+              Garanti Numarası {warrantyReq ? '* (Bu ürün grubu için zorunlu)' : '(Opsiyonel · Bu ERP seriye özel)'}
+            </label>
+            <input
+              id="qc-warranty-input"
+              className="mono"
+              required={warrantyReq}
+              value={warrantyNumber}
+              onChange={(e) => onWarrantyChange(e.target.value)}
+              placeholder={warrantyReq ? 'Garanti belgesi / seri numarasını okutun…' : 'Varsa garanti numarasını girin…'}
+              style={warrantyReq ? { borderColor: 'var(--warn)', background: 'var(--warn-bg)' } : undefined}
+            />
+            {warrantyReq && (
+              <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                Robot süpürge, mutfak ürünleri, kahve/espresso makineleri ve PC ürünlerinde zorunludur; muayene kartında ve serviste görünür.
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="toolbar" style={{ marginTop: 6 }}>
+          <button
+            type="submit"
+            className="btn primary"
+            disabled={busy || wordCount > QC_NOTE_MAX_WORDS || !notes.trim()}
+          >
+            <IconCheck size={16} />
+            <span>{busy ? 'Kaydediliyor…' : `QC Tamamla ve Derece ${grade} Etiketi Bas`}</span>
+          </button>
+          <button
+            type="button"
+            className="btn secondary"
+            onClick={() =>
+              onOpenPrintPreview([
+                {
+                  unitId: unit.id,
+                  erpSerial: unit.erpSerial,
+                  barcodeCode: unit.barcodeCode ?? unit.variant.barcodes[0]?.code ?? unit.variant.sku,
+                  productName: unit.variant.product.name,
+                  grade,
+                },
+              ])
+            }
+          >
+            <IconPrinter size={15} />
+            <span>Etiketi Önizle (50×30 mm)</span>
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+}

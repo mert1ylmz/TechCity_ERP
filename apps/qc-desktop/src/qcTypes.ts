@@ -1,3 +1,131 @@
+export interface PersonRef {
+  id: string;
+  name: string;
+  fullName?: string;
+}
+
+export interface TransferRow {
+  id: string;
+  transferNo: string;
+  status: string;
+  handedOverAt?: string | null;
+  acceptedAt?: string | null;
+  handedOverBy?: PersonRef | null;
+  handedOverTo?: PersonRef | null;
+  items: Array<{
+    id: string;
+    unitId: string;
+    erpSerial: string;
+    barcodeCode: string;
+    productName: string;
+  }>;
+}
+
+export interface QueueUnit {
+  id: string;
+  erpSerial: string;
+  barcodeCode: string | null;
+  status: string;
+  isPriorityQc?: boolean;
+  qcGrade: string | null;
+  qcNotes: string | null;
+  qcStartedAt?: string | null;
+  qcCompletedAt?: string | null;
+  warrantyNumber?: string | null;
+  warrantyRequired?: boolean;
+  inspectorName?: string | null;
+  categoryPath?: string[];
+  qcStartedBy?: { id: string; name: string } | null;
+  qcCompletedBy?: { id: string; name: string } | null;
+  latestTransfer?: {
+    id: string;
+    transferNo: string;
+    handedOverAt?: string | null;
+    acceptedAt?: string | null;
+    handedOverByName?: string | null;
+    acceptedByName?: string | null;
+  } | null;
+  pendingRelease?: {
+    id: string;
+    releaseNo: string;
+    releasedAt?: string | null;
+    releasedByName?: string | null;
+    receivedByName?: string | null;
+  } | null;
+  variant: {
+    sku: string;
+    product: { id: string; name: string; model?: string | null; categoryId?: string | null; brandId?: string | null };
+    barcodes: Array<{ code: string }>;
+  };
+}
+
+export interface ReleaseRow {
+  id: string;
+  releaseNo: string;
+  status: string;
+  releasedAt: string;
+  acceptedAt?: string | null;
+  note?: string | null;
+  releasedBy?: { id: string; name: string } | null;
+  receivedBy?: { id: string; name: string } | null;
+  itemCount: number;
+}
+
+export interface ReturnRow {
+  id: string;
+  transferNo: string;
+  status: string;
+  note?: string | null;
+  createdAt: string;
+  acceptedAt?: string | null;
+  fromUserId?: string;
+  toUserId?: string;
+  fromName: string;
+  toName: string;
+  items: Array<{
+    unitId: string;
+    erpSerial: string;
+    unitStatus?: string;
+    productName: string;
+    locationCode?: string | null;
+  }>;
+}
+
+export interface CheckpointTemplate {
+  id: string;
+  title: string;
+  productId?: string | null;
+  categoryId: string | null;
+  brandId: string | null;
+  isActive: boolean;
+}
+
+export interface ReassignVariantHit {
+  variantId: string;
+  sku: string;
+  productId: string;
+  productName: string;
+  model: string | null;
+  imageUrl: string | null;
+  primaryBarcode: string;
+  barcodes: string[];
+}
+
+export interface StaffMember {
+  id: string;
+  fullName: string;
+  roles: string[];
+}
+
+export interface QcBenchmark {
+  myAvgSeconds: number;
+  myCompletedCount: number;
+  teamAvgSeconds: number;
+  teamCompletedCount: number;
+}
+
+export type TabKey = 'handover' | 'inspect' | 'release' | 'eod_return';
+
 export const UNIT_STATUS_TR: Record<string, string> = {
   PRE_ACCEPTED: 'Dış Kabul (Yolda)',
   STAGING: 'İç Kabul Deposunda',
@@ -76,6 +204,25 @@ export const QC_GRADE_DESC: Record<string, string> = {
   E4: 'Tamamen kırık / hurda paramparça',
   E5: 'Kilitli ürünler (iCloud kilidi vb.)',
   E6: 'Farklı / sahte / boş ürün, kullanılamaz',
+};
+
+export const GRADE_STYLE_MAP: Record<string, { bg: string; color: string; border: string }> = {
+  A: { bg: '#ecfdf5', color: '#047857', border: '#10b981' },
+  B: { bg: '#eff6ff', color: '#1d4ed8', border: '#3b82f6' },
+  C: { bg: '#fefce8', color: '#a16207', border: '#eab308' },
+  D: { bg: '#fff7ed', color: '#c2410c', border: '#f97316' },
+  D1: { bg: '#fff7ed', color: '#c2410c', border: '#f97316' },
+  D2: { bg: '#fff7ed', color: '#c2410c', border: '#f97316' },
+  D3: { bg: '#fff7ed', color: '#c2410c', border: '#f97316' },
+  D4: { bg: '#fff7ed', color: '#9a3412', border: '#ea580c' },
+  D5: { bg: '#fff7ed', color: '#9a3412', border: '#ea580c' },
+  E: { bg: '#fef2f2', color: '#b91c1c', border: '#ef4444' },
+  E1: { bg: '#fef2f2', color: '#b91c1c', border: '#ef4444' },
+  E2: { bg: '#fef2f2', color: '#b91c1c', border: '#ef4444' },
+  E3: { bg: '#fef2f2', color: '#b91c1c', border: '#ef4444' },
+  E4: { bg: '#fef2f2', color: '#991b1b', border: '#dc2626' },
+  E5: { bg: '#fef2f2', color: '#991b1b', border: '#dc2626' },
+  E6: { bg: '#fef2f2', color: '#991b1b', border: '#dc2626' },
 };
 
 export const QC_NOTE_MAX_WORDS = 30;
@@ -176,4 +323,51 @@ export function computeGradeFromSteps(
     'A',
   );
   return { syncedTree, grade: worstGrade };
+}
+
+export function formatDuration(sec: number): string {
+  if (!sec || sec <= 0) return '—';
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m > 0 ? `${m} dk ${s} sn` : `${s} sn`;
+}
+
+export function fmtDateTime(iso?: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('tr-TR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+export function fmtShortDate(iso?: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('tr-TR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function initials(name?: string | null): string {
+  if (!name) return 'KK';
+  return (
+    name
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((p) => p[0].toUpperCase())
+      .join('') || 'KK'
+  );
 }

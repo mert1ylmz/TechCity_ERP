@@ -1,8 +1,10 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../api';
-import { UNIT_STATUS_TR } from '../qcTypes';
+import { fmtShortDate, GRADE_STYLE_MAP, UNIT_STATUS_TR } from '../qcTypes';
+import { IconClipboard, IconPrinter, IconShield, IconSwap } from './Icons';
 import { LabelPrintModal, PrintableLabel } from './LabelPrintModal';
+import { Modal } from './Modal';
 
 export interface HandoverStep {
   step: number;
@@ -72,34 +74,11 @@ interface QcCardModalProps {
   onClose: () => void;
 }
 
-function fmtDate(iso?: string | null) {
-  if (!iso) return '—';
-  return new Date(iso).toLocaleString('tr-TR', {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
-const STEP_STATUS_BADGE: Record<HandoverStep['status'], { label: string; bg: string; color: string; border: string }> = {
-  COMPLETED: { label: 'Tamamlandı', bg: '#ecfdf5', color: '#059669', border: '#a7f3d0' },
-  IN_PROGRESS: { label: 'Muayene Sürüyor', bg: '#eff6ff', color: '#2563eb', border: '#bfdbfe' },
-  WAITING: { label: 'Onay Bekliyor', bg: '#fffbeb', color: '#d97706', border: '#fde68a' },
-  PENDING: { label: 'Henüz Başlamadı', bg: '#f8fafc', color: '#64748b', border: '#e2e8f0' },
-};
-
-const GRADE_COLORS: Record<string, { bg: string; color: string; border: string }> = {
-  A: { bg: '#ecfdf5', color: '#047857', border: '#10b981' },
-  B: { bg: '#eff6ff', color: '#1d4ed8', border: '#3b82f6' },
-  C: { bg: '#fefce8', color: '#a16207', border: '#eab308' },
-  D1: { bg: '#fff7ed', color: '#c2410c', border: '#f97316' },
-  D2: { bg: '#fff7ed', color: '#c2410c', border: '#f97316' },
-  D3: { bg: '#fff7ed', color: '#c2410c', border: '#f97316' },
-  E1: { bg: '#fef2f2', color: '#b91c1c', border: '#ef4444' },
-  E2: { bg: '#fef2f2', color: '#b91c1c', border: '#ef4444' },
-  E3: { bg: '#fef2f2', color: '#b91c1c', border: '#ef4444' },
+const STEP_STATUS_BADGE: Record<HandoverStep['status'], { label: string; className: string }> = {
+  COMPLETED: { label: 'Tamamlandı', className: 'badge ok' },
+  IN_PROGRESS: { label: 'Muayene Sürüyor', className: 'badge info' },
+  WAITING: { label: 'Onay Bekliyor', className: 'badge warn' },
+  PENDING: { label: 'Henüz Başlamadı', className: 'badge neutral' },
 };
 
 export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
@@ -111,40 +90,32 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
   });
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div
-        className="modal"
-        onClick={(e) => e.stopPropagation()}
-        style={{ maxWidth: 860, width: '95%', maxHeight: '90vh', overflowY: 'auto' }}
+    <>
+      <Modal
+        onClose={onClose}
+        maxWidth={860}
+        width="95%"
+        closeButtonLabel="Muayene kartını kapat"
+        title={
+          <>
+            <IconClipboard size={18} />
+            <span>Kalite Kontrol Muayene Kartı</span>
+            <span className="code-pill">{identifier}</span>
+          </>
+        }
+        subtitle="Cihaz kabul, muayene, derece kararı ve depo teslimat zinciri kaydı"
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-          <div>
-            <h2 style={{ margin: 0, fontSize: 18, display: 'flex', alignItems: 'center', gap: 10 }}>
-              <span>📋 Kalite Kontrol Muayene Kartı</span>
-              <span className="code-pill" style={{ fontSize: 15, padding: '3px 8px' }}>
-                {identifier}
-              </span>
-            </h2>
-            <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
-              Cihaz kabul, muayene, derece kararı ve depo teslimat zinciri kaydı
-            </p>
-          </div>
-          <button type="button" className="btn-icon" onClick={onClose} style={{ fontSize: 18, border: 'none', background: 'none', cursor: 'pointer' }}>
-            ✕
-          </button>
-        </div>
-
-        {isLoading && <div className="card muted">Muayene kartı ve teslim zinciri yükleniyor…</div>}
+        {isLoading && <div className="sub-card muted">Muayene kartı ve teslim zinciri yükleniyor…</div>}
 
         {error && (
-          <div className="error" style={{ marginBottom: 16 }}>
+          <div className="error" role="alert">
             Muayene kartı yüklenemedi: {(error as Error).message}
           </div>
         )}
 
         {data && (
           <>
-            <div className="card" style={{ padding: '16px 18px', marginBottom: 16, backgroundColor: '#fbfcfd' }}>
+            <div className="sub-card" style={{ marginBottom: 16 }}>
               <div className="meta-grid" style={{ rowGap: 12 }}>
                 <div className="meta-item">
                   <label>Ürün Adı</label>
@@ -168,10 +139,10 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
                           padding: '4px 12px',
                           borderRadius: 6,
                           fontWeight: 700,
-                          fontSize: 14,
-                          backgroundColor: GRADE_COLORS[data.unit.qcGrade]?.bg ?? '#f1f5f9',
-                          color: GRADE_COLORS[data.unit.qcGrade]?.color ?? '#334155',
-                          border: `1.5px solid ${GRADE_COLORS[data.unit.qcGrade]?.border ?? '#cbd5e1'}`,
+                          fontSize: 13.5,
+                          backgroundColor: GRADE_STYLE_MAP[data.unit.qcGrade]?.bg ?? '#f1f5f9',
+                          color: GRADE_STYLE_MAP[data.unit.qcGrade]?.color ?? '#334155',
+                          border: `1.5px solid ${GRADE_STYLE_MAP[data.unit.qcGrade]?.border ?? '#cbd5e1'}`,
                         }}
                       >
                         Derece {data.unit.qcGrade}
@@ -193,20 +164,20 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
                 </div>
 
                 <div className="meta-item">
-                  <label>Cihaz Durumu &amp; Konumu</label>
-                  <div className="meta-value">
+                  <label>Cihaz Durumu ve Konumu</label>
+                  <div className="meta-value" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <span className="badge neutral">{UNIT_STATUS_TR[data.unit.status] ?? data.unit.status}</span>
                     {data.unit.location && (
-                      <span className="muted" style={{ fontSize: 12.5, marginLeft: 8 }}>
-                        📍 {data.unit.location.warehouse?.name ?? 'Depo'} / {data.unit.location.code}
+                      <span className="muted" style={{ fontSize: 12.5 }}>
+                        {data.unit.location.warehouse?.name ?? 'Depo'} / {data.unit.location.code}
                       </span>
                     )}
                   </div>
                 </div>
 
                 <div className="meta-item" style={{ gridColumn: '1 / -1' }}>
-                  <label>KK Yorumu / Kozmetik &amp; Fonksiyonel Not</label>
-                  <div className="meta-value" style={{ fontSize: 13.5, fontStyle: data.unit.qcNotes ? 'normal' : 'italic' }}>
+                  <label>KK Yorumu ve Kozmetik / Fonksiyonel Not</label>
+                  <div className="meta-value" style={{ fontStyle: data.unit.qcNotes ? 'normal' : 'italic' }}>
                     {data.unit.qcNotes || <span className="muted">Muayene notu girilmemiş.</span>}
                   </div>
                 </div>
@@ -215,8 +186,19 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
                   <div className="meta-item">
                     <label>Garanti Numarası (Bu ERP Seriye Özel)</label>
                     <div className="meta-value">
-                      <span className="code-pill" style={{ background: '#eff6ff', color: '#1d4ed8', fontWeight: 700 }}>
-                        🛡️ {data.unit.warrantyNumber}
+                      <span
+                        className="code-pill"
+                        style={{
+                          background: 'var(--accent-soft)',
+                          color: 'var(--accent)',
+                          borderColor: '#bfdbfe',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 5,
+                        }}
+                      >
+                        <IconShield size={13} />
+                        <span>{data.unit.warrantyNumber}</span>
                       </span>
                     </div>
                   </div>
@@ -226,11 +208,25 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
 
             {data.variantChanges && data.variantChanges.length > 0 && (
               <div
-                className="card"
-                style={{ padding: '14px 18px', marginBottom: 16, borderLeft: '4px solid #f59e0b', background: '#fffbeb' }}
+                className="sub-card"
+                style={{
+                  marginBottom: 16,
+                  borderColor: 'var(--warn-border)',
+                  background: 'var(--warn-bg)',
+                }}
               >
-                <h3 style={{ margin: '0 0 10px', fontSize: 14, color: '#92400e' }}>
-                  🔄 Ürün / EAN / SKU Değişim Geçmişi ({data.variantChanges.length} kayıt)
+                <h3
+                  style={{
+                    margin: '0 0 10px',
+                    fontSize: 14,
+                    color: 'var(--warn)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                  }}
+                >
+                  <IconSwap size={15} />
+                  <span>Ürün / EAN / SKU Değişim Geçmişi ({data.variantChanges.length} kayıt)</span>
                 </h3>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   {data.variantChanges.map((vc) => (
@@ -239,27 +235,27 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
                       style={{
                         padding: '8px 12px',
                         borderRadius: 6,
-                        background: '#fff',
-                        border: '1px solid #fde68a',
+                        background: '#ffffff',
+                        border: '1px solid var(--warn-border)',
                         fontSize: 13,
                       }}
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
-                        <strong>👤 {vc.actorName}</strong>
-                        <span className="muted" style={{ fontSize: 12 }}>{fmtDate(vc.at)}</span>
+                        <strong>{vc.actorName}</strong>
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          {fmtShortDate(vc.at)}
+                        </span>
                       </div>
-                      <div style={{ color: '#1e293b' }}>{vc.note || '—'}</div>
+                      <div style={{ color: 'var(--text-secondary)' }}>{vc.note || '—'}</div>
                     </div>
                   ))}
                 </div>
               </div>
             )}
 
-            <div className="card" style={{ padding: '18px 20px', marginBottom: 16 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
-                <h3 style={{ margin: 0, fontSize: 15, display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <span>⛓️ Depo ⇄ Kalite Kontrol Personel &amp; Teslimat Zinciri</span>
-                </h3>
+            <div className="card" style={{ marginBottom: 16 }}>
+              <div className="card-header">
+                <h3 className="card-title">Depo ve Kalite Kontrol Teslimat Zinciri</h3>
                 <span className="muted" style={{ fontSize: 12 }}>
                   Kronolojik Süreç Takibi
                 </span>
@@ -267,18 +263,25 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 {data.handoverChain.map((step) => {
-                  const badgeStyle = STEP_STATUS_BADGE[step.status];
+                  const badge = STEP_STATUS_BADGE[step.status];
                   return (
                     <div
                       key={step.step}
                       style={{
                         display: 'flex',
                         alignItems: 'flex-start',
-                        gap: 14,
+                        gap: 12,
                         padding: '12px 14px',
                         borderRadius: 8,
-                        border: `1px solid ${step.status === 'COMPLETED' ? '#e2e8f0' : step.status === 'IN_PROGRESS' ? '#bfdbfe' : '#f1f5f9'}`,
-                        backgroundColor: step.status === 'IN_PROGRESS' ? '#f8faff' : step.status === 'COMPLETED' ? '#fafbfc' : '#fff',
+                        border: `1px solid ${
+                          step.status === 'IN_PROGRESS' ? '#bfdbfe' : 'var(--border)'
+                        }`,
+                        backgroundColor:
+                          step.status === 'IN_PROGRESS'
+                            ? 'var(--accent-soft)'
+                            : step.status === 'COMPLETED'
+                              ? 'var(--surface-subtle)'
+                              : '#ffffff',
                       }}
                     >
                       <div
@@ -286,13 +289,17 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
                           width: 28,
                           height: 28,
                           borderRadius: '50%',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          fontSize: 13,
+                          display: 'grid',
+                          placeItems: 'center',
+                          fontSize: 12.5,
                           fontWeight: 700,
-                          backgroundColor: step.status === 'COMPLETED' ? '#10b981' : step.status === 'IN_PROGRESS' ? '#2563eb' : '#cbd5e1',
-                          color: '#fff',
+                          backgroundColor:
+                            step.status === 'COMPLETED'
+                              ? 'var(--ok)'
+                              : step.status === 'IN_PROGRESS'
+                                ? 'var(--accent)'
+                                : '#cbd5e1',
+                          color: step.status === 'PENDING' ? '#0f172a' : '#ffffff',
                           flexShrink: 0,
                           marginTop: 2,
                         }}
@@ -301,56 +308,75 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
                       </div>
 
                       <div style={{ flex: 1, minWidth: 200 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 4 }}>
-                          <span style={{ fontWeight: 600, fontSize: 14, color: '#1e293b' }}>
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: 8,
+                            marginBottom: 4,
+                          }}
+                        >
+                          <span style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--text)' }}>
                             {step.title}
                           </span>
-                          <span
-                            style={{
-                              fontSize: 11.5,
-                              fontWeight: 600,
-                              padding: '2px 8px',
-                              borderRadius: 4,
-                              backgroundColor: badgeStyle.bg,
-                              color: badgeStyle.color,
-                              border: `1px solid ${badgeStyle.border}`,
-                            }}
-                          >
-                            {badgeStyle.label}
-                          </span>
+                          <span className={badge.className}>{badge.label}</span>
                         </div>
 
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', fontSize: 13, color: '#475569' }}>
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 14,
+                            flexWrap: 'wrap',
+                            fontSize: 13,
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
                           <div>
-                            <span className="muted" style={{ fontSize: 12 }}>{step.roleLabel}:</span>{' '}
+                            <span className="muted" style={{ fontSize: 12 }}>
+                              {step.roleLabel}:
+                            </span>{' '}
                             <strong>{step.personName || <span className="muted">Henüz atanmadı</span>}</strong>
                           </div>
 
                           {step.date && (
                             <div>
-                              <span className="muted" style={{ fontSize: 12 }}>Tarih:</span>{' '}
-                              <span>{fmtDate(step.date)}</span>
+                              <span className="muted" style={{ fontSize: 12 }}>
+                                Tarih:
+                              </span>{' '}
+                              <span>{fmtShortDate(step.date)}</span>
                             </div>
                           )}
 
                           {step.docNo && (
                             <div>
-                              <span className="muted" style={{ fontSize: 12 }}>Belge No:</span>{' '}
+                              <span className="muted" style={{ fontSize: 12 }}>
+                                Belge No:
+                              </span>{' '}
                               <span className="code-pill">{step.docNo}</span>
                             </div>
                           )}
 
                           {step.grade && (
                             <div>
-                              <span className="muted" style={{ fontSize: 12 }}>Derece:</span>{' '}
+                              <span className="muted" style={{ fontSize: 12 }}>
+                                Derece:
+                              </span>{' '}
                               <strong>Derece {step.grade}</strong>
                             </div>
                           )}
 
                           {step.locationCode && (
                             <div>
-                              <span className="muted" style={{ fontSize: 12 }}>Hedef Raf:</span>{' '}
-                              <strong>{step.warehouseName ? `${step.warehouseName} / ` : ''}{step.locationCode}</strong>
+                              <span className="muted" style={{ fontSize: 12 }}>
+                                Hedef Raf:
+                              </span>{' '}
+                              <strong>
+                                {step.warehouseName ? `${step.warehouseName} / ` : ''}
+                                {step.locationCode}
+                              </strong>
                             </div>
                           )}
                         </div>
@@ -368,25 +394,35 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
             </div>
 
             {data.inspections.length > 0 && (
-              <div className="card" style={{ padding: '16px 18px', marginBottom: 16 }}>
-                <h3 style={{ margin: '0 0 12px', fontSize: 14 }}>Muayene &amp; Yönetici Düzeltme Tarihçesi ({data.inspections.length} kayıt)</h3>
+              <div className="card" style={{ marginBottom: 16 }}>
+                <div className="card-header">
+                  <h3 className="card-title">
+                    Muayene ve Yönetici Düzeltme Tarihçesi ({data.inspections.length} kayıt)
+                  </h3>
+                </div>
                 <div className="table-wrap">
                   <table>
                     <thead>
                       <tr>
                         <th>Tarih</th>
-                        <th>Muayene Eden Personel</th>
+                        <th>Muayene Eden</th>
                         <th>Derece</th>
                         <th>Tür</th>
-                        <th>QC Yorumu &amp; Gerekçe</th>
+                        <th>QC Yorumu ve Gerekçe</th>
                       </tr>
                     </thead>
                     <tbody>
                       {data.inspections.map((ins) => (
                         <tr key={ins.id}>
-                          <td className="muted" style={{ fontSize: 12 }}>{fmtDate(ins.completedAt || ins.startedAt)}</td>
-                          <td><strong>{ins.inspectorName}</strong></td>
-                          <td><strong>{ins.grade ? `Derece ${ins.grade}` : '—'}</strong></td>
+                          <td className="muted" style={{ fontSize: 12 }}>
+                            {fmtShortDate(ins.completedAt || ins.startedAt)}
+                          </td>
+                          <td>
+                            <strong>{ins.inspectorName}</strong>
+                          </td>
+                          <td>
+                            <strong>{ins.grade ? `Derece ${ins.grade}` : '—'}</strong>
+                          </td>
                           <td>
                             {ins.isCorrection ? (
                               <span className="badge DRAFT">Yönetici Düzeltmesi</span>
@@ -396,7 +432,7 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
                           </td>
                           <td style={{ fontSize: 12.5 }}>
                             {ins.correctionReason && (
-                              <div style={{ color: 'var(--warn)', fontWeight: 500, marginBottom: 2 }}>
+                              <div style={{ color: 'var(--warn)', fontWeight: 600, marginBottom: 2 }}>
                                 Gerekçe: {ins.correctionReason}
                               </div>
                             )}
@@ -413,7 +449,7 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
             <div className="modal-actions" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
               <button
                 type="button"
-                className="secondary"
+                className="btn secondary"
                 onClick={() =>
                   setPrintLabels([
                     {
@@ -429,18 +465,19 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
                   ])
                 }
               >
-                🖨️ QC Barkod Etiketi Bas (50×30 mm)
+                <IconPrinter size={15} />
+                <span>QC Barkod Etiketi Bas (50×30 mm)</span>
               </button>
 
-              <button type="button" className="primary" onClick={onClose}>
+              <button type="button" className="btn primary" onClick={onClose}>
                 Kapat
               </button>
             </div>
           </>
         )}
-      </div>
+      </Modal>
 
       {printLabels && <LabelPrintModal labels={printLabels} onClose={() => setPrintLabels(null)} />}
-    </div>
+    </>
   );
 }

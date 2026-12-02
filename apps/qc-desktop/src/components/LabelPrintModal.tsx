@@ -2,16 +2,14 @@ import { useEffect, useState } from 'react';
 import { getApiBaseUrl, getToken } from '../api';
 import { encodeCode128B } from '../utils/code128';
 import {
-  AgentPrinterInfo,
-  checkPrintAgentHealth,
   DirectPrinterConfig,
-  fetchAgentPrinters,
   formatClientLabelName,
   getDirectPrinterConfig,
-  PrinterProtocol,
-  saveDirectPrinterConfig,
   sendLabelsToLocalPrinter,
 } from '../utils/directPrint';
+import { DirectPrinterSettingsPanel } from './DirectPrinterSettingsPanel';
+import { IconDownload, IconPrinter, IconZap } from './Icons';
+import { Modal } from './Modal';
 
 export interface PrintableLabel {
   unitId: string;
@@ -84,7 +82,7 @@ function buildPrintHtml(labels: PrintableLabel[]): string {
 <style>
   @page { size: 50mm 30mm; margin: 0; }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: Arial, Helvetica, sans-serif; color: #000; background: #fff; }
+  body { font-family: 'Liberation Sans', 'Noto Sans', system-ui, sans-serif; color: #000; background: #fff; }
   .label {
     width: 50mm; height: 30mm; padding: 1mm 1.8mm;
     display: flex; flex-direction: column; align-items: center; justify-content: space-between;
@@ -144,7 +142,11 @@ function triggerBrowserPrint(labels: PrintableLabel[], onAfterPrint?: () => void
   return true;
 }
 
-export function printLabelsDirectly(labels: PrintableLabel[], onAfterPrint?: () => void): boolean {
+export function printLabelsDirectly(
+  labels: PrintableLabel[],
+  onAfterPrint?: () => void,
+  onFallbackNotice?: (reason: string) => void,
+): boolean {
   if (!labels.length) return false;
   const cfg = getDirectPrinterConfig();
   if (cfg.enabled && cfg.printerName) {
@@ -154,7 +156,8 @@ export function printLabelsDirectly(labels: PrintableLabel[], onAfterPrint?: () 
         onAfterPrint?.();
       })
       .catch((err) => {
-        console.warn('[Direkt USB Yazıcı] Köprüye gönderilemedi, sistem yazdırma önizlemesine düşülüyor:', err);
+        const reason = err instanceof Error ? err.message : 'Yazıcı köprüsü yanıt vermedi';
+        onFallbackNotice?.(`Direkt USB yazdırma başarısız (${reason}). Sistem yazdırma penceresi açılıyor.`);
         triggerBrowserPrint(labels, onAfterPrint);
       });
     return true;
@@ -162,208 +165,31 @@ export function printLabelsDirectly(labels: PrintableLabel[], onAfterPrint?: () 
   return triggerBrowserPrint(labels, onAfterPrint);
 }
 
-export function DirectPrinterSettingsPanel({ compact = false }: { compact?: boolean }) {
-  const [cfg, setCfg] = useState<DirectPrinterConfig>(() => getDirectPrinterConfig());
-  const [agentOnline, setAgentOnline] = useState<boolean | null>(null);
-  const [agentPlatform, setAgentPlatform] = useState<string>('');
-  const [printers, setPrinters] = useState<AgentPrinterInfo[]>([]);
-  const [scanning, setScanning] = useState(false);
-  const [testing, setTesting] = useState(false);
-  const [msg, setMsg] = useState('');
-  const [err, setErr] = useState('');
-
-  const scanPrinters = async (urlOverride?: string) => {
-    setScanning(true);
-    setErr('');
-    setMsg('');
-    const targetUrl = urlOverride ?? cfg.agentUrl;
-    const health = await checkPrintAgentHealth(targetUrl);
-    setAgentOnline(health.ok);
-    setAgentPlatform(health.platform || '');
-    if (!health.ok) {
-      setScanning(false);
-      setErr('Yerel Yazıcı Köprüsü (tools/print-agent) çalışmıyor. Bilgisayarda start-windows.bat / start-linux-mac.sh başlatın.');
-      return;
-    }
-    const res = await fetchAgentPrinters(targetUrl);
-    setScanning(false);
-    if (!res.ok) {
-      setErr(res.error || 'Yazıcılar okunamadı.');
-      return;
-    }
-    setPrinters(res.printers);
-    if (res.printers.length === 0) {
-      setMsg('Köprü açık ancak sistemde kurulu yazıcı bulunamadı.');
-      return;
-    }
-    if (!cfg.printerName) {
-      const preferred =
-        res.printers.find((p) => /zjiang|pos-?9210|zebra|zd421/i.test(p.name)) ||
-        res.printers.find((p) => p.isDefault) ||
-        res.printers[0];
-      if (preferred) {
-        const next = saveDirectPrinterConfig({
-          ...cfg,
-          printerName: preferred.name,
-          protocol: preferred.suggestedProtocol,
-        });
-        setCfg(next);
-      }
-    }
-    setMsg(`${res.printers.length} yazıcı bulundu.`);
-  };
-
-  useEffect(() => {
-    void scanPrinters();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const updateCfg = (patch: Partial<DirectPrinterConfig>) => {
-    const next = saveDirectPrinterConfig({ ...cfg, ...patch });
-    setCfg(next);
-  };
-
-  const handleTestPrint = async () => {
-    setTesting(true);
-    setErr('');
-    setMsg('');
-    try {
-      await sendLabelsToLocalPrinter(
-        [
-          {
-            unitId: 'test-label',
-            erpSerial: '1000099999',
-            barcodeCode: '8690000123456',
-            productName: 'TechCity USB Direkt Test Etiketi',
-          },
-        ],
-        cfg,
-      );
-      setMsg(`Test etiketi doğrudan "${cfg.printerName}" (${cfg.protocol.toUpperCase()}) yazıcısına gönderildi.`);
-    } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setTesting(false);
-    }
-  };
-
-  return (
-    <div
-      style={{
-        marginBottom: compact ? 0 : 14,
-        padding: '10px 12px',
-        borderRadius: 8,
-        border: '1px solid var(--border)',
-        background: 'var(--surface-subtle)',
-      }}
-    >
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <strong>🖨️ Direkt USB Sessiz Yazdırma</strong>
-          <span
-            className="badge"
-            style={{
-              background: agentOnline ? '#dcfce7' : '#fee2e2',
-              color: agentOnline ? '#166534' : '#991b1b',
-              fontSize: 11,
-            }}
-          >
-            {agentOnline === null ? 'Kontrol ediliyor…' : agentOnline ? `Köprü Açık (${agentPlatform || 'OK'})` : 'Köprü Kapalı'}
-          </span>
-        </div>
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, margin: 0, cursor: 'pointer', fontSize: 12.5, fontWeight: 600 }}>
-          <input
-            type="checkbox"
-            style={{ width: 'auto' }}
-            checked={cfg.enabled}
-            onChange={(e) => updateCfg({ enabled: e.target.checked })}
-          />
-          Yazdırma ekranını atla (Direkt USB Bas)
-        </label>
-      </div>
-
-      {err && <div className="error" style={{ marginBottom: 8, fontSize: 12 }}>{err}</div>}
-      {msg && <div style={{ marginBottom: 8, fontSize: 12, color: '#15803d', fontWeight: 600 }}>{msg}</div>}
-
-      <div className="row" style={{ gap: 8 }}>
-        <div className="field" style={{ marginBottom: 0 }}>
-          <label>Hedef USB Yazıcı</label>
-          {printers.length > 0 ? (
-            <select
-              value={cfg.printerName}
-              onChange={(e) => {
-                const selectedName = e.target.value;
-                const found = printers.find((p) => p.name === selectedName);
-                updateCfg({
-                  printerName: selectedName,
-                  ...(found ? { protocol: found.suggestedProtocol } : {}),
-                });
-              }}
-            >
-              <option value="">-- Yazıcı seçin --</option>
-              {printers.map((p) => (
-                <option key={p.name} value={p.name}>
-                  {p.name} {p.isDefault ? '(Varsayılan)' : ''} [{p.suggestedProtocol.toUpperCase()}]
-                </option>
-              ))}
-            </select>
-          ) : (
-            <input
-              value={cfg.printerName}
-              placeholder="Örn. Zjiang POS-9210 veya ZDesigner ZD421"
-              onChange={(e) => updateCfg({ printerName: e.target.value })}
-            />
-          )}
-        </div>
-        <div className="field" style={{ marginBottom: 0 }}>
-          <label>Yazıcı Dili / Modeli</label>
-          <select
-            value={cfg.protocol}
-            onChange={(e) => updateCfg({ protocol: e.target.value as PrinterProtocol })}
-          >
-            <option value="tspl">Zjiang POS-9210 (TSPL)</option>
-            <option value="zpl">Zebra ZD421 (ZPL)</option>
-          </select>
-        </div>
-        <div className="field" style={{ marginBottom: 0 }}>
-          <label>Köprü Adresi</label>
-          <input
-            className="mono"
-            value={cfg.agentUrl}
-            onChange={(e) => updateCfg({ agentUrl: e.target.value })}
-          />
-        </div>
-      </div>
-
-      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
-        <button type="button" className="sm" disabled={scanning} onClick={() => scanPrinters()}>
-          {scanning ? 'Taranıyor…' : '🔄 Yazıcıları Tara'}
-        </button>
-        <button type="button" className="sm primary" disabled={testing || !cfg.printerName || !agentOnline} onClick={handleTestPrint}>
-          {testing ? 'Gönderiliyor…' : '🏷️ Test Etiketi Bas (50×30 mm)'}
-        </button>
-      </div>
-    </div>
-  );
-}
-
 export function DirectPrinterSettingsModal({ onClose }: { onClose: () => void }) {
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" style={{ width: 'min(620px, 95vw)' }} onClick={(e) => e.stopPropagation()}>
-        <h2>USB Etiket Yazıcısı Ayarları</h2>
-        <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>
-          Bilgisayarda <code>tools/print-agent/start-windows.bat</code> (Windows) veya{' '}
-          <code>start-linux-mac.sh</code> (macOS/Linux) köprüsünü çalıştırın. Aktif olduğunda tamamladığınız her muayene etiketi yazdırma penceresi açılmadan doğrudan seçili USB yazıcıya gider.
-        </p>
-        <DirectPrinterSettingsPanel compact />
-        <div className="modal-actions">
-          <button type="button" className="primary" onClick={onClose}>
-            Tamam
-          </button>
-        </div>
+    <Modal
+      onClose={onClose}
+      maxWidth={640}
+      width="95%"
+      title={
+        <>
+          <IconPrinter size={18} />
+          <span>USB Etiket Yazıcısı Ayarları</span>
+        </>
+      }
+      subtitle="Yerel print-agent köprüsü üzerinden sessiz 50×30 mm barkod baskısı"
+    >
+      <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>
+        Bilgisayarda <code className="code-pill">tools/print-agent/start-windows.bat</code> (Windows) veya{' '}
+        <code className="code-pill">start-linux-mac.sh</code> (macOS/Linux) köprüsünü çalıştırın. Aktif olduğunda tamamladığınız her muayene etiketi yazdırma penceresi açılmadan doğrudan seçili USB yazıcıya gider.
+      </p>
+      <DirectPrinterSettingsPanel compact />
+      <div className="modal-actions">
+        <button type="button" className="btn primary" onClick={onClose}>
+          Tamam
+        </button>
       </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -433,114 +259,121 @@ export function LabelPrintModal({ labels, onClose }: { labels: PrintableLabel[];
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" style={{ width: 'min(640px, 95vw)', maxHeight: '90vh', overflowY: 'auto' }} onClick={(e) => e.stopPropagation()}>
-        <h2>50×30 mm Etiket Baskısı ({labels.length} adet)</h2>
-        <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>
-          <strong>Yazdır (Önizleme)</strong> butonu yazdırma ekranını açar; buradan USB ile bağlı{' '}
-          <strong>Zebra ZD421</strong> veya <strong>Zjiang POS-9210</strong> yazıcısını seçebilirsiniz.
-        </p>
+    <Modal
+      onClose={onClose}
+      maxWidth={680}
+      width="95%"
+      title={
+        <>
+          <IconPrinter size={18} />
+          <span>50×30 mm Etiket Baskısı ({labels.length} adet)</span>
+        </>
+      }
+      subtitle="Zebra ZD421 (ZPL) veya Zjiang POS-9210 (TSPL) için yazdırma veya ham komut indirme"
+    >
+      {err && <div className="error" role="alert">{err}</div>}
+      {directMsg && <div className="success">{directMsg}</div>}
 
-        {err && <div className="error">{err}</div>}
-        {directMsg && <div className="success" style={{ marginBottom: 12 }}>{directMsg}</div>}
+      <DirectPrinterSettingsPanel />
 
-        <DirectPrinterSettingsPanel />
-
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 16 }}>
-          {cfg.printerName && (
-            <button type="button" className="primary" disabled={busy} onClick={handleDirectUsbPrint}>
-              ⚡ Direkt USB Yazdır ({cfg.printerName} · {cfg.protocol.toUpperCase()})
-            </button>
-          )}
-          <button type="button" className={cfg.printerName ? '' : 'primary'} onClick={handleBrowserPrint}>
-            Yazdırma Önizleme (50×30 mm)
+      <div className="toolbar" style={{ marginBottom: 16 }}>
+        {cfg.printerName && (
+          <button type="button" className="btn primary" disabled={busy} onClick={() => void handleDirectUsbPrint()}>
+            <IconZap size={15} />
+            <span>Direkt USB Yazdır ({cfg.printerName} · {cfg.protocol.toUpperCase()})</span>
           </button>
-          <button type="button" disabled={busy} onClick={() => downloadRaw('zpl')}>
-            Zebra ZD421 ZPL (.txt İndir)
-          </button>
-          <button type="button" disabled={busy} onClick={() => downloadRaw('tspl')}>
-            Zjiang POS-9210 TSPL (.txt İndir)
-          </button>
-        </div>
+        )}
+        <button type="button" className={cfg.printerName ? 'btn' : 'btn primary'} onClick={handleBrowserPrint}>
+          <IconPrinter size={15} />
+          <span>Yazdırma Önizleme (50×30 mm)</span>
+        </button>
+        <button type="button" className="btn secondary" disabled={busy} onClick={() => void downloadRaw('zpl')}>
+          <IconDownload size={15} />
+          <span>ZPL (.txt)</span>
+        </button>
+        <button type="button" className="btn secondary" disabled={busy} onClick={() => void downloadRaw('tspl')}>
+          <IconDownload size={15} />
+          <span>TSPL (.txt)</span>
+        </button>
+      </div>
 
-        <label style={{ marginBottom: 8 }}>Etiket Önizleme (İlk {Math.min(labels.length, 6)} adet)</label>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(185px, 1fr))', gap: 12 }}>
-          {labels.slice(0, 6).map((l) => (
-            <div
-              key={l.unitId}
-              style={{
-                width: '50mm',
-                height: '30mm',
-                padding: '1mm 1.8mm',
-                border: '1px dashed var(--border-strong)',
-                borderRadius: 4,
-                background: '#fff',
-                color: '#000',
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                textAlign: 'center',
-                overflow: 'hidden',
-              }}
-            >
-              <div style={{ fontSize: 8.5, fontWeight: 600, fontFamily: 'monospace', lineHeight: 1 }}>
-                {l.barcodeCode}
-              </div>
-              <div style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                <div style={{ width: '92%', maxWidth: '45mm' }}>
-                  <BarcodeSvg value={l.barcodeCode || '-'} height="5.4mm" />
-                </div>
-              </div>
-              <div style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4 }}>
-                <div
-                  style={{
-                    flex: 1,
-                    fontSize: 9.5,
-                    fontWeight: 700,
-                    lineHeight: 1.1,
-                    whiteSpace: 'nowrap',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                  }}
-                >
-                  {formatClientLabelName(l, l.grade ? 28 : 34)}
-                </div>
-                {l.grade && (
-                  <span
-                    style={{
-                      background: '#000',
-                      color: '#fff',
-                      fontSize: 9.5,
-                      fontWeight: 800,
-                      lineHeight: 1,
-                      padding: '2px 4px',
-                      borderRadius: 2,
-                      flexShrink: 0,
-                    }}
-                  >
-                    {l.grade.toUpperCase()}
-                  </span>
-                )}
-              </div>
-              <div style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                <div style={{ width: '92%', maxWidth: '45mm' }}>
-                  <BarcodeSvg value={l.erpSerial} height="5.4mm" />
-                </div>
-              </div>
-              <div style={{ fontSize: 10, fontWeight: 700, fontFamily: 'monospace', letterSpacing: 0.5, lineHeight: 1 }}>
-                {l.erpSerial}
+      <label style={{ marginBottom: 8 }}>Etiket Önizleme (İlk {Math.min(labels.length, 6)} adet)</label>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(195px, 1fr))', gap: 12 }}>
+        {labels.slice(0, 6).map((l) => (
+          <div
+            key={l.unitId}
+            style={{
+              width: '50mm',
+              height: '30mm',
+              padding: '1mm 1.8mm',
+              border: '1px dashed var(--border-strong)',
+              borderRadius: 4,
+              background: '#ffffff',
+              color: '#000000',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              textAlign: 'center',
+              overflow: 'hidden',
+            }}
+          >
+            <div style={{ fontSize: 8.5, fontWeight: 600, fontFamily: 'monospace', lineHeight: 1 }}>
+              {l.barcodeCode}
+            </div>
+            <div style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <div style={{ width: '92%', maxWidth: '45mm' }}>
+                <BarcodeSvg value={l.barcodeCode || '-'} height="5.4mm" />
               </div>
             </div>
-          ))}
-        </div>
-
-        <div className="modal-actions">
-          <button type="button" onClick={onClose}>
-            Kapat
-          </button>
-        </div>
+            <div style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4 }}>
+              <div
+                style={{
+                  flex: 1,
+                  fontSize: 9.5,
+                  fontWeight: 700,
+                  lineHeight: 1.1,
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {formatClientLabelName(l, l.grade ? 28 : 34)}
+              </div>
+              {l.grade && (
+                <span
+                  style={{
+                    background: '#000000',
+                    color: '#ffffff',
+                    fontSize: 9.5,
+                    fontWeight: 800,
+                    lineHeight: 1,
+                    padding: '2px 4px',
+                    borderRadius: 2,
+                    flexShrink: 0,
+                  }}
+                >
+                  {l.grade.toUpperCase()}
+                </span>
+              )}
+            </div>
+            <div style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <div style={{ width: '92%', maxWidth: '45mm' }}>
+                <BarcodeSvg value={l.erpSerial} height="5.4mm" />
+              </div>
+            </div>
+            <div style={{ fontSize: 10, fontWeight: 700, fontFamily: 'monospace', letterSpacing: 0.5, lineHeight: 1 }}>
+              {l.erpSerial}
+            </div>
+          </div>
+        ))}
       </div>
-    </div>
+
+      <div className="modal-actions">
+        <button type="button" className="btn" onClick={onClose}>
+          Kapat
+        </button>
+      </div>
+    </Modal>
   );
 }
