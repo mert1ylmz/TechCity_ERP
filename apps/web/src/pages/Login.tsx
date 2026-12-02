@@ -74,6 +74,8 @@ export function Login({ onDone }: { onDone: () => void }) {
               />
               <button
                 type="button"
+                aria-pressed={showPassword}
+                aria-label={showPassword ? 'Parolayı gizle' : 'Parolayı göster'}
                 onClick={() => setShowPassword((v) => !v)}
                 style={{
                   position: 'absolute',

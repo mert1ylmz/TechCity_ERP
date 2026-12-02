@@ -2,6 +2,7 @@ import React, { Suspense } from 'react';
 import { NavigationType, UNSAFE_LocationContext, UNSAFE_RouteContext } from 'react-router-dom';
 import type { Me } from '../App';
 import { resolveRoute, TabItemContext, useTabs } from '../context/TabContext';
+import { TabErrorBoundary } from './TabErrorBoundary';
 
 // Sayfaların React.lazy ile asenkron yüklenmesi (Code-Splitting)
 const AdminPanel = React.lazy(() => import('../pages/AdminPanel').then((m) => ({ default: m.AdminPanel })));
@@ -156,9 +157,11 @@ const TabPanelItem = React.memo(
         <UNSAFE_LocationContext.Provider value={locationValue}>
           <UNSAFE_RouteContext.Provider value={routeValue}>
             <TabItemContext.Provider value={tabItemValue}>
-              <Suspense fallback={<div className="loading" style={{ padding: 32 }}>Sayfa yükleniyor...</div>}>
-                {content}
-              </Suspense>
+              <TabErrorBoundary tabTitle={tab.title}>
+                <Suspense fallback={<div className="loading" style={{ padding: 32 }}>Sayfa yükleniyor...</div>}>
+                  {content}
+                </Suspense>
+              </TabErrorBoundary>
             </TabItemContext.Provider>
           </UNSAFE_RouteContext.Provider>
         </UNSAFE_LocationContext.Provider>
