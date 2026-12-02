@@ -3300,16 +3300,27 @@ Sadece geçerli JSON döndür:
             const parsed = JSON.parse(visTxt);
             if (Array.isArray(parsed.parts) && parsed.parts.length > 0) {
               const seenCodes = new Set<string>();
-              for (let idx = 0; idx < parsed.parts.length && parts.length < 60; idx++) {
+              const total = Math.min(parsed.parts.length, 60);
+              const cols = total <= 4 ? 2 : total <= 9 ? 3 : total <= 12 ? 4 : 5;
+              const rows = Math.ceil(total / cols);
+              for (let idx = 0; idx < total; idx++) {
                 const p = parsed.parts[idx];
                 let code = String(p.partCode || `P${idx + 1}`).trim().slice(0, 10).toUpperCase();
                 if (seenCodes.has(code)) code = `${code}_${idx + 1}`.slice(0, 10);
                 seenCodes.add(code);
+                const rawX = Number(p.coordX);
+                const rawY = Number(p.coordY);
+                const col = idx % cols;
+                const row = Math.floor(idx / cols);
+                const fallbackX = Number((2.5 + ((col + 0.5) / cols) * 95).toFixed(2));
+                const fallbackY = Number((16 + ((row + 0.5) / rows) * 81.5).toFixed(2));
+                const validX = Number.isFinite(rawX) && rawX >= 0 && rawX <= 100;
+                const validY = Number.isFinite(rawY) && rawY >= 0 && rawY <= 100;
                 parts.push({
                   partCode: code,
                   partName: String(p.partName || `Parça ${code}`).slice(0, 140),
-                  coordX: Math.min(95, Math.max(5, Number(p.coordX) || 50)),
-                  coordY: Math.min(95, Math.max(5, Number(p.coordY) || 50)),
+                  coordX: validX ? Math.min(95, Math.max(5, rawX)) : fallbackX,
+                  coordY: validY ? Math.min(95, Math.max(5, rawY)) : fallbackY,
                   isSalvageable: p.isSalvageable !== false,
                 });
               }
@@ -4174,6 +4185,9 @@ Sadece geçerli JSON döndür:
       }
       if (transfer.status !== 'PENDING_ACCEPTANCE') {
         throw new BadRequestException('Bu iade fişi onay bekleyen durumda değil');
+      }
+      if (transfer.handedOverToId !== user.id) {
+        throw new ForbiddenException('Bu iade fişini yalnızca teslim alacak depocu onaylayabilir.');
       }
       const now = new Date();
       await tx.qcTransfer.update({

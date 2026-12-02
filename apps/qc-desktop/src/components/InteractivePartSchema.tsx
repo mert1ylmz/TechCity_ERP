@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, resolveMediaUrl } from '../api';
 
@@ -50,11 +50,13 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
   const [linkGroupId, setLinkGroupId] = useState('');
   const [movingPinId, setMovingPinId] = useState<string | null>(null);
   const [draggingPin, setDraggingPin] = useState<{ id: string; x: number; y: number } | null>(null);
-  const [showPins, setShowPins] = useState(false);
+  const [showPins, setShowPins] = useState(!canManage);
   const [partStatusMap, setPartStatusMap] = useState<Record<string, 'SCRATCH' | 'DAMAGED' | 'MISSING'>>({});
   const [magnifierEnabled, setMagnifierEnabled] = useState(false);
   const [magnifierPos, setMagnifierPos] = useState<{ pxX: number; pxY: number; w: number; h: number } | null>(null);
   const [imgError, setImgError] = useState(false);
+  const [imgLoaded, setImgLoaded] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
   const [showSimilarModal, setShowSimilarModal] = useState(false);
 
   useEffect(() => {
@@ -62,6 +64,7 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
     setSelectedIds([]);
     setMagnifierPos(null);
     setImgError(false);
+    setImgLoaded(false);
   }, [unitId, productId]);
   const [selectedSimilarIds, setSelectedSimilarIds] = useState<string[]>([]);
   const [newProdCpTitle, setNewProdCpTitle] = useState('');
@@ -239,6 +242,15 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
 
   const resolvedImgUrl = schema ? resolveMediaUrl(schema.baseImageUrl) : '';
 
+  useEffect(() => {
+    setImgLoaded(false);
+    setImgError(false);
+    const el = imgRef.current;
+    if (el && el.complete && el.naturalWidth > 0) {
+      setImgLoaded(true);
+    }
+  }, [resolvedImgUrl]);
+
   return (
     <div style={{ marginBottom: 14, padding: '12px 14px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--surface-subtle)' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
@@ -400,9 +412,9 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
       )}
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 16, alignItems: 'stretch' }}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxWidth: canManage ? 980 : '100%', width: '100%' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxWidth: 980, width: '100%' }}>
           <div
-            style={{ position: 'relative', borderRadius: 8, overflow: 'hidden', border: '1px solid var(--border)', background: '#fff', cursor: magnifierEnabled ? 'zoom-in' : canManage ? 'crosshair' : 'default', userSelect: 'none' }}
+            style={{ position: 'relative', width: '100%', lineHeight: 0, borderRadius: 8, overflow: 'hidden', border: '1px solid var(--border)', background: '#fff', cursor: magnifierEnabled ? 'zoom-in' : canManage ? 'crosshair' : 'default', userSelect: 'none' }}
           onPointerMove={(e) => {
             const rect = e.currentTarget.getBoundingClientRect();
             const pxX = Math.min(rect.width, Math.max(0, e.clientX - rect.left));
@@ -468,20 +480,27 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
           }}
         >
           {imgError ? (
-            <div style={{ padding: '24px 16px', textAlign: 'center', color: 'var(--danger)', fontSize: 13 }}>
+            <div style={{ padding: '24px 16px', textAlign: 'center', color: 'var(--danger)', fontSize: 13, lineHeight: 1.4 }}>
               ⚠️ Şema görseli yüklenemedi (<code>{resolvedImgUrl}</code>). Sunucu bağlantısını kontrol edin.
             </div>
           ) : (
             <img
+              ref={imgRef}
               src={resolvedImgUrl}
               alt="Parça Şeması"
               draggable={false}
-              onError={() => setImgError(true)}
-              onLoad={() => setImgError(false)}
+              onError={() => {
+                setImgError(true);
+                setImgLoaded(false);
+              }}
+              onLoad={() => {
+                setImgError(false);
+                setImgLoaded(true);
+              }}
               style={{ width: '100%', display: 'block', pointerEvents: 'none' }}
             />
           )}
-          {showPins && (
+          {imgLoaded && !imgError && showPins && canManage && (
             <svg
               viewBox="0 0 100 100"
               preserveAspectRatio="none"
@@ -529,7 +548,7 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
               )}
             </svg>
           )}
-          {(showPins || !canManage) && schema.parts.length > 0 && (() => {
+          {imgLoaded && !imgError && showPins && schema.parts.length > 0 && (() => {
             const n = schema.parts.length;
             const cols = n <= 4 ? 2 : n <= 9 ? 3 : n <= 12 ? 4 : 5;
             const rows = Math.ceil(n / cols);
@@ -571,6 +590,8 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                     <div
                       key={pt.id}
                       style={{
+                        minWidth: 0,
+                        minHeight: 0,
                         display: 'flex',
                         alignItems: 'flex-start',
                         justifyContent: 'center',
@@ -602,6 +623,8 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                               padding: '1px 4px',
                               fontSize: 8.5,
                               fontWeight: 700,
+                              lineHeight: 1.2,
+                              whiteSpace: 'nowrap',
                               borderRadius: 3,
                               border: '1px solid #d97706',
                               background: partStatus === 'SCRATCH' ? '#d97706' : '#fff',
@@ -618,6 +641,8 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                               padding: '1px 4px',
                               fontSize: 8.5,
                               fontWeight: 700,
+                              lineHeight: 1.2,
+                              whiteSpace: 'nowrap',
                               borderRadius: 3,
                               border: '1px solid #dc2626',
                               background: partStatus === 'DAMAGED' ? '#dc2626' : '#fff',
@@ -634,6 +659,8 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                               padding: '1px 4px',
                               fontSize: 8.5,
                               fontWeight: 700,
+                              lineHeight: 1.2,
+                              whiteSpace: 'nowrap',
                               borderRadius: 3,
                               border: '1px solid #475569',
                               background: partStatus === 'MISSING' ? '#475569' : '#fff',
