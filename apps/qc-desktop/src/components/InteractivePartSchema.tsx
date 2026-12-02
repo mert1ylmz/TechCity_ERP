@@ -39,7 +39,37 @@ interface Props {
 
 export function InteractivePartSchema({ productId, unitId, unitGrade, defaultImageUrl, canManage, onNotice, onError, onPartStatusesChange }: Props) {
   const qc = useQueryClient();
-  const confirm = async (opts: { title?: string; message: string; confirmLabel?: string; danger?: boolean }) => window.confirm(opts.message);
+  const [confirmState, setConfirmState] = useState<{
+    title?: string;
+    message: string;
+    confirmLabel?: string;
+    danger?: boolean;
+    resolve: (ok: boolean) => void;
+  } | null>(null);
+
+  const confirm = (opts: { title?: string; message: string; confirmLabel?: string; danger?: boolean }) =>
+    new Promise<boolean>((resolve) => {
+      setConfirmState({ ...opts, resolve });
+    });
+
+  const closeConfirm = (accepted: boolean) => {
+    setConfirmState((prev) => {
+      if (prev) prev.resolve(accepted);
+      return null;
+    });
+  };
+
+  useEffect(() => {
+    if (!confirmState) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        closeConfirm(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [confirmState]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [addingPin, setAddingPin] = useState<{ x: number; y: number; targetX?: number; targetY?: number } | null>(null);
   const [pendingTarget, setPendingTarget] = useState<{ x: number; y: number } | null>(null);
@@ -952,6 +982,49 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
           )}
         </div>
       </div>
+
+      {confirmState && (
+        <div className="modal-backdrop" onClick={() => closeConfirm(false)}>
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="qc-schema-confirm-title"
+            style={{ maxWidth: 440 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h3 id="qc-schema-confirm-title" style={{ margin: 0, fontSize: 16 }}>
+                {confirmState.title ?? (confirmState.danger ? 'İşlemi Onaylayın' : 'Onay Gerekiyor')}
+              </h3>
+              <button
+                type="button"
+                className="btn-icon"
+                aria-label="Onay penceresini kapat"
+                onClick={() => closeConfirm(false)}
+              >
+                ✕
+              </button>
+            </div>
+            <div style={{ fontSize: 13.5, lineHeight: 1.5, color: 'var(--text)', whiteSpace: 'pre-line' }}>
+              {confirmState.message}
+            </div>
+            <div className="modal-actions">
+              <button type="button" onClick={() => closeConfirm(false)}>
+                Vazgeç
+              </button>
+              <button
+                type="button"
+                autoFocus
+                className={confirmState.danger ? 'danger' : 'primary'}
+                onClick={() => closeConfirm(true)}
+              >
+                {confirmState.confirmLabel ?? 'Onayla'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
