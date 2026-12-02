@@ -10,6 +10,15 @@ export function setApiBaseUrl(url: string) {
   localStorage.setItem(API_URL_KEY, url.replace(/\/+$/, ''));
 }
 
+export function resolveMediaUrl(url: string): string {
+  if (!url) return '';
+  if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:')) {
+    return url;
+  }
+  const base = getApiBaseUrl().replace(/\/api$/, '');
+  return `${base}${url.startsWith('/') ? '' : '/'}${url}`;
+}
+
 export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
 }

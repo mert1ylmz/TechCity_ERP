@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { api, AuthMe, getApiBaseUrl, getToken, setApiBaseUrl, setToken } from './api';
+import { InteractivePartSchema } from './components/InteractivePartSchema';
 
 interface TransferRow {
   id: string;
@@ -92,32 +93,6 @@ interface QcBenchmark {
 
 type PartIssueStatus = 'SCRATCH' | 'DAMAGED' | 'MISSING';
 
-interface SchemaPart {
-  id: string;
-  partCode: string;
-  partName: string;
-  coordX: number | string;
-  coordY: number | string;
-}
-
-interface ProductSchemaData {
-  id: string;
-  productId: string;
-  version: number;
-  baseImageUrl: string;
-  status: string;
-  parts: SchemaPart[];
-}
-
-function resolveMediaUrl(url: string): string {
-  if (!url) return '';
-  if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:')) {
-    return url;
-  }
-  const base = getApiBaseUrl().replace(/\/api$/, '');
-  return `${base}${url.startsWith('/') ? '' : '/'}${url}`;
-}
-
 type TabKey = 'handover' | 'inspect' | 'release' | 'eod_return';
 
 function formatDuration(sec: number): string {
@@ -183,11 +158,8 @@ export function App() {
   const [notes, setNotes] = useState('');
   const [warrantyNumber, setWarrantyNumber] = useState('');
 
-  // Interactive BOM Part Schema state
-  const [productSchema, setProductSchema] = useState<ProductSchemaData | null>(null);
-  const [schemaLoading, setSchemaLoading] = useState(false);
+  // Interactive BOM Part Statuses
   const [partStatusMap, setPartStatusMap] = useState<Record<string, PartIssueStatus>>({});
-  const [showPins, setShowPins] = useState(true);
 
   // Warehouse Release state
   const [selectedReleaseIds, setSelectedReleaseIds] = useState<string[]>([]);
@@ -473,33 +445,10 @@ export function App() {
     }
   };
 
-  // Load interactive BOM part schema when activeUnit changes
+  // Reset part statuses when activeUnit changes
   useEffect(() => {
-    const prodId = activeUnit?.variant?.product?.id;
     setPartStatusMap({});
-    if (!prodId) {
-      setProductSchema(null);
-      return;
-    }
-    let cancelled = false;
-    setSchemaLoading(true);
-    api<ProductSchemaData | null>(`/qc/schemas/product/${prodId}`)
-      .then((schema) => {
-        if (!cancelled) {
-          setProductSchema(schema);
-          if (schema) setPartsCondition('COMPLETE');
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setProductSchema(null);
-      })
-      .finally(() => {
-        if (!cancelled) setSchemaLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeUnit?.variant?.product?.id]);
+  }, [activeUnit?.id]);
 
   // Auto-sync partsCondition & recommended grade from 3-step answers & BOM part issues
   useEffect(() => {
@@ -509,8 +458,6 @@ export function App() {
 
     if (statuses.length > 0) {
       setPartsCondition(hasMissingOrDamaged ? 'DEFECTIVE' : 'COMPLETE');
-    } else if (productSchema) {
-      setPartsCondition('COMPLETE');
     }
 
     if (powerOn === 'NO') {
@@ -524,19 +471,7 @@ export function App() {
     } else if (boxCondition === 'MINT' && partsCondition === 'COMPLETE' && powerOn === 'YES' && mainFunction === 'YES') {
       setGrade('A');
     }
-  }, [boxCondition, partsCondition, powerOn, mainFunction, partStatusMap, productSchema]);
-
-  const togglePartIssue = (partId: string, status: PartIssueStatus) => {
-    setPartStatusMap((prev) => {
-      const next = { ...prev };
-      if (next[partId] === status) {
-        delete next[partId];
-      } else {
-        next[partId] = status;
-      }
-      return next;
-    });
-  };
+  }, [boxCondition, partsCondition, powerOn, mainFunction, partStatusMap]);
 
   const wordCount = notes.trim() ? notes.trim().split(/\s+/).length : 0;
 
@@ -962,167 +897,23 @@ export function App() {
                       </div>
                       {openStep === 2 && (
                         <div className="step-body" style={{ display: 'grid', gap: 12 }}>
-                          {schemaLoading && (
-                            <div style={{ color: 'var(--muted)', fontSize: 13 }}>Parça şeması yükleniyor...</div>
-                          )}
-
-                          {!schemaLoading && productSchema && (
-                            <div style={{ display: 'grid', gap: 10 }}>
-                              <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-                                Görsel üzerindeki parçalarda sorun varsa <strong>Çizik</strong>, <strong>Kırık</strong> veya{' '}
-                                <strong>Yok</strong> olarak işaretleyin.
-                              </div>
-                              <div
-                                style={{
-                                  border: '1px solid var(--border)',
-                                  borderRadius: 10,
-                                  padding: 12,
-                                  background: '#ffffff',
-                                }}
-                              >
-                                <div
-                                  style={{
-                                    display: 'flex',
-                                    justifyContent: 'space-between',
-                                    alignItems: 'center',
-                                    marginBottom: 10,
-                                    gap: 8,
-                                  }}
-                                >
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                                    <strong style={{ fontSize: 13 }}>
-                                      İnteraktif Parça Şeması (v{productSchema.version})
-                                    </strong>
-                                    <span className="badge">{productSchema.status}</span>
-                                  </div>
-                                  <button
-                                    type="button"
-                                    className="btn"
-                                    onClick={() => setShowPins((p) => !p)}
-                                  >
-                                    {showPins ? 'Pinleri Gizle' : 'Pinleri Göster'}
-                                  </button>
-                                </div>
-
-                                <div style={{ position: 'relative', width: '100%', overflow: 'hidden', borderRadius: 8 }}>
-                                  <img
-                                    src={resolveMediaUrl(productSchema.baseImageUrl)}
-                                    alt="Ürün Parça Şeması"
-                                    style={{ width: '100%', display: 'block', userSelect: 'none' }}
-                                  />
-                                  {showPins &&
-                                    productSchema.parts.map((part) => {
-                                      const st = partStatusMap[part.id];
-                                      return (
-                                        <div
-                                          key={part.id}
-                                          title={part.partName}
-                                          style={{
-                                            position: 'absolute',
-                                            left: `${Number(part.coordX)}%`,
-                                            top: `${Number(part.coordY)}%`,
-                                            transform: 'translate(-50%, -50%)',
-                                            background: st ? '#fef2f2' : 'rgba(255, 255, 255, 0.96)',
-                                            border: st ? '1.5px solid #dc2626' : '1px solid #cbd5e1',
-                                            borderRadius: 6,
-                                            padding: '3px 5px',
-                                            boxShadow: '0 2px 6px rgba(15, 23, 42, 0.14)',
-                                            textAlign: 'center',
-                                            zIndex: 3,
-                                          }}
-                                        >
-                                          <div style={{ fontSize: 10, fontWeight: 700, color: '#0f172a', marginBottom: 2 }}>
-                                            #{part.partCode}
-                                          </div>
-                                          <div style={{ display: 'flex', gap: 2 }}>
-                                            {(
-                                              [
-                                                ['SCRATCH', 'Çizik', '#d97706'],
-                                                ['DAMAGED', 'Kırık', '#dc2626'],
-                                                ['MISSING', 'Yok', '#991b1b'],
-                                              ] as const
-                                            ).map(([key, label, activeColor]) => {
-                                              const isActive = st === key;
-                                              return (
-                                                <button
-                                                  key={key}
-                                                  type="button"
-                                                  onClick={() => togglePartIssue(part.id, key)}
-                                                  style={{
-                                                    fontSize: 9.5,
-                                                    fontWeight: 700,
-                                                    padding: '2px 4px',
-                                                    borderRadius: 4,
-                                                    border: `1px solid ${isActive ? activeColor : '#cbd5e1'}`,
-                                                    background: isActive ? activeColor : '#ffffff',
-                                                    color: isActive ? '#ffffff' : '#334155',
-                                                    cursor: 'pointer',
-                                                  }}
-                                                >
-                                                  {label}
-                                                </button>
-                                              );
-                                            })}
-                                          </div>
-                                        </div>
-                                      );
-                                    })}
-                                </div>
-                              </div>
-
-                              {Object.keys(partStatusMap).length > 0 && (
-                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                                  {productSchema.parts
-                                    .filter((p) => partStatusMap[p.id])
-                                    .map((p) => {
-                                      const st = partStatusMap[p.id];
-                                      const tr = st === 'SCRATCH' ? 'Çizik' : st === 'DAMAGED' ? 'Kırık' : 'Yok';
-                                      return (
-                                        <span key={p.id} className="badge warn">
-                                          #{p.partCode} {p.partName}: {tr}
-                                        </span>
-                                      );
-                                    })}
-                                </div>
-                              )}
-                            </div>
-                          )}
-
-                          {!schemaLoading && !productSchema && (
-                            <div style={{ display: 'grid', gap: 10 }}>
-                              <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-                                Bu ürün için tanımlı parça şeması bulunmuyor. Parça durumunu manuel seçin:
-                              </div>
-                              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                                <button
-                                  type="button"
-                                  className={`btn ${partsCondition === 'COMPLETE' ? 'primary' : ''}`}
-                                  onClick={() => {
-                                    setPartsCondition('COMPLETE');
-                                    setOpenStep(3);
-                                  }}
-                                >
-                                  Tüm Parçalar Tam / Sağlam
-                                </button>
-                                <button
-                                  type="button"
-                                  className={`btn ${partsCondition === 'DEFECTIVE' ? 'danger' : ''}`}
-                                  onClick={() => {
-                                    setPartsCondition('DEFECTIVE');
-                                    setOpenStep(3);
-                                  }}
-                                >
-                                  Eksik veya Kırık Parça Var
-                                </button>
-                              </div>
-                            </div>
-                          )}
-
+                          <InteractivePartSchema
+                            productId={activeUnit.variant.product.id}
+                            unitId={activeUnit.id}
+                            unitGrade={activeUnit.qcGrade}
+                            canManage={false}
+                            onNotice={(m) => setNotice(m)}
+                            onError={(m) => setError(m)}
+                            onPartStatusesChange={(statuses) => setPartStatusMap(statuses)}
+                          />
                           <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                             <button
                               type="button"
                               className="btn primary"
-                              onClick={() => setOpenStep(3)}
+                              onClick={() => {
+                                if (partsCondition === 'NONE') setPartsCondition('COMPLETE');
+                                setOpenStep(3);
+                              }}
                             >
                               2. Adımı Tamamla &amp; Fonksiyon Testine Geç
                             </button>
