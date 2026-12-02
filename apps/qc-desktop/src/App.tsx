@@ -72,6 +72,10 @@ export function App() {
   const [notes, setNotes] = useState('');
   const [warrantyNumber, setWarrantyNumber] = useState('');
 
+  // Handover scan state: transferId -> scanned erpSerials
+  const [handoverScans, setHandoverScans] = useState<Record<string, string[]>>({});
+  const [handoverScanInputs, setHandoverScanInputs] = useState<Record<string, string>>({});
+
   // Release selection
   const [selectedReleaseIds, setSelectedReleaseIds] = useState<string[]>([]);
 
@@ -162,13 +166,47 @@ export function App() {
     [queue],
   );
 
-  const handleAcceptTransfer = async (transferId: string) => {
+  const handleScanHandoverSerial = (tr: TransferRow) => {
+    const raw = (handoverScanInputs[tr.id] ?? '').trim();
+    if (!raw) return;
+    setError(null);
+    const matched = tr.items.find(
+      (it) => it.erpSerial.trim().toLowerCase() === raw.toLowerCase(),
+    );
+    if (!matched) {
+      setError(`${raw} seri numarası ${tr.transferNo} teslimatında bulunmuyor.`);
+      return;
+    }
+    const existing = handoverScans[tr.id] ?? [];
+    if (existing.includes(matched.erpSerial)) {
+      setError(`${matched.erpSerial} zaten okutuldu.`);
+      setHandoverScanInputs((prev) => ({ ...prev, [tr.id]: '' }));
+      return;
+    }
+    setHandoverScans((prev) => ({
+      ...prev,
+      [tr.id]: [...existing, matched.erpSerial],
+    }));
+    setHandoverScanInputs((prev) => ({ ...prev, [tr.id]: '' }));
+  };
+
+  const handleAcceptTransfer = async (tr: TransferRow) => {
+    const scanned = handoverScans[tr.id] ?? [];
+    if (scanned.length < tr.items.length) {
+      setError(`Teslim almak için tüm ERP serilerini okutmalısınız (${scanned.length}/${tr.items.length}).`);
+      return;
+    }
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      await api(`/qc/transfers/${transferId}/accept`, { method: 'POST', body: JSON.stringify({}) });
-      setNotice('Transfer teslim alındı. Ürünler muayene kuyruğuna aktarıldı.');
+      await api(`/qc/transfers/${tr.id}/accept`, { method: 'POST', body: JSON.stringify({}) });
+      setNotice(`${tr.transferNo} teslim alındı. Ürünler muayene kuyruğuna aktarıldı.`);
+      setHandoverScans((prev) => {
+        const next = { ...prev };
+        delete next[tr.id];
+        return next;
+      });
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Teslim alma başarısız');
@@ -386,35 +424,95 @@ export function App() {
             {myPendingTransfers.length === 0 ? (
               <p style={{ color: '#667085' }}>Size atanmış bekleyen teslimat yok.</p>
             ) : (
-              <table>
-                <thead>
-                  <tr>
-                    <th>Transfer No</th>
-                    <th>Gönderen</th>
-                    <th>Ürünler</th>
-                    <th>İşlem</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {myPendingTransfers.map((tr) => (
-                    <tr key={tr.id}>
-                      <td><strong>{tr.transferNo}</strong></td>
-                      <td>{tr.handedOverBy?.fullName ?? 'Depo'}</td>
-                      <td>{tr.items.length} adet cihaz</td>
-                      <td>
+              <div style={{ display: 'grid', gap: 14 }}>
+                {myPendingTransfers.map((tr) => {
+                  const scannedList = handoverScans[tr.id] ?? [];
+                  const allScanned = tr.items.length > 0 && scannedList.length >= tr.items.length;
+                  return (
+                    <div
+                      key={tr.id}
+                      style={{
+                        border: '1px solid #eaecf0',
+                        borderRadius: 10,
+                        padding: 14,
+                        background: '#fafafa',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          marginBottom: 10,
+                          gap: 8,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div>
+                          <strong>{tr.transferNo}</strong> — Gönderen: {tr.handedOverBy?.fullName ?? 'Depo'}
+                        </div>
+                        <span className="badge">
+                          Okutulan: {scannedList.length} / {tr.items.length}
+                        </span>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+                        <input
+                          placeholder="Teslim almak için ERP seri numarasını okutun..."
+                          value={handoverScanInputs[tr.id] ?? ''}
+                          onChange={(e) =>
+                            setHandoverScanInputs((prev) => ({ ...prev, [tr.id]: e.target.value }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') handleScanHandoverSerial(tr);
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => handleScanHandoverSerial(tr)}
+                        >
+                          Seriyi Okut
+                        </button>
                         <button
                           type="button"
                           className="btn primary"
-                          disabled={busy}
-                          onClick={() => handleAcceptTransfer(tr.id)}
+                          disabled={busy || !allScanned}
+                          onClick={() => handleAcceptTransfer(tr)}
                         >
-                          Teslim Aldım
+                          Teslim Aldım ({scannedList.length}/{tr.items.length})
                         </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+                      </div>
+
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>ERP Seri</th>
+                            <th>Ürün</th>
+                            <th>Durum</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {tr.items.map((it) => {
+                            const ok = scannedList.includes(it.erpSerial);
+                            return (
+                              <tr key={it.id} style={ok ? { background: '#ecfdf3' } : undefined}>
+                                <td><strong>{it.erpSerial}</strong></td>
+                                <td>{it.productName}</td>
+                                <td>
+                                  <span className="badge">
+                                    {ok ? 'Okutuldu' : 'Okutma Bekliyor'}
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
         )}
