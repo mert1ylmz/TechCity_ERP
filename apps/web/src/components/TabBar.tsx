@@ -15,45 +15,65 @@ export function TabBar() {
     }
   };
 
+  const handleTabKeyDown = (e: React.KeyboardEvent, index: number) => {
+    let targetIndex: number | null = null;
+    if (e.key === 'ArrowRight') {
+      targetIndex = (index + 1) % tabs.length;
+    } else if (e.key === 'ArrowLeft') {
+      targetIndex = (index - 1 + tabs.length) % tabs.length;
+    } else if (e.key === 'Home') {
+      targetIndex = 0;
+    } else if (e.key === 'End') {
+      targetIndex = tabs.length - 1;
+    }
+
+    if (targetIndex !== null) {
+      e.preventDefault();
+      const targetTab = tabs[targetIndex];
+      if (targetTab) {
+        switchToTab(targetTab.id);
+        const tabButtons = listRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+        tabButtons?.[targetIndex]?.focus();
+      }
+    }
+  };
+
   return (
-    <div className="erp-tab-bar" role="tablist" aria-label="Açık Sayfa Sekmeleri">
-      <div className="erp-tab-list" ref={listRef}>
-        {tabs.map((tab) => {
+    <div className="erp-tab-bar">
+      <div className="erp-tab-list" ref={listRef} role="tablist" aria-label="Açık Sayfa Sekmeleri">
+        {tabs.map((tab, index) => {
           const isActive = tab.id === activeTabId;
           return (
             <div
               key={tab.id}
-              role="tab"
-              aria-selected={isActive}
               className={`erp-tab-item ${isActive ? 'active' : ''}`}
-              onClick={() => switchToTab(tab.id)}
               onAuxClick={(e) => handleAuxClick(e, tab.id, tab.closable)}
-              title={`${tab.title} (${tab.path})`}
             >
-              <span className="erp-tab-icon" aria-hidden="true">
-                {tab.icon}
-              </span>
-              <span className="erp-tab-title">{tab.title}</span>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                tabIndex={isActive ? 0 : -1}
+                className="erp-tab-trigger"
+                onClick={() => switchToTab(tab.id)}
+                onKeyDown={(e) => handleTabKeyDown(e, index)}
+                title={`${tab.title} (${tab.path})`}
+              >
+                <span className="erp-tab-icon" aria-hidden="true">
+                  {tab.icon}
+                </span>
+                <span className="erp-tab-title">{tab.title}</span>
+              </button>
               {tab.closable ? (
-                <span
-                  role="button"
-                  tabIndex={0}
+                <button
+                  type="button"
                   className="erp-tab-close"
                   aria-label={`${tab.title} sekmesini kapat`}
                   title="Kapat (Alt+W / Orta Tuş)"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    closeTab(tab.id);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.stopPropagation();
-                      closeTab(tab.id);
-                    }
-                  }}
+                  onClick={() => closeTab(tab.id)}
                 >
                   ✕
-                </span>
+                </button>
               ) : (
                 <span className="erp-tab-pinned-dot" title="Sabit Sekme" aria-hidden="true" />
               )}

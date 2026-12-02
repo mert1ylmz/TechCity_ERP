@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { Modal } from '../components/Modal';
 
 export type ToastType = 'success' | 'error' | 'info';
 
@@ -183,141 +184,111 @@ export function UiFeedbackProvider({ children }: { children: React.ReactNode }) 
 
       {/* Kurumsal Onay (Confirm) Modalı */}
       {confirmState && (
-        <div className="modal-backdrop" onClick={() => closeConfirm(false)}>
+        <Modal
+          onClose={() => closeConfirm(false)}
+          title={confirmState.options.title ?? (confirmState.options.danger ? '⚠️ İşlemi Onaylayın' : 'Onay Gerekiyor')}
+          maxWidth={460}
+          closeButtonLabel="Onay penceresini kapat"
+        >
           <div
-            className="modal-card"
-            onClick={(e) => e.stopPropagation()}
-            style={{ maxWidth: 460 }}
-            role="dialog"
-            aria-modal="true"
+            style={{
+              marginTop: 12,
+              marginBottom: 20,
+              fontSize: 13.5,
+              lineHeight: 1.55,
+              color: 'var(--text)',
+              whiteSpace: 'pre-line',
+            }}
           >
-            <div className="modal-header">
-              <h3 style={{ margin: 0, fontSize: 16 }}>
-                {confirmState.options.title ?? (confirmState.options.danger ? '⚠️ İşlemi Onaylayın' : 'Onay Gerekiyor')}
-              </h3>
-              <button
-                type="button"
-                className="btn-icon"
-                style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 18 }}
-                onClick={() => closeConfirm(false)}
-              >
-                ✕
-              </button>
-            </div>
-            <div
-              style={{
-                marginTop: 12,
-                marginBottom: 20,
-                fontSize: 13.5,
-                lineHeight: 1.55,
-                color: 'var(--text)',
-                whiteSpace: 'pre-line',
-              }}
-            >
-              {confirmState.options.message}
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button type="button" onClick={() => closeConfirm(false)}>
-                {confirmState.options.cancelLabel ?? 'Vazgeç'}
-              </button>
-              <button
-                type="button"
-                autoFocus
-                className={confirmState.options.danger ? 'danger' : 'primary'}
-                style={
-                  confirmState.options.danger
-                    ? { background: 'var(--danger)', color: '#fff', borderColor: 'var(--danger)' }
-                    : undefined
-                }
-                onClick={() => closeConfirm(true)}
-              >
-                {confirmState.options.confirmLabel ?? 'Onayla'}
-              </button>
-            </div>
+            {confirmState.options.message}
           </div>
-        </div>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <button type="button" onClick={() => closeConfirm(false)}>
+              {confirmState.options.cancelLabel ?? 'Vazgeç'}
+            </button>
+            <button
+              type="button"
+              autoFocus
+              className={confirmState.options.danger ? 'danger' : 'primary'}
+              style={
+                confirmState.options.danger
+                  ? { background: 'var(--danger)', color: '#fff', borderColor: 'var(--danger)' }
+                  : undefined
+              }
+              onClick={() => closeConfirm(true)}
+            >
+              {confirmState.options.confirmLabel ?? 'Onayla'}
+            </button>
+          </div>
+        </Modal>
       )}
 
       {/* Kurumsal Metin Giriş (Prompt) Modalı */}
       {promptState && (
-        <div className="modal-backdrop" onClick={cancelPrompt}>
-          <div
-            className="modal-card"
-            onClick={(e) => e.stopPropagation()}
-            style={{ maxWidth: 480 }}
-            role="dialog"
-            aria-modal="true"
-          >
-            <div className="modal-header">
-              <h3 style={{ margin: 0, fontSize: 16 }}>{promptState.options.title ?? 'Açıklama / Neden Girin'}</h3>
+        <Modal
+          onClose={cancelPrompt}
+          title={promptState.options.title ?? 'Açıklama / Neden Girin'}
+          maxWidth={480}
+          closeButtonLabel="Giriş penceresini kapat"
+        >
+          <form onSubmit={submitPrompt} style={{ marginTop: 12 }}>
+            <div
+              style={{
+                marginBottom: 10,
+                fontSize: 13.5,
+                lineHeight: 1.5,
+                color: 'var(--text)',
+                whiteSpace: 'pre-line',
+              }}
+            >
+              {promptState.options.message}
+            </div>
+            <textarea
+              autoFocus
+              rows={3}
+              value={promptValue}
+              onChange={(e) => {
+                setPromptValue(e.target.value);
+                if (promptError) setPromptError('');
+              }}
+              placeholder={promptState.options.placeholder ?? 'Açıklamanızı buraya yazın…'}
+              style={{ width: '100%', fontSize: 13.5, padding: '8px 10px', resize: 'vertical' }}
+            />
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                marginTop: 4,
+                marginBottom: 14,
+                fontSize: 12,
+              }}
+            >
+              <span style={{ color: 'var(--danger)' }}>{promptError}</span>
+              {promptState.options.minLength ? (
+                <span className="muted">
+                  {promptValue.trim().length} / en az {promptState.options.minLength} karakter
+                </span>
+              ) : null}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" onClick={cancelPrompt}>
+                {promptState.options.cancelLabel ?? 'Vazgeç'}
+              </button>
               <button
-                type="button"
-                className="btn-icon"
-                style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 18 }}
-                onClick={cancelPrompt}
+                type="submit"
+                className={promptState.options.danger ? 'danger' : 'primary'}
+                style={
+                  promptState.options.danger
+                    ? { background: 'var(--danger)', color: '#fff', borderColor: 'var(--danger)' }
+                    : undefined
+                }
               >
-                ✕
+                {promptState.options.confirmLabel ?? 'Kaydet & Gönder'}
               </button>
             </div>
-            <form onSubmit={submitPrompt} style={{ marginTop: 12 }}>
-              <div
-                style={{
-                  marginBottom: 10,
-                  fontSize: 13.5,
-                  lineHeight: 1.5,
-                  color: 'var(--text)',
-                  whiteSpace: 'pre-line',
-                }}
-              >
-                {promptState.options.message}
-              </div>
-              <textarea
-                autoFocus
-                rows={3}
-                value={promptValue}
-                onChange={(e) => {
-                  setPromptValue(e.target.value);
-                  if (promptError) setPromptError('');
-                }}
-                placeholder={promptState.options.placeholder ?? 'Açıklamanızı buraya yazın…'}
-                style={{ width: '100%', fontSize: 13.5, padding: '8px 10px', resize: 'vertical' }}
-              />
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  marginTop: 4,
-                  marginBottom: 14,
-                  fontSize: 12,
-                }}
-              >
-                <span style={{ color: 'var(--danger)' }}>{promptError}</span>
-                {promptState.options.minLength ? (
-                  <span className="muted">
-                    {promptValue.trim().length} / en az {promptState.options.minLength} karakter
-                  </span>
-                ) : null}
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" onClick={cancelPrompt}>
-                  {promptState.options.cancelLabel ?? 'Vazgeç'}
-                </button>
-                <button
-                  type="submit"
-                  className={promptState.options.danger ? 'danger' : 'primary'}
-                  style={
-                    promptState.options.danger
-                      ? { background: 'var(--danger)', color: '#fff', borderColor: 'var(--danger)' }
-                      : undefined
-                  }
-                >
-                  {promptState.options.confirmLabel ?? 'Kaydet & Gönder'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+          </form>
+        </Modal>
       )}
     </UiFeedbackContext.Provider>
   );

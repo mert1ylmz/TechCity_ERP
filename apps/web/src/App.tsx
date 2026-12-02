@@ -5,6 +5,7 @@ import { api, tokens } from './api';
 import { KeepAliveWorkspace } from './components/KeepAliveWorkspace';
 import { TabBar } from './components/TabBar';
 import { UniversalScanModal } from './components/UniversalScanModal';
+import { Modal } from './components/Modal';
 import { TabProvider, useTabs } from './context/TabContext';
 import { useUiFeedback } from './context/UiFeedbackContext';
 import { DEMO_ACCOUNTS, DEMO_PASSWORD } from './demo-accounts';
@@ -282,63 +283,55 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
 
       {/* Demo Rol Değiştirici Modalı */}
       {showPersonaModal && (
-        <div className="modal-backdrop" onClick={() => setShowPersonaModal(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 580 }}>
-            <div className="modal-header">
-              <h3 style={{ margin: 0, fontSize: 16 }}>🧪 Hızlı Rol Değiştirici</h3>
-              <button
-                type="button"
-                className="btn-icon"
-                style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 18 }}
-                onClick={() => setShowPersonaModal(false)}
-              >
-                ✕
-              </button>
-            </div>
-            <p style={{ margin: '8px 0 16px', fontSize: 13, color: 'var(--muted)' }}>
-              Bu sekmedeki aktif oturumu başka bir test rolüne anında aktarın. (Açık olan diğer tarayıcı sekmeleriniz izole kalır).
-            </p>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {DEMO_ACCOUNTS.map((acc) => {
-                const isCurrent = acc.email === me.email;
-                return (
-                  <button
-                    key={acc.email}
-                    type="button"
-                    className="persona-select-card"
-                    style={{
-                      borderLeft: `4px solid ${acc.color}`,
-                      backgroundColor: isCurrent ? '#f8fafc' : '#fff',
-                      opacity: isCurrent ? 0.75 : 1,
-                      cursor: isCurrent ? 'default' : 'pointer',
-                    }}
-                    onClick={() => !isCurrent && switchPersona(acc.email)}
-                    disabled={isCurrent || switching}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-                      <span style={{ fontWeight: 600, fontSize: 13, color: 'var(--text)' }}>
-                        {acc.icon} {acc.name}
-                      </span>
-                      <span
-                        style={{
-                          fontSize: 11.5,
-                          fontWeight: 600,
-                          padding: '2px 8px',
-                          borderRadius: 4,
-                          backgroundColor: `${acc.color}15`,
-                          color: acc.color,
-                        }}
-                      >
-                        {acc.badge} {isCurrent && '· (Aktif)'}
-                      </span>
-                    </div>
-                    <div style={{ fontSize: 12, color: 'var(--muted)', textAlign: 'left' }}>{acc.desc}</div>
-                  </button>
-                );
-              })}
-            </div>
+        <Modal
+          onClose={() => setShowPersonaModal(false)}
+          title="🧪 Hızlı Rol Değiştirici"
+          maxWidth={580}
+          closeButtonLabel="Rol değiştiriciyi kapat"
+        >
+          <p style={{ margin: '8px 0 16px', fontSize: 13, color: 'var(--muted)' }}>
+            Bu sekmedeki aktif oturumu başka bir test rolüne anında aktarın. (Açık olan diğer tarayıcı sekmeleriniz izole kalır).
+          </p>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {DEMO_ACCOUNTS.map((acc) => {
+              const isCurrent = acc.email === me.email;
+              return (
+                <button
+                  key={acc.email}
+                  type="button"
+                  className="persona-select-card"
+                  style={{
+                    borderLeft: `4px solid ${acc.color}`,
+                    backgroundColor: isCurrent ? '#f8fafc' : '#fff',
+                    opacity: isCurrent ? 0.75 : 1,
+                    cursor: isCurrent ? 'default' : 'pointer',
+                  }}
+                  onClick={() => !isCurrent && switchPersona(acc.email)}
+                  disabled={isCurrent || switching}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+                    <span style={{ fontWeight: 600, fontSize: 13, color: 'var(--text)' }}>
+                      {acc.icon} {acc.name}
+                    </span>
+                    <span
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        padding: '2px 8px',
+                        borderRadius: 4,
+                        backgroundColor: `${acc.color}15`,
+                        color: acc.color,
+                      }}
+                    >
+                      {acc.badge} {isCurrent && '· (Aktif)'}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)', textAlign: 'left' }}>{acc.desc}</div>
+                </button>
+              );
+            })}
           </div>
-        </div>
+        </Modal>
       )}
     </div>
   );

@@ -11,6 +11,7 @@ import {
   WAREHOUSE_CATEGORY_TR,
 } from '../types';
 import { LabelPrintModal, PrintableLabel } from './LabelPrintModal';
+import { Modal } from './Modal';
 
 interface ScanUnitVariantResult {
   scanLevel: 'UNIT_SERIAL';
@@ -202,24 +203,20 @@ export function UniversalScanModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div
-        className="modal"
-        style={{ width: 'min(980px, 96vw)', maxHeight: '90vh', overflowY: 'auto' }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-          <div>
-            <h2 style={{ margin: 0 }}>🔍 3 Seviyeli Barkod / Alternatif Kod / Seri Sorgula</h2>
-            <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-              <strong>TCH-ALT-...</strong> → Grup · <strong>EAN / HB / ASIN</strong> → Gruptaki Ürün ·{' '}
-              <strong>ERP Seri No</strong> → Stoktaki Tekil Cihaz
-            </div>
-          </div>
-          <button type="button" onClick={onClose}>
-            ✕ Kapat
-          </button>
-        </div>
+    <Modal
+      onClose={onClose}
+      cardClassName="modal"
+      width="min(980px, 96vw)"
+      style={{ maxHeight: '90vh', overflowY: 'auto' }}
+      title="🔍 3 Seviyeli Barkod / Alternatif Kod / Seri Sorgula"
+      subtitle={
+        <>
+          <strong>TCH-ALT-...</strong> → Grup · <strong>EAN / HB / ASIN</strong> → Gruptaki Ürün ·{' '}
+          <strong>ERP Seri No</strong> → Stoktaki Tekil Cihaz
+        </>
+      }
+      closeButtonLabel="Barkod sorgulama penceresini kapat"
+    >
 
         <form onSubmit={handleSubmit} style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
           <input
@@ -677,7 +674,6 @@ export function UniversalScanModal({
         )}
 
         {printLabels && <LabelPrintModal labels={printLabels} onClose={() => setPrintLabels(null)} />}
-      </div>
-    </div>
+    </Modal>
   );
 }
