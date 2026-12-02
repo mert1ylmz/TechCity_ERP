@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CellCondition, CellDecision, PartIssueStatus, SchemaPartType } from '../qcTypes';
+import {
+  CellDecision,
+  CellStatus,
+  DerivedCellFindings,
+  PartIssueStatus,
+  SchemaPartType,
+} from '../qcTypes';
 import { playScanBeep, playScanTone } from '../utils/scanSound';
 import {
   normalizeCellBox,
@@ -46,6 +52,7 @@ interface CellInspectionStepperProps {
   busy?: boolean;
   onPartStatusesChange?: (statuses: Record<string, PartIssueStatus>) => void;
   onMissingPartIdsChange?: (missingIds: string[]) => void;
+  onDerivedFindingsChange?: (findings: DerivedCellFindings) => void;
   onProgressChange?: (info: { completed: number; total: number; allDone: boolean }) => void;
   onReportDeficiency?: (partId: string) => Promise<void>;
   onSalvageParts?: (partIds: string[]) => Promise<void>;
@@ -57,14 +64,75 @@ const PART_TYPE_META: Record<SchemaPartType, { label: string; badgeClass: string
   SPARE_PART: { label: 'Yedek Parça', badgeClass: 'badge ACTIVE' },
 };
 
-const CONDITION_LABEL_TR: Record<CellCondition, string> = {
+const STATUS_LABEL_TR: Record<CellStatus, string> = {
   INTACT: 'Sağlam',
   SCRATCH: 'Çizik',
   CRACKED: 'Çatlak',
   DAMAGED: 'Kırık',
+  MISSING: 'Eksik',
+};
+
+const SUBQUESTION_META: Record<
+  Exclude<CellStatus, 'INTACT'>,
+  {
+    kind: 'scratch' | 'blocks';
+    question: string;
+    optA: string;
+    optB: string;
+  }
+> = {
+  SCRATCH: {
+    kind: 'scratch',
+    question: 'Çizik seviyesi nedir?',
+    optA: '(A) Kılcal / Hafif Çizik (C)',
+    optB: '(B) Derin / Belirgin Çizik (D)',
+  },
+  CRACKED: {
+    kind: 'blocks',
+    question: 'Çatlak ürünün çalışmasını / ana işlevini engelliyor mu?',
+    optA: '(A) Hayır, Kozmetik (D2)',
+    optB: '(B) Evet, İşlevi Engelliyor (E2)',
+  },
+  DAMAGED: {
+    kind: 'blocks',
+    question: 'Kırık ürünün çalışmasını / ana işlevini engelliyor mu?',
+    optA: '(A) Hayır, Kozmetik (D2)',
+    optB: '(B) Evet, İşlevi Engelliyor (E2)',
+  },
+  MISSING: {
+    kind: 'blocks',
+    question: 'Eksik parça ürünün kullanımını / çalışmasını engelliyor mu?',
+    optA: '(A) Hayır, Kullanıma Engel Değil (D3)',
+    optB: '(B) Evet, Kullanıma Engel (E3)',
+  },
 };
 
 const ANTI_RUSH_LOCK_MS = 250;
+
+function isDecisionComplete(dec: CellDecision | null): boolean {
+  if (!dec) return false;
+  if (dec.status === 'INTACT') return true;
+  if (dec.status === 'SCRATCH') {
+    return dec.scratchLevel === 'LIGHT' || dec.scratchLevel === 'DEEP';
+  }
+  return typeof dec.blocksFunction === 'boolean';
+}
+
+function formatSubAnswerLabel(dec: CellDecision | null): string {
+  if (!dec || dec.status === 'INTACT') return '';
+  if (dec.status === 'SCRATCH') {
+    if (dec.scratchLevel === 'LIGHT') return 'Kılcal (C)';
+    if (dec.scratchLevel === 'DEEP') return 'Derin (D)';
+    return 'Alt Soru Bekliyor';
+  }
+  if (dec.blocksFunction === false) {
+    return dec.status === 'MISSING' ? 'Engel Değil (D3)' : 'Kozmetik (D2)';
+  }
+  if (dec.blocksFunction === true) {
+    return dec.status === 'MISSING' ? 'Kullanıma Engel (E3)' : 'İşlevi Engelliyor (E2)';
+  }
+  return 'Alt Soru Bekliyor';
+}
 
 export function CellInspectionStepper({
   parts,
@@ -77,6 +145,7 @@ export function CellInspectionStepper({
   busy = false,
   onPartStatusesChange,
   onMissingPartIdsChange,
+  onDerivedFindingsChange,
   onProgressChange,
   onReportDeficiency,
   onSalvageParts,
@@ -93,7 +162,6 @@ export function CellInspectionStepper({
 
   const [currentIndex, setCurrentIndex] = useState(0);
   const [decisions, setDecisions] = useState<Record<string, CellDecision>>({});
-  const [cellEnteredAt, setCellEnteredAt] = useState<number>(() => Date.now());
   const [lockActive, setLockActive] = useState(false);
   const [fastPassWarn, setFastPassWarn] = useState(false);
 
@@ -107,9 +175,11 @@ export function CellInspectionStepper({
   const lockTimerRef = useRef<number | null>(null);
   const onPartStatusesChangeRef = useRef(onPartStatusesChange);
   const onMissingPartIdsChangeRef = useRef(onMissingPartIdsChange);
+  const onDerivedFindingsChangeRef = useRef(onDerivedFindingsChange);
   const onProgressChangeRef = useRef(onProgressChange);
   onPartStatusesChangeRef.current = onPartStatusesChange;
   onMissingPartIdsChangeRef.current = onMissingPartIdsChange;
+  onDerivedFindingsChangeRef.current = onDerivedFindingsChange;
   onProgressChangeRef.current = onProgressChange;
 
   const partIdsKey = useMemo(() => orderedParts.map((p) => p.id).join(','), [orderedParts]);
@@ -119,7 +189,6 @@ export function CellInspectionStepper({
     setDecisions({});
     setFastPassWarn(false);
     setLensPos(null);
-    setCellEnteredAt(Date.now());
   }, [unitId, partIdsKey]);
 
   const activePart = orderedParts[currentIndex] ?? null;
@@ -128,7 +197,6 @@ export function CellInspectionStepper({
   const allowMissing = activePart ? activePartType !== 'CHASSIS_ANGLE' && activePart.allowMissing !== false : false;
 
   const triggerCellLock = useCallback(() => {
-    setCellEnteredAt(Date.now());
     setLockActive(true);
     if (lockTimerRef.current) window.clearTimeout(lockTimerRef.current);
     lockTimerRef.current = window.setTimeout(() => setLockActive(false), ANTI_RUSH_LOCK_MS);
@@ -142,14 +210,8 @@ export function CellInspectionStepper({
     };
   }, [currentIndex, triggerCellLock]);
 
-  const isDecisionComplete = (dec: CellDecision | null, part?: StepperSchemaPart | null): boolean => {
-    if (!dec || !part) return false;
-    if (dec.presence === 'MISSING') return true;
-    return dec.condition !== null;
-  };
-
   const completedCount = useMemo(
-    () => orderedParts.filter((p) => isDecisionComplete(decisions[p.id] ?? null, p)).length,
+    () => orderedParts.filter((p) => isDecisionComplete(decisions[p.id] ?? null)).length,
     [orderedParts, decisions],
   );
   const allDone = orderedParts.length === 0 || completedCount >= orderedParts.length;
@@ -157,31 +219,47 @@ export function CellInspectionStepper({
   const defectiveCount = useMemo(
     () =>
       Object.values(decisions).filter(
-        (d) => d.presence === 'PRESENT' && d.condition !== null && d.condition !== 'INTACT',
+        (d) => d.status === 'SCRATCH' || d.status === 'CRACKED' || d.status === 'DAMAGED',
       ).length,
     [decisions],
   );
 
   const missingIds = useMemo(
-    () => Object.values(decisions).filter((d) => d.presence === 'MISSING').map((d) => d.partId),
+    () => Object.values(decisions).filter((d) => d.status === 'MISSING').map((d) => d.partId),
     [decisions],
   );
 
   useEffect(() => {
     const statusMap: Record<string, PartIssueStatus> = {};
+    let hasDeepScratch = false;
+    let damageBlocksFunction = false;
+    let missingBlocksFunction = false;
+
     for (const d of Object.values(decisions)) {
-      if (d.presence === 'MISSING') {
-        statusMap[d.partId] = 'MISSING';
-      } else if (d.condition && d.condition !== 'INTACT') {
-        statusMap[d.partId] = d.condition;
+      if (d.status !== 'INTACT') {
+        statusMap[d.partId] = d.status;
+      }
+      if (d.status === 'SCRATCH' && d.scratchLevel === 'DEEP') {
+        hasDeepScratch = true;
+      }
+      if ((d.status === 'CRACKED' || d.status === 'DAMAGED') && d.blocksFunction === true) {
+        damageBlocksFunction = true;
+      }
+      if (d.status === 'MISSING' && d.blocksFunction === true) {
+        missingBlocksFunction = true;
       }
     }
+
+    onDerivedFindingsChangeRef.current?.({
+      scratchLevel: hasDeepScratch ? 'DEEP' : 'LIGHT',
+      damageBlocksFunction,
+      missingBlocksFunction,
+    });
     onPartStatusesChangeRef.current?.(statusMap);
     onMissingPartIdsChangeRef.current?.(missingIds);
     onProgressChangeRef.current?.({ completed: completedCount, total: orderedParts.length, allDone });
   }, [decisions, missingIds, completedCount, orderedParts.length, allDone]);
 
-  // Render active cell onto high-DPI canvas whenever activePart, imgLoaded or window size changes
   const redrawActiveCanvas = useCallback(() => {
     if (!activePart || !imgElement || !imgLoaded || imgError || !mainCanvasRef.current) return;
     const box = normalizeCellBox(activePart);
@@ -197,7 +275,7 @@ export function CellInspectionStepper({
   }, [redrawActiveCanvas]);
 
   const goNext = useCallback(() => {
-    if (!activePart || !isDecisionComplete(decisions[activePart.id] ?? null, activePart)) return;
+    if (!activePart || !isDecisionComplete(decisions[activePart.id] ?? null)) return;
     if (currentIndex < orderedParts.length - 1) {
       setCurrentIndex((i) => i + 1);
       setLensPos(null);
@@ -209,9 +287,8 @@ export function CellInspectionStepper({
       if (advanceTimerRef.current) window.clearTimeout(advanceTimerRef.current);
       if (currentIndex >= orderedParts.length - 1) return;
 
-      // Ezbere hız kontrolü: tüm hücreler < 700ms ortalama ile art arda Sağlam geçilirse uyarı
       const vals = Object.values(nextDecisions);
-      if (vals.length >= 3 && vals.every((d) => d.presence === 'PRESENT' && d.condition === 'INTACT')) {
+      if (vals.length >= 3 && vals.every((d) => d.status === 'INTACT')) {
         const sorted = [...vals].sort((a, b) => a.decidedAt - b.decidedAt);
         const avgSpan = (sorted[sorted.length - 1].decidedAt - sorted[0].decidedAt) / Math.max(1, sorted.length - 1);
         if (avgSpan < 700) {
@@ -227,52 +304,76 @@ export function CellInspectionStepper({
     [currentIndex, orderedParts.length],
   );
 
-  const selectPresence = useCallback(
-    (presence: 'PRESENT' | 'MISSING') => {
+  const selectStatus = useCallback(
+    (status: CellStatus) => {
       if (!activePart || lockActive) return;
-      if (presence === 'MISSING' && !allowMissing) return;
+      if (status === 'MISSING' && !allowMissing) return;
+      if (advanceTimerRef.current) {
+        window.clearTimeout(advanceTimerRef.current);
+        advanceTimerRef.current = null;
+      }
 
       const prev = decisions[activePart.id];
+      const keepSameSub = prev?.status === status;
       const nextDec: CellDecision = {
         partId: activePart.id,
-        presence,
-        condition: presence === 'MISSING' ? null : prev?.presence === 'PRESENT' ? prev.condition : null,
+        status,
+        scratchLevel: status === 'SCRATCH' && keepSameSub ? prev?.scratchLevel ?? null : null,
+        blocksFunction:
+          (status === 'CRACKED' || status === 'DAMAGED' || status === 'MISSING') && keepSameSub
+            ? prev?.blocksFunction ?? null
+            : null,
         decidedAt: Date.now(),
       };
       const nextDecisions = { ...decisions, [activePart.id]: nextDec };
       setDecisions(nextDecisions);
 
-      if (presence === 'MISSING') {
-        void playScanTone('warn');
+      if (status === 'INTACT') {
+        void playScanBeep(true);
         scheduleAutoAdvance(nextDecisions);
       } else {
-        void playScanBeep(true);
+        void playScanTone('warn');
       }
     },
     [activePart, lockActive, allowMissing, decisions, scheduleAutoAdvance],
   );
 
-  const selectCondition = useCallback(
-    (condition: CellCondition) => {
+  const selectScratchLevel = useCallback(
+    (level: 'LIGHT' | 'DEEP') => {
       if (!activePart || lockActive) return;
-      if (allowMissing && activeDecision?.presence !== 'PRESENT') return;
+      const prev = decisions[activePart.id];
+      if (!prev || prev.status !== 'SCRATCH') return;
 
       const nextDec: CellDecision = {
-        partId: activePart.id,
-        presence: 'PRESENT',
-        condition,
+        ...prev,
+        scratchLevel: level,
         decidedAt: Date.now(),
       };
       const nextDecisions = { ...decisions, [activePart.id]: nextDec };
       setDecisions(nextDecisions);
-      if (condition === 'INTACT') {
-        void playScanBeep(true);
-      } else {
-        void playScanTone('warn');
-      }
+      void playScanBeep(true);
       scheduleAutoAdvance(nextDecisions);
     },
-    [activePart, lockActive, allowMissing, activeDecision?.presence, decisions, scheduleAutoAdvance],
+    [activePart, lockActive, decisions, scheduleAutoAdvance],
+  );
+
+  const selectBlocksFunction = useCallback(
+    (blocks: boolean) => {
+      if (!activePart || lockActive) return;
+      const prev = decisions[activePart.id];
+      if (!prev || (prev.status !== 'CRACKED' && prev.status !== 'DAMAGED' && prev.status !== 'MISSING')) return;
+
+      const nextDec: CellDecision = {
+        ...prev,
+        blocksFunction: blocks,
+        decidedAt: Date.now(),
+      };
+      const nextDecisions = { ...decisions, [activePart.id]: nextDec };
+      setDecisions(nextDecisions);
+      void playScanTone(blocks ? 'warn' : 'ok');
+      scheduleAutoAdvance(nextDecisions);
+    },
+    [activePart, lockActive, decisions, scheduleAutoAdvance],
   );
 
   // Klavye kısayolları (yalnızca text input odağı dışındayken)
@@ -283,24 +384,29 @@ export function CellInspectionStepper({
       if (!activePart) return;
 
       const key = e.key.toLowerCase();
-      if (key === '1' && allowMissing) {
+      if (key === '1') {
         e.preventDefault();
-        selectPresence('PRESENT');
-      } else if (key === '2' && allowMissing) {
+        selectStatus('INTACT');
+      } else if (key === '2') {
         e.preventDefault();
-        selectPresence('MISSING');
-      } else if (key === 'q') {
+        selectStatus('SCRATCH');
+      } else if (key === '3') {
         e.preventDefault();
-        selectCondition('INTACT');
-      } else if (key === 'w') {
+        selectStatus('CRACKED');
+      } else if (key === '4') {
         e.preventDefault();
-        selectCondition('SCRATCH');
-      } else if (key === 'e') {
+        selectStatus('DAMAGED');
+      } else if (key === '5' && allowMissing) {
         e.preventDefault();
-        selectCondition('CRACKED');
-      } else if (key === 'r') {
+        selectStatus('MISSING');
+      } else if (key === 'a' && activeDecision && activeDecision.status !== 'INTACT') {
         e.preventDefault();
-        selectCondition('DAMAGED');
+        if (activeDecision.status === 'SCRATCH') selectScratchLevel('LIGHT');
+        else selectBlocksFunction(false);
+      } else if (key === 'b' && activeDecision && activeDecision.status !== 'INTACT') {
+        e.preventDefault();
+        if (activeDecision.status === 'SCRATCH') selectScratchLevel('DEEP');
+        else selectBlocksFunction(true);
       } else if (key === 'z') {
         e.preventDefault();
         setMagnifierEnabled((v) => !v);
@@ -308,6 +414,7 @@ export function CellInspectionStepper({
       } else if (e.key === 'ArrowLeft' && currentIndex > 0) {
         e.preventDefault();
         setCurrentIndex((i) => Math.max(0, i - 1));
+        setLensPos(null);
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         goNext();
@@ -315,22 +422,32 @@ export function CellInspectionStepper({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activePart, allowMissing, currentIndex, goNext, selectPresence, selectCondition]);
+  }, [
+    activePart,
+    activeDecision,
+    allowMissing,
+    currentIndex,
+    goNext,
+    selectStatus,
+    selectScratchLevel,
+    selectBlocksFunction,
+  ]);
 
   if (!activePart) {
     return null;
   }
 
-  const stage2Active = !allowMissing || activeDecision?.presence === 'PRESENT';
-  const canGoNext = isDecisionComplete(activeDecision, activePart) && currentIndex < orderedParts.length - 1;
+  const activeComplete = isDecisionComplete(activeDecision);
+  const canGoNext = activeComplete && currentIndex < orderedParts.length - 1;
   const pct = orderedParts.length > 0 ? Math.round((completedCount / orderedParts.length) * 100) : 0;
   const typeMeta = PART_TYPE_META[activePartType];
   const activeBox = normalizeCellBox(activePart);
+  const subMeta = activeDecision && activeDecision.status !== 'INTACT' ? SUBQUESTION_META[activeDecision.status] : null;
+  const awaitingSubAnswer = Boolean(subMeta && !activeComplete);
 
-  // En yüksek tamamlanmış indeks (kullanıcı sadece daha önce karar verdiği hücrelere atlayabilir)
-  const highestUnlockedIndex = orderedParts.reduce((maxIdx, p, idx) => {
+  const highestUnlockedIndex = orderedParts.reduce((maxIdx, _p, idx) => {
     if (idx === 0) return 0;
-    const prevComplete = isDecisionComplete(decisions[orderedParts[idx - 1].id] ?? null, orderedParts[idx - 1]);
+    const prevComplete = isDecisionComplete(decisions[orderedParts[idx - 1].id] ?? null);
     return prevComplete && maxIdx === idx - 1 ? idx : maxIdx;
   }, 0);
 
@@ -342,7 +459,7 @@ export function CellInspectionStepper({
             Hücre {currentIndex + 1} / {orderedParts.length}
           </span>
           <span className="code-pill">#{activePart.partCode}</span>
-          <strong style={{ fontSize: 14 }}>{activePart.partName}</strong>
+          <strong style={{ fontSize: 15 }}>{activePart.partName}</strong>
           <span className={typeMeta.badgeClass}>{typeMeta.label}</span>
         </div>
 
@@ -376,11 +493,11 @@ export function CellInspectionStepper({
       )}
 
       <div className="cell-stepper-grid">
-        {/* SOL PANEL: Sanal Kırpılmış Hücre Odağı + Büyüteç + Mini-Harita */}
+        {/* SOL PANEL: Dev Boyutlu Sanal Kırpılmış Hücre Odağı + Büyüteç + Mini-Harita */}
         <div className="cell-focus-col">
           <div className="cell-canvas-toolbar">
             <span className="muted" style={{ fontSize: 12 }}>
-              Ana görselden sanal kesit ({activeBox.xmax - activeBox.xmin}×{activeBox.ymax - activeBox.ymin} birim)
+              Hücre odağı ({activeBox.xmax - activeBox.xmin}×{activeBox.ymax - activeBox.ymin} birim)
             </span>
             <button
               type="button"
@@ -418,7 +535,7 @@ export function CellInspectionStepper({
                 Şema görseli yüklenemedi (<code className="code-pill">{resolvedImgUrl}</code>).
               </div>
             ) : !imgLoaded ? (
-              <div className="skeleton-line" style={{ width: '100%', height: 300 }} />
+              <div className="skeleton-line" style={{ width: '100%', height: 420 }} />
             ) : (
               <canvas
                 ref={mainCanvasRef}
@@ -442,20 +559,20 @@ export function CellInspectionStepper({
           {/* Bağlam Mini-Haritası */}
           <div className="cell-minimap" aria-label="Hücre ilerleme mini haritası">
             <div className="cell-minimap-head">
-              <span>Bağlam Mini-Haritası (Önceki hücrelere dönüp düzeltebilirsiniz)</span>
+              <span>Hücre Sırası (Önceki hücrelere tıklayıp düzeltebilirsiniz)</span>
               <span className="muted">{orderedParts.length} hücre</span>
             </div>
             <div className="cell-minimap-pills">
               {orderedParts.map((pt, idx) => {
                 const dec = decisions[pt.id] ?? null;
-                const complete = isDecisionComplete(dec, pt);
+                const complete = isDecisionComplete(dec);
                 const isCur = idx === currentIndex;
                 const isUnlocked = idx <= highestUnlockedIndex || complete;
                 let stateCls = 'pending';
-                if (dec?.presence === 'MISSING') stateCls = 'missing';
-                else if (dec?.condition === 'INTACT') stateCls = 'ok';
-                else if (dec?.condition === 'SCRATCH' || dec?.condition === 'CRACKED') stateCls = 'warn';
-                else if (dec?.condition === 'DAMAGED') stateCls = 'danger';
+                if (dec?.status === 'MISSING') stateCls = 'missing';
+                else if (dec?.status === 'INTACT') stateCls = 'ok';
+                else if (dec?.status === 'SCRATCH' || dec?.status === 'CRACKED') stateCls = 'warn';
+                else if (dec?.status === 'DAMAGED') stateCls = 'danger';
 
                 return (
                   <button
@@ -478,113 +595,133 @@ export function CellInspectionStepper({
           </div>
         </div>
 
-        {/* SAĞ PANEL: Zorunlu 2 Aşamalı Karar Mekanizması */}
+        {/* SAĞ PANEL: 5 Seçenekli Hücre Kararı + Seçime Göre Zorunlu Alt Soru */}
         <div className="cell-decision-col">
-          {allowMissing ? (
-            <div className="decision-stage-card">
-              <div className="decision-stage-title">
-                <span>1. Aşama — Kutu İçi Varlık Kontrolü</span>
-                <span className={`badge ${activeDecision ? 'ok' : 'DRAFT'}`}>
-                  {activeDecision?.presence === 'PRESENT'
-                    ? 'Mevcut'
-                    : activeDecision?.presence === 'MISSING'
-                      ? 'Kutudan Çıkmadı'
-                      : 'Seçim Zorunlu'}
-                </span>
-              </div>
-              <p className="muted" style={{ fontSize: 12.5, margin: '4px 0 10px' }}>
-                Bu parça/aksesuar kutunun içinden eksiksiz çıktı mı?
-              </p>
-              <div className="decision-btn-grid-2">
-                <button
-                  type="button"
-                  disabled={lockActive}
-                  aria-pressed={activeDecision?.presence === 'PRESENT'}
-                  className={`decision-btn ${activeDecision?.presence === 'PRESENT' ? 'active-ok' : ''}`}
-                  onClick={() => selectPresence('PRESENT')}
-                >
-                  <IconCheck size={16} />
-                  <span>(1) Mevcut — Kutudan Çıktı</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={lockActive}
-                  aria-pressed={activeDecision?.presence === 'MISSING'}
-                  className={`decision-btn ${activeDecision?.presence === 'MISSING' ? 'active-missing' : ''}`}
-                  onClick={() => selectPresence('MISSING')}
-                >
-                  <IconAlert size={16} />
-                  <span>(2) Yok — Kutudan Çıkmadı</span>
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="sub-card" style={{ padding: '10px 12px', fontSize: 12.5 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
-                <IconShield size={15} />
-                <span>Ana Gövde / Dış Kasa İncelemesi</span>
-              </div>
-              <div className="muted" style={{ marginTop: 3 }}>
-                Dış kasa açılarında &quot;Kutudan Çıkmadı (Yok)&quot; seçeneği kapalıdır; doğrudan fiziksel kondisyonu işaretleyin.
-              </div>
-            </div>
-          )}
-
-          <div className={`decision-stage-card ${!stage2Active ? 'locked' : ''}`}>
+          <div className="decision-stage-card">
             <div className="decision-stage-title">
-              <span>2. Aşama — Fiziksel Durum Kontrolü</span>
-              <span className={`badge ${activeDecision?.condition ? 'ok' : 'neutral'}`}>
-                {activeDecision?.condition ? CONDITION_LABEL_TR[activeDecision.condition] : stage2Active ? 'Seçim Bekliyor' : '1. Aşama Bekleniyor'}
+              <span>Hücre Durumu Seçimi</span>
+              <span className={`badge ${activeDecision ? (activeComplete ? 'ok' : 'warn') : 'DRAFT'}`}>
+                {activeDecision ? STATUS_LABEL_TR[activeDecision.status] : 'Seçim Zorunlu'}
               </span>
             </div>
 
-            {activeDecision?.presence === 'MISSING' ? (
-              <div className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>
-                Parça <strong>Kutudan Çıkmadı (Yok)</strong> olarak işaretlendi; fiziksel durum adımı atlandı ve eksik parça kaydına eklendi.
-              </div>
-            ) : (
-              <div className="decision-btn-grid-2" style={{ marginTop: 10 }}>
-                <button
-                  type="button"
-                  disabled={!stage2Active || lockActive}
-                  aria-pressed={activeDecision?.condition === 'INTACT'}
-                  className={`decision-btn ${activeDecision?.condition === 'INTACT' ? 'active-ok' : ''}`}
-                  onClick={() => selectCondition('INTACT')}
-                >
-                  <IconCheck size={15} />
-                  <span>(Q) Sağlam</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!stage2Active || lockActive}
-                  aria-pressed={activeDecision?.condition === 'SCRATCH'}
-                  className={`decision-btn ${activeDecision?.condition === 'SCRATCH' ? 'active-warn' : ''}`}
-                  onClick={() => selectCondition('SCRATCH')}
-                >
-                  <span>(W) Çizik</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!stage2Active || lockActive}
-                  aria-pressed={activeDecision?.condition === 'CRACKED'}
-                  className={`decision-btn ${activeDecision?.condition === 'CRACKED' ? 'active-warn' : ''}`}
-                  onClick={() => selectCondition('CRACKED')}
-                >
-                  <span>(E) Çatlak</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={!stage2Active || lockActive}
-                  aria-pressed={activeDecision?.condition === 'DAMAGED'}
-                  className={`decision-btn ${activeDecision?.condition === 'DAMAGED' ? 'active-danger' : ''}`}
-                  onClick={() => selectCondition('DAMAGED')}
-                >
-                  <IconAlert size={15} />
-                  <span>(R) Kırık</span>
-                </button>
+            {!allowMissing && (
+              <div className="muted" style={{ fontSize: 12, marginTop: 6, display: 'flex', alignItems: 'center', gap: 5 }}>
+                <IconShield size={13} />
+                <span>Dış kasa açılarında &quot;Eksik&quot; seçeneği kapalıdır.</span>
               </div>
             )}
+
+            <div className="decision-btn-grid-5" style={{ marginTop: 10 }}>
+              <button
+                type="button"
+                disabled={lockActive}
+                aria-pressed={activeDecision?.status === 'INTACT'}
+                className={`decision-btn decision-btn-wide ${activeDecision?.status === 'INTACT' ? 'active-ok' : ''}`}
+                onClick={() => selectStatus('INTACT')}
+              >
+                <IconCheck size={16} />
+                <span>(1) Sağlam</span>
+              </button>
+              <button
+                type="button"
+                disabled={lockActive}
+                aria-pressed={activeDecision?.status === 'SCRATCH'}
+                className={`decision-btn ${activeDecision?.status === 'SCRATCH' ? 'active-warn' : ''}`}
+                onClick={() => selectStatus('SCRATCH')}
+              >
+                <span>(2) Çizik</span>
+              </button>
+              <button
+                type="button"
+                disabled={lockActive}
+                aria-pressed={activeDecision?.status === 'CRACKED'}
+                className={`decision-btn ${activeDecision?.status === 'CRACKED' ? 'active-warn' : ''}`}
+                onClick={() => selectStatus('CRACKED')}
+              >
+                <span>(3) Çatlak</span>
+              </button>
+              <button
+                type="button"
+                disabled={lockActive}
+                aria-pressed={activeDecision?.status === 'DAMAGED'}
+                className={`decision-btn ${activeDecision?.status === 'DAMAGED' ? 'active-danger' : ''}`}
+                onClick={() => selectStatus('DAMAGED')}
+              >
+                <IconAlert size={15} />
+                <span>(4) Kırık</span>
+              </button>
+              <button
+                type="button"
+                disabled={lockActive || !allowMissing}
+                aria-pressed={activeDecision?.status === 'MISSING'}
+                title={!allowMissing ? 'Dış kasa açılarında Eksik seçilemez' : undefined}
+                className={`decision-btn ${activeDecision?.status === 'MISSING' ? 'active-missing' : ''}`}
+                onClick={() => selectStatus('MISSING')}
+              >
+                <IconAlert size={15} />
+                <span>(5) Eksik</span>
+              </button>
+            </div>
           </div>
+
+          {subMeta && activeDecision && (
+            <div className={`decision-stage-card subquestion-stage-card ${awaitingSubAnswer ? 'awaiting' : ''}`}>
+              <div className="decision-stage-title">
+                <span>Alt Soru ({STATUS_LABEL_TR[activeDecision.status]})</span>
+                <span className={`badge ${activeComplete ? 'ok' : 'FAIL'}`}>
+                  {activeComplete ? formatSubAnswerLabel(activeDecision) : 'Yanıt Zorunlu'}
+                </span>
+              </div>
+              <p style={{ fontSize: 13, fontWeight: 600, margin: '8px 0 10px', color: 'var(--text)' }}>
+                {subMeta.question}
+              </p>
+
+              {subMeta.kind === 'scratch' ? (
+                <div className="decision-btn-grid-1">
+                  <button
+                    type="button"
+                    disabled={lockActive}
+                    aria-pressed={activeDecision.scratchLevel === 'LIGHT'}
+                    className={`decision-btn ${activeDecision.scratchLevel === 'LIGHT' ? 'active-warn' : ''}`}
+                    onClick={() => selectScratchLevel('LIGHT')}
+                  >
+                    <span>{subMeta.optA}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={lockActive}
+                    aria-pressed={activeDecision.scratchLevel === 'DEEP'}
+                    className={`decision-btn ${activeDecision.scratchLevel === 'DEEP' ? 'active-danger' : ''}`}
+                    onClick={() => selectScratchLevel('DEEP')}
+                  >
+                    <span>{subMeta.optB}</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="decision-btn-grid-1">
+                  <button
+                    type="button"
+                    disabled={lockActive}
+                    aria-pressed={activeDecision.blocksFunction === false}
+                    className={`decision-btn ${activeDecision.blocksFunction === false ? 'active-warn' : ''}`}
+                    onClick={() => selectBlocksFunction(false)}
+                  >
+                    <span>{subMeta.optA}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={lockActive}
+                    aria-pressed={activeDecision.blocksFunction === true}
+                    className={`decision-btn ${activeDecision.blocksFunction === true ? 'active-danger' : ''}`}
+                    onClick={() => selectBlocksFunction(true)}
+                  >
+                    <span>{subMeta.optB}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="cell-nav-footer">
             <button
@@ -601,7 +738,13 @@ export function CellInspectionStepper({
               type="button"
               className="btn primary"
               disabled={!canGoNext}
-              title={!isDecisionComplete(activeDecision, activePart) ? 'İlerlemek için bu hücrede karar vermelisiniz' : undefined}
+              title={
+                !activeComplete
+                  ? awaitingSubAnswer
+                    ? 'İlerlemek için alt soruyu yanıtlamalısınız'
+                    : 'İlerlemek için bu hücrede karar vermelisiniz'
+                  : undefined
+              }
               onClick={goNext}
             >
               <span>Sonraki Hücre</span>

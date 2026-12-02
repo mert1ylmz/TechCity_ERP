@@ -193,41 +193,47 @@ test.describe('QC Desktop Virtual Slicing & Mandatory 2-Stage Stepper', () => {
     await page.click('button:has-text("Kutu Sağlam")');
     await expect(page.locator('.cell-stepper')).toBeVisible();
 
-    // Canvas boyutu > 0 olmalı ve yatay taşma olmamalı
+    // Canvas boyutu > 300 olmalı (büyük tek hücre odağı) ve yatay taşma olmamalı
     const canvas = page.locator('.cell-focus-canvas');
     await expect(canvas).toBeVisible();
     const canvasBox = await canvas.boundingBox();
-    expect(canvasBox?.width ?? 0).toBeGreaterThan(200);
-    expect(canvasBox?.height ?? 0).toBeGreaterThan(200);
+    expect(canvasBox?.width ?? 0).toBeGreaterThan(300);
+    expect(canvasBox?.height ?? 0).toBeGreaterThan(350);
 
-    // Hücre 1 (CHASSIS_ANGLE): "Yok" seçeneği olmamalı, Sonraki kilitli olmalı
+    // Hücre 1 (CHASSIS_ANGLE): "Eksik" seçeneği devre dışı olmalı, Sonraki kilitli olmalı
     await expect(page.locator('text=Hücre 1 / 3')).toBeVisible();
-    await expect(page.locator('button:has-text("Kutudan Çıkmadı")')).toHaveCount(0);
+    await expect(page.locator('button:has-text("(5) Eksik")')).toBeDisabled();
     await expect(page.locator('button:has-text("Sonraki Hücre")')).toBeDisabled();
     await expect(page.locator('button:has-text("Fonksiyon Testine Geç")')).toBeDisabled();
 
-    // Anti-rush 250ms kilit geçtikten sonra (Q) Sağlam seç -> otomatik Hücre 2'ye geçer
+    // Anti-rush 250ms kilit geçtikten sonra (2) Çizik seç -> alt soru açılmalı, Sonraki hala kilitli olmalı
     await page.waitForTimeout(300);
-    await page.click('button:has-text("(Q) Sağlam")');
+    await page.click('button:has-text("(2) Çizik")');
+    await expect(page.locator('text=Çizik seviyesi nedir?')).toBeVisible();
+    await expect(page.locator('button:has-text("Sonraki Hücre")')).toBeDisabled();
+
+    // Alt soru cevabı: Derin / Belirgin Çizik (D) -> otomatik Hücre 2'ye geçer
+    await page.click('button:has-text("(B) Derin / Belirgin Çizik (D)")');
     await expect(page.locator('text=Hücre 2 / 3')).toBeVisible();
 
-    // Hücre 2 (ACCESSORY_CONSUMABLE): (2) Yok seç -> Aşama 2 atlanır ve otomatik Hücre 3'e geçer
+    // Hücre 2 (ACCESSORY_CONSUMABLE): (5) Eksik seç -> Eksik alt sorusu açılmalı
     await page.waitForTimeout(300);
-    await page.click('button:has-text("(2) Yok — Kutudan Çıkmadı")');
+    await page.click('button:has-text("(5) Eksik")');
+    await expect(page.locator('text=Eksik parça ürünün kullanımını / çalışmasını engelliyor mu?')).toBeVisible();
+    await expect(page.locator('button:has-text("Sonraki Hücre")')).toBeDisabled();
+
+    // Alt soru cevabı: Evet, Kullanıma Engel (E3) -> otomatik Hücre 3'e geçer
+    await page.click('button:has-text("(B) Evet, Kullanıma Engel (E3)")');
     await expect(page.locator('text=Hücre 3 / 3')).toBeVisible();
 
-    // Hücre 3 (SPARE_PART): (1) Mevcut -> (E) Çatlak seç
+    // Hücre 3 (SPARE_PART): (1) Sağlam seç -> tüm hücreler tamamlanır
     await page.waitForTimeout(300);
-    await page.click('button:has-text("(1) Mevcut — Kutudan Çıktı")');
-    await page.click('button:has-text("(E) Çatlak")');
+    await page.click('button:has-text("(1) Sağlam")');
 
-    // Tüm hücreler tamamlandı -> Fonksiyon Testine Geç açılmalı, başlangıçta D3 önerilmeli
+    // Tüm hücreler tamamlandı -> Fonksiyon Testine Geç açılmalı ve E3 önerilmeli
     await expect(page.locator('button:has-text("Fonksiyon Testine Geç")')).toBeEnabled();
-    await expect(page.locator('text=Önerilen Derece: D3')).toBeVisible();
-
-    // Eksik parça işlevi engelliyor seçilince önerilen derece E3'e yükselmeli
-    await page.click('button:has-text("Evet, Kullanıma Engel (E3)")');
     await expect(page.locator('text=Önerilen Derece: E3')).toBeVisible();
+    await expect(page.locator('text=Hücre Alt Soru Özeti:')).toBeVisible();
 
     await page.screenshot({
       path: '/Users/mert/.gemini/antigravity/brain/a502d8bd-a230-4446-ae97-8df27fff0cc5/scratch/screenshots/virtual-slicing-1440.png',

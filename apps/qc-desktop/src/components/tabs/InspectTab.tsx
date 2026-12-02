@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api, AuthMe } from '../../api';
 import { useUiFeedback } from '../../context/UiFeedbackContext';
 import {
@@ -7,6 +7,7 @@ import {
   computeGradeFromSteps,
   countQcWords,
   DEFAULT_QC_TREE,
+  DerivedCellFindings,
   fmtDateTime,
   PartIssueStatus,
   QC_NOTE_MAX_WORDS,
@@ -76,6 +77,16 @@ export function InspectTab({
   const [notes, setNotes] = useState('');
   const [warrantyNumber, setWarrantyNumber] = useState('');
 
+  // Stale closure önlemek için adım verilerinin anlık ref kopyaları
+  const latestBoxRef = useRef<'INTACT' | 'DAMAGED' | null>(null);
+  const latestStatusesRef = useRef<Record<string, PartIssueStatus>>({});
+  const latestScratchRef = useRef<'LIGHT' | 'DEEP'>('LIGHT');
+  const latestTreeRef = useRef<QcDecisionTree>(DEFAULT_QC_TREE);
+  latestBoxRef.current = boxStatus;
+  latestStatusesRef.current = schemaPartStatuses;
+  latestScratchRef.current = scratchLevel;
+  latestTreeRef.current = qcTree;
+
   const [queueFilter, setQueueFilter] = useState<QueueFilter>('all');
   const [queueSearch, setQueueSearch] = useState('');
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -142,19 +153,34 @@ export function InspectTab({
   }, [activeUnit?.qcStartedAt]);
 
   const recomputeGradeFromSteps = (
-    nextTree: QcDecisionTree,
-    nextBox: 'INTACT' | 'DAMAGED' | null = boxStatus,
-    nextStatuses: Record<string, PartIssueStatus> = schemaPartStatuses,
-    nextScratch: 'LIGHT' | 'DEEP' = scratchLevel,
+    nextTree: QcDecisionTree = latestTreeRef.current,
+    nextBox: 'INTACT' | 'DAMAGED' | null = latestBoxRef.current,
+    nextStatuses: Record<string, PartIssueStatus> = latestStatusesRef.current,
+    nextScratch: 'LIGHT' | 'DEEP' = latestScratchRef.current,
   ) => {
+    latestTreeRef.current = nextTree;
+    latestBoxRef.current = nextBox;
+    latestStatusesRef.current = nextStatuses;
+    latestScratchRef.current = nextScratch;
     const { syncedTree, grade: worstGrade } = computeGradeFromSteps(
       nextTree,
       nextBox,
       nextStatuses,
       nextScratch,
     );
+    latestTreeRef.current = syncedTree;
     setQcTree(syncedTree);
     setGrade(worstGrade);
+  };
+
+  const handleDerivedFindingsChange = (findings: DerivedCellFindings) => {
+    const nextTree: QcDecisionTree = {
+      ...latestTreeRef.current,
+      damageBlocksFunction: findings.damageBlocksFunction,
+      missingBlocksFunction: findings.missingBlocksFunction,
+    };
+    setScratchLevel(findings.scratchLevel);
+    recomputeGradeFromSteps(nextTree, latestBoxRef.current, latestStatusesRef.current, findings.scratchLevel);
   };
 
   const handleScanForQc = async (serialRaw?: string) => {
@@ -401,24 +427,27 @@ export function InspectTab({
           onSelectBoxStatus={(nextBox) => {
             setBoxStatus(nextBox);
             setInlineError(null);
-            recomputeGradeFromSteps(qcTree, nextBox);
+            recomputeGradeFromSteps(latestTreeRef.current, nextBox, latestStatusesRef.current, latestScratchRef.current);
             setQcStep(2);
           }}
           schemaPartStatuses={schemaPartStatuses}
           onPartStatusesChange={(nextStatuses) => {
             setSchemaPartStatuses(nextStatuses);
-            recomputeGradeFromSteps(qcTree, boxStatus, nextStatuses);
+            recomputeGradeFromSteps(latestTreeRef.current, latestBoxRef.current, nextStatuses, latestScratchRef.current);
           }}
           onMissingPartIdsChange={setMissingSchemaPartIds}
+          onDerivedFindingsChange={handleDerivedFindingsChange}
           schemaProgress={schemaProgress}
           onSchemaProgressChange={setSchemaProgress}
           scratchLevel={scratchLevel}
           onScratchLevelChange={(lvl) => {
             setScratchLevel(lvl);
-            recomputeGradeFromSteps(qcTree, boxStatus, schemaPartStatuses, lvl);
+            recomputeGradeFromSteps(latestTreeRef.current, latestBoxRef.current, latestStatusesRef.current, lvl);
           }}
           qcTree={qcTree}
-          onTreeChange={(nextTree) => recomputeGradeFromSteps(nextTree)}
+          onTreeChange={(nextTree) =>
+            recomputeGradeFromSteps(nextTree, latestBoxRef.current, latestStatusesRef.current, latestScratchRef.current)
+          }
           grade={grade}
           onGradeChange={setGrade}
           notes={notes}

@@ -3,6 +3,7 @@ import { AuthMe } from '../api';
 import {
   checkUnitWarrantyRequired,
   countQcWords,
+  DerivedCellFindings,
   fmtDateTime,
   formatDuration,
   PartIssueStatus,
@@ -39,6 +40,7 @@ interface ActiveInspectionPanelProps {
   schemaPartStatuses: Record<string, PartIssueStatus>;
   onPartStatusesChange: (statuses: Record<string, PartIssueStatus>) => void;
   onMissingPartIdsChange: (missingIds: string[]) => void;
+  onDerivedFindingsChange?: (findings: DerivedCellFindings) => void;
   schemaProgress: { completed: number; total: number; allDone: boolean };
   onSchemaProgressChange: (info: { completed: number; total: number; allDone: boolean }) => void;
   scratchLevel: 'LIGHT' | 'DEEP';
@@ -73,6 +75,7 @@ export function ActiveInspectionPanel({
   schemaPartStatuses,
   onPartStatusesChange,
   onMissingPartIdsChange,
+  onDerivedFindingsChange,
   schemaProgress,
   onSchemaProgressChange,
   scratchLevel,
@@ -261,7 +264,7 @@ export function ActiveInspectionPanel({
             {qcStep === 2 && (
               <div className="step-body">
                 <div className="muted" style={{ fontSize: 12.5 }}>
-                  Her hücreyi fiziksel ürünle karşılaştırarak <strong>Varlık (1/2)</strong> ve <strong>Fiziksel Durum (Q/W/E/R)</strong> kararını işaretleyin. Tüm hücreler tamamlanmadan sonraki adıma geçilemez.
+                  Her hücreyi fiziksel ürünle karşılaştırarak <strong>Sağlam / Çizik / Çatlak / Kırık / Eksik (1-5)</strong> seçin; kusur veya eksikte açılan zorunlu alt soruyu <strong>(A/B)</strong> yanıtlayın.
                 </div>
 
                 {prodId && (
@@ -274,80 +277,106 @@ export function ActiveInspectionPanel({
                     onError={onError}
                     onPartStatusesChange={onPartStatusesChange}
                     onMissingPartIdsChange={onMissingPartIdsChange}
+                    onDerivedFindingsChange={onDerivedFindingsChange}
                     onProgressChange={onSchemaProgressChange}
                   />
                 )}
 
-                {scratchCount > 0 && (
-                  <div className="subquestion-box warn">
-                    <span>Çizik işaretlenen parça(lar) için çizik seviyesi nedir?</span>
-                    <div className="toolbar">
-                      <button
-                        type="button"
-                        aria-pressed={scratchLevel === 'LIGHT'}
-                        className={scratchLevel === 'LIGHT' ? 'sm primary' : 'sm'}
-                        onClick={() => onScratchLevelChange('LIGHT')}
-                      >
-                        Kılcal / Hafif (C)
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={scratchLevel === 'DEEP'}
-                        className={scratchLevel === 'DEEP' ? 'sm danger' : 'sm'}
-                        onClick={() => onScratchLevelChange('DEEP')}
-                      >
-                        Derin / Belirgin (D)
-                      </button>
+                {schemaProgress.total > 0 ? (
+                  (scratchCount > 0 || damagedCount > 0 || missingCount > 0) && (
+                    <div className="info-banner" style={{ marginBottom: 0 }}>
+                      <span>
+                        <strong>Hücre Alt Soru Özeti:</strong>{' '}
+                        {[
+                          scratchCount > 0
+                            ? `${scratchCount} Çizik (${scratchLevel === 'DEEP' ? 'Derin D' : 'Kılcal C'})`
+                            : null,
+                          damagedCount > 0
+                            ? `${damagedCount} Kırık/Çatlak (${qcTree.damageBlocksFunction ? 'İşlevi Engelliyor E2' : 'Kozmetik D2'})`
+                            : null,
+                          missingCount > 0
+                            ? `${missingCount} Eksik (${qcTree.missingBlocksFunction ? 'Kullanıma Engel E3' : 'Engel Değil D3'})`
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </span>
                     </div>
-                  </div>
-                )}
+                  )
+                ) : (
+                  <>
+                    {scratchCount > 0 && (
+                      <div className="subquestion-box warn">
+                        <span>Çizik işaretlenen parça(lar) için çizik seviyesi nedir?</span>
+                        <div className="toolbar">
+                          <button
+                            type="button"
+                            aria-pressed={scratchLevel === 'LIGHT'}
+                            className={scratchLevel === 'LIGHT' ? 'sm primary' : 'sm'}
+                            onClick={() => onScratchLevelChange('LIGHT')}
+                          >
+                            Kılcal / Hafif (C)
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={scratchLevel === 'DEEP'}
+                            className={scratchLevel === 'DEEP' ? 'sm danger' : 'sm'}
+                            onClick={() => onScratchLevelChange('DEEP')}
+                          >
+                            Derin / Belirgin (D)
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
-                {damagedCount > 0 && (
-                  <div className="subquestion-box danger">
-                    <span>Kırık parçanın durumu ürünün çalışmasını / ana işlevini engelliyor mu?</span>
-                    <div className="toolbar">
-                      <button
-                        type="button"
-                        aria-pressed={!qcTree.damageBlocksFunction}
-                        className={!qcTree.damageBlocksFunction ? 'sm primary' : 'sm'}
-                        onClick={() => onTreeChange({ ...qcTree, damageBlocksFunction: false })}
-                      >
-                        Hayır, Kozmetik (D2)
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={qcTree.damageBlocksFunction}
-                        className={qcTree.damageBlocksFunction ? 'sm danger' : 'sm'}
-                        onClick={() => onTreeChange({ ...qcTree, damageBlocksFunction: true })}
-                      >
-                        Evet, Engelliyor (E2)
-                      </button>
-                    </div>
-                  </div>
-                )}
+                    {damagedCount > 0 && (
+                      <div className="subquestion-box danger">
+                        <span>Kırık parçanın durumu ürünün çalışmasını / ana işlevini engelliyor mu?</span>
+                        <div className="toolbar">
+                          <button
+                            type="button"
+                            aria-pressed={!qcTree.damageBlocksFunction}
+                            className={!qcTree.damageBlocksFunction ? 'sm primary' : 'sm'}
+                            onClick={() => onTreeChange({ ...qcTree, damageBlocksFunction: false })}
+                          >
+                            Hayır, Kozmetik (D2)
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={qcTree.damageBlocksFunction}
+                            className={qcTree.damageBlocksFunction ? 'sm danger' : 'sm'}
+                            onClick={() => onTreeChange({ ...qcTree, damageBlocksFunction: true })}
+                          >
+                            Evet, Engelliyor (E2)
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
-                {missingCount > 0 && (
-                  <div className="subquestion-box neutral">
-                    <span>Eksik (Yok) parça ürünün kullanımını / çalışmasını engelliyor mu?</span>
-                    <div className="toolbar">
-                      <button
-                        type="button"
-                        aria-pressed={!qcTree.missingBlocksFunction}
-                        className={!qcTree.missingBlocksFunction ? 'sm primary' : 'sm'}
-                        onClick={() => onTreeChange({ ...qcTree, missingBlocksFunction: false })}
-                      >
-                        Hayır, Engel Değil (D3)
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={qcTree.missingBlocksFunction}
-                        className={qcTree.missingBlocksFunction ? 'sm danger' : 'sm'}
-                        onClick={() => onTreeChange({ ...qcTree, missingBlocksFunction: true })}
-                      >
-                        Evet, Kullanıma Engel (E3)
-                      </button>
-                    </div>
-                  </div>
+                    {missingCount > 0 && (
+                      <div className="subquestion-box neutral">
+                        <span>Eksik (Yok) parça ürünün kullanımını / çalışmasını engelliyor mu?</span>
+                        <div className="toolbar">
+                          <button
+                            type="button"
+                            aria-pressed={!qcTree.missingBlocksFunction}
+                            className={!qcTree.missingBlocksFunction ? 'sm primary' : 'sm'}
+                            onClick={() => onTreeChange({ ...qcTree, missingBlocksFunction: false })}
+                          >
+                            Hayır, Engel Değil (D3)
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={qcTree.missingBlocksFunction}
+                            className={qcTree.missingBlocksFunction ? 'sm danger' : 'sm'}
+                            onClick={() => onTreeChange({ ...qcTree, missingBlocksFunction: true })}
+                          >
+                            Evet, Kullanıma Engel (E3)
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
                 )}
 
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>

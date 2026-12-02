@@ -262,11 +262,20 @@ export type SchemaPartType = 'CHASSIS_ANGLE' | 'ACCESSORY_CONSUMABLE' | 'SPARE_P
 
 export type CellCondition = 'INTACT' | 'SCRATCH' | 'CRACKED' | 'DAMAGED';
 
+export type CellStatus = 'INTACT' | 'SCRATCH' | 'CRACKED' | 'DAMAGED' | 'MISSING';
+
 export interface CellDecision {
   partId: string;
-  presence: 'PRESENT' | 'MISSING';
-  condition: CellCondition | null;
+  status: CellStatus;
+  scratchLevel?: 'LIGHT' | 'DEEP' | null;
+  blocksFunction?: boolean | null;
   decidedAt: number;
+}
+
+export interface DerivedCellFindings {
+  scratchLevel: 'LIGHT' | 'DEEP';
+  damageBlocksFunction: boolean;
+  missingBlocksFunction: boolean;
 }
 
 export interface QcDecisionTree {

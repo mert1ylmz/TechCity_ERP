@@ -51,7 +51,19 @@ interface Props {
 
 export function InteractivePartSchema({ productId, unitId, unitGrade, defaultImageUrl, canManage, onNotice, onError, onPartStatusesChange }: Props) {
   const qc = useQueryClient();
-  const { confirm } = useUiFeedback();
+  const { confirm, toast } = useUiFeedback();
+  const [inlineError, setInlineError] = useState<string | null>(null);
+  const notifySuccess = (msg: string) => {
+    setInlineError(null);
+    if (onNotice) onNotice(msg);
+    else toast(msg, 'success');
+  };
+  const notifyError = (msg: string) => {
+    const clean = msg || 'İşlem sırasında beklenmeyen bir hata oluştu.';
+    setInlineError(clean);
+    if (onError) onError(clean);
+    else toast(clean, 'error');
+  };
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [addingPin, setAddingPin] = useState<{ x: number; y: number; targetX?: number; targetY?: number } | null>(null);
   const [pendingTarget, setPendingTarget] = useState<{ x: number; y: number } | null>(null);
@@ -128,6 +140,7 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
   const schema = schemaQ.data;
 
   const handleGenerateAi = async (forceNewVersion = false) => {
+    setInlineError(null);
     setGeneratingAi(true);
     try {
       const res = await api<ProductSchemaData | null>('/qc/schemas/generate-ai', {
@@ -135,13 +148,13 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
         body: JSON.stringify({ productId, forceNewVersion }),
       });
       if (res) {
-        onNotice?.(forceNewVersion ? '✓ Şema yeniden oluşturuldu (Taslak).' : '✓ AI parça şeması oluşturuldu (Taslak). Beğenirseniz kaydedip onaylayabilirsiniz.');
+        notifySuccess(forceNewVersion ? '✓ Şema yeniden oluşturuldu (Taslak).' : '✓ AI parça şeması oluşturuldu (Taslak). Beğenirseniz kaydedip onaylayabilirsiniz.');
         qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
       } else {
-        onNotice?.('ℹ️ Bu ürün modüler değil olarak işaretlendi (şema gerekmiyor).');
+        notifySuccess('ℹ️ Bu ürün modüler değil olarak işaretlendi (şema gerekmiyor).');
       }
     } catch (err) {
-      onError?.((err as Error).message);
+      notifyError((err as Error).message);
     } finally {
       setGeneratingAi(false);
     }
@@ -149,11 +162,19 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
 
   const handleUploadSchemaFile = (file: File | undefined | null) => {
     if (!file) return;
+    setInlineError(null);
     setGeneratingAi(true);
     const reader = new FileReader();
+    reader.onerror = () => {
+      setGeneratingAi(false);
+      notifyError('Dosya okunamadı. Lütfen geçerli bir görsel seçin.');
+    };
     reader.onload = async () => {
       try {
         const dataUrl = String(reader.result || '');
+        if (!dataUrl) {
+          throw new Error('Seçilen görsel verisi okunamadı.');
+        }
         await api('/qc/schemas/upload', {
           method: 'POST',
           body: JSON.stringify({
@@ -162,12 +183,13 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
             mimeType: file.type || 'image/png',
           }),
         });
-        onNotice?.('✓ Şema görseli yüklendi, parçalar tanındı ve KK Checkpoint + Sarf Malzeme listesine kaydedildi.');
+        notifySuccess('✓ Şema görseli yüklendi, parçalar tanındı ve KK Checkpoint + Sarf Malzeme listesine kaydedildi.');
         qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
+        qc.invalidateQueries({ queryKey: ['qc-product-checkpoints', productId] });
         qc.invalidateQueries({ queryKey: ['qc-checkpoints'] });
         qc.invalidateQueries({ queryKey: ['qc-spare-parts'] });
       } catch (err) {
-        onError?.((err as Error).message);
+        notifyError((err as Error).message);
       } finally {
         setGeneratingAi(false);
       }
@@ -187,6 +209,33 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
     );
   }
 
+  if (schemaQ.isError) {
+    return (
+      <div
+        role="alert"
+        style={{
+          marginBottom: 14,
+          padding: '10px 14px',
+          borderRadius: 8,
+          border: '1px solid #fca5a5',
+          background: '#fef2f2',
+          color: '#991b1b',
+          fontSize: 13,
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: 10,
+          flexWrap: 'wrap',
+        }}
+      >
+        <span>⚠️ Parça şeması yüklenemedi: {(schemaQ.error as Error)?.message || 'Bilinmeyen hata'}</span>
+        <button type="button" className="sm" onClick={() => schemaQ.refetch()}>
+          Tekrar Dene
+        </button>
+      </div>
+    );
+  }
+
   if (!schema) {
     if (!canManage) return null;
     return (
@@ -198,45 +247,108 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
           border: '1px dashed var(--border)',
           background: 'var(--surface-subtle)',
           display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
+          flexDirection: 'column',
           gap: 10,
-          flexWrap: 'wrap',
         }}
       >
-        <div style={{ fontSize: 13 }}>
-          <strong>🧩 İnteraktif Parça Şeması:</strong>{' '}
-          <span className="muted">Bu ürün için henüz parça şeması oluşturulmamış.</span>
-        </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <label className="sm" style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4, margin: 0, padding: '5px 10px', border: '1px solid var(--border)', borderRadius: 6, background: '#fff' }}>
-            📤 Şema Görseli Yükle
-            <input
-              type="file"
-              accept="image/*"
-              style={{ display: 'none' }}
-              disabled={generatingAi}
-              onChange={(e) => {
-                handleUploadSchemaFile(e.target.files?.[0]);
-                e.target.value = '';
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 10,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ fontSize: 13 }}>
+            <strong>🧩 İnteraktif Parça Şeması:</strong>{' '}
+            <span className="muted">Bu ürün için henüz parça şeması oluşturulmamış.</span>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <label
+              className="sm"
+              style={{
+                cursor: generatingAi ? 'wait' : 'pointer',
+                opacity: generatingAi ? 0.65 : 1,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                margin: 0,
+                padding: '5px 10px',
+                border: '1px solid var(--border)',
+                borderRadius: 6,
+                background: '#fff',
               }}
-            />
-          </label>
-          <button
-            type="button"
-            className="sm primary"
-            disabled={generatingAi}
-            onClick={() => handleGenerateAi(false)}
-          >
-            {generatingAi ? '🤖 Şema Oluşturuluyor…' : '🤖 AI / Akıllı Şema Üret'}
-          </button>
+            >
+              {generatingAi ? '⏳ Yükleniyor & Analiz Ediliyor…' : '📤 Şema Görseli Yükle'}
+              <input
+                type="file"
+                accept="image/*"
+                style={{ display: 'none' }}
+                disabled={generatingAi}
+                onChange={(e) => {
+                  handleUploadSchemaFile(e.target.files?.[0]);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              className="sm primary"
+              disabled={generatingAi}
+              onClick={() => handleGenerateAi(false)}
+            >
+              {generatingAi ? '🤖 Şema Oluşturuluyor…' : '🤖 AI / Akıllı Şema Üret'}
+            </button>
+          </div>
         </div>
+        {inlineError && (
+          <div
+            role="alert"
+            style={{
+              padding: '8px 10px',
+              borderRadius: 6,
+              border: '1px solid #fca5a5',
+              background: '#fef2f2',
+              color: '#991b1b',
+              fontSize: 12.5,
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 8,
+            }}
+          >
+            <span>⚠️ {inlineError}</span>
+            <button type="button" className="sm" onClick={() => setInlineError(null)}>Kapat</button>
+          </div>
+        )}
       </div>
     );
   }
 
   return (
     <div style={{ marginBottom: 14, padding: '12px 14px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--surface-subtle)' }}>
+      {inlineError && (
+        <div
+          role="alert"
+          style={{
+            marginBottom: 10,
+            padding: '8px 10px',
+            borderRadius: 6,
+            border: '1px solid #fca5a5',
+            background: '#fef2f2',
+            color: '#991b1b',
+            fontSize: 12.5,
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 8,
+          }}
+        >
+          <span>⚠️ {inlineError}</span>
+          <button type="button" className="sm" onClick={() => setInlineError(null)}>Kapat</button>
+        </div>
+      )}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
         <div>
           <strong style={{ fontSize: 13.5 }}>🧩 İnteraktif Parça Şeması (v{schema.version})</strong>
@@ -260,8 +372,23 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
           </button>
           {canManage && (
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <label className="sm" style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4, margin: 0, padding: '4px 9px', border: '1px solid var(--border)', borderRadius: 6, background: '#fff', fontSize: 12 }}>
-              📤 Şema Yükle
+            <label
+              className="sm"
+              style={{
+                cursor: busy || generatingAi ? 'wait' : 'pointer',
+                opacity: busy || generatingAi ? 0.65 : 1,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                margin: 0,
+                padding: '4px 9px',
+                border: '1px solid var(--border)',
+                borderRadius: 6,
+                background: '#fff',
+                fontSize: 12,
+              }}
+            >
+              {generatingAi ? '⏳ Yükleniyor…' : '📤 Şema Yükle'}
               <input
                 type="file"
                 accept="image/*"
@@ -290,10 +417,12 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                   setBusy(true);
                   try {
                     await api(`/qc/schemas/${schema.id}/verify`, { method: 'POST' });
-                    onNotice?.('✓ Şema ve taslak checkpointler onaylandı.');
+                    notifySuccess('✓ Şema ve taslak checkpointler onaylandı.');
                     qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
                     qc.invalidateQueries({ queryKey: ['qc-product-checkpoints', productId] });
                     qc.invalidateQueries({ queryKey: ['qc-checkpoints'] });
+                  } catch (err) {
+                    notifyError((err as Error).message);
                   } finally {
                     setBusy(false);
                   }
@@ -326,10 +455,10 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                 setBusy(true);
                 try {
                   await api(`/qc/schemas/${schema.id}`, { method: 'DELETE' });
-                  onNotice?.('✓ Şema silindi.');
+                  notifySuccess('✓ Şema silindi.');
                   qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
                 } catch (err) {
-                  onError?.((err as Error).message);
+                  notifyError((err as Error).message);
                 } finally {
                   setBusy(false);
                 }
@@ -378,11 +507,11 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                       method: 'POST',
                       body: JSON.stringify({ sourceProductId: productId, targetProductIds: selectedSimilarIds }),
                     });
-                    onNotice?.(`✓ ${res.copiedCount} adet checkpoint ${res.targetProductCount} benzer ürüne kopyalandı.`);
+                    notifySuccess(`✓ ${res.copiedCount} adet checkpoint ${res.targetProductCount} benzer ürüne kopyalandı.`);
                     setShowSimilarModal(false);
                     setSelectedSimilarIds([]);
                   } catch (err) {
-                    onError?.((err as Error).message);
+                    notifyError((err as Error).message);
                   } finally {
                     setBusy(false);
                   }
@@ -424,10 +553,10 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                 method: 'PATCH',
                 body: JSON.stringify({ coordX: dropped.x, coordY: dropped.y }),
               });
-              onNotice?.('✓ Pin konumu güncellendi.');
+              notifySuccess('✓ Pin konumu güncellendi.');
               qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
             } catch (err) {
-              onError?.((err as Error).message);
+              notifyError((err as Error).message);
             } finally {
               setBusy(false);
             }
@@ -445,10 +574,10 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                   body: JSON.stringify({ coordX: x, coordY: y }),
                 });
                 setMovingPinId(null);
-                onNotice?.('✓ Pin konumu güncellendi.');
+                notifySuccess('✓ Pin konumu güncellendi.');
                 qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
               } catch (err) {
-                onError?.((err as Error).message);
+                notifyError((err as Error).message);
               } finally {
                 setBusy(false);
               }
@@ -764,12 +893,12 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                       coordY: Number((((cellForm.bboxYmin + cellForm.bboxYmax) / 2) / 10).toFixed(2)),
                     }),
                   });
-                  onNotice?.('✓ Hücre koordinatı ve parça tipi güncellendi.');
+                  notifySuccess('✓ Hücre koordinatı ve parça tipi güncellendi.');
                   setEditingCellId(null);
                   setCellForm(null);
                   qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
                 } catch (err) {
-                  onError?.((err as Error).message);
+                  notifyError((err as Error).message);
                 } finally {
                   setBusy(false);
                 }
@@ -912,7 +1041,7 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                   setPinName('');
                   qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
                 } catch (err) {
-                  onError?.((err as Error).message);
+                  notifyError((err as Error).message);
                 } finally {
                   setBusy(false);
                 }
@@ -940,14 +1069,14 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                       method: 'POST',
                       body: JSON.stringify({ unitId, productId, missingSchemaPartId: selectedIds[0] }),
                     });
-                    onNotice?.(
+                    notifySuccess(
                       res.availableInStock
                         ? '✓ Eksik parça kaydedildi — Sarf stoğunda mevcut! Tamir için kullanılabilir.'
                         : '✓ Eksik parça kaydedildi (WAITING_FOR_PART). Parça kurtarıldığında otomatik eşleşecektir.',
                     );
                     setSelectedIds([]);
                   } catch (err) {
-                    onError?.((err as Error).message);
+                    notifyError((err as Error).message);
                   } finally {
                     setBusy(false);
                   }
@@ -972,11 +1101,11 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                       res.matchedDeficiencies.length > 0
                         ? ` 🔔 ${res.matchedDeficiencies.length} adet parça bekleyen ürünle otomatik eşleşti!`
                         : '';
-                    onNotice?.(`♻️ ${res.salvagedCount} adet parça sarf stoğuna eklendi.${matchTxt}`);
+                    notifySuccess(`♻️ ${res.salvagedCount} adet parça sarf stoğuna eklendi.${matchTxt}`);
                     setSelectedIds([]);
                     qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
                   } catch (err) {
-                    onError?.((err as Error).message);
+                    notifyError((err as Error).message);
                   } finally {
                     setBusy(false);
                   }
@@ -1006,11 +1135,11 @@ export function InteractivePartSchema({ productId, unitId, unitGrade, defaultIma
                       method: 'POST',
                       body: JSON.stringify({ schemaPartId: selectedIds[0] }),
                     });
-                    onNotice?.('✓ Parça ortak uyumluluk grubuna bağlandı.');
+                    notifySuccess('✓ Parça ortak uyumluluk grubuna bağlandı.');
                     setLinkGroupId('');
                     qc.invalidateQueries({ queryKey: ['qc-compat-groups'] });
                   } catch (err) {
-                    onError?.((err as Error).message);
+                    notifyError((err as Error).message);
                   } finally {
                     setBusy(false);
                   }

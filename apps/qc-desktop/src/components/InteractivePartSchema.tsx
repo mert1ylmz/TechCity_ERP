@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, resolveMediaUrl } from '../api';
-import type { PartIssueStatus, SchemaPartType } from '../qcTypes';
+import type { DerivedCellFindings, PartIssueStatus, SchemaPartType } from '../qcTypes';
 import { CellInspectionStepper, StepperSchemaPart } from './CellInspectionStepper';
 import { IconLayers } from './Icons';
 
@@ -27,6 +27,7 @@ interface Props {
   onError?: (msg: string) => void;
   onPartStatusesChange?: (statuses: Record<string, PartIssueStatus>) => void;
   onMissingPartIdsChange?: (missingIds: string[]) => void;
+  onDerivedFindingsChange?: (findings: DerivedCellFindings) => void;
   onProgressChange?: (info: { completed: number; total: number; allDone: boolean }) => void;
 }
 
@@ -38,6 +39,7 @@ export function InteractivePartSchema({
   onError,
   onPartStatusesChange,
   onMissingPartIdsChange,
+  onDerivedFindingsChange,
   onProgressChange,
 }: Props) {
   const qc = useQueryClient();
@@ -146,6 +148,7 @@ export function InteractivePartSchema({
         busy={busy}
         onPartStatusesChange={onPartStatusesChange}
         onMissingPartIdsChange={onMissingPartIdsChange}
+        onDerivedFindingsChange={onDerivedFindingsChange}
         onProgressChange={onProgressChange}
         onReportDeficiency={async (missingPartId) => {
           if (!unitId) return;

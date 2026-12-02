@@ -50,7 +50,7 @@ export function ProductDetail({ me }: { me: Me }) {
   const { id } = useParams();
   const nav = useNavigate();
   const qc = useQueryClient();
-  const { confirm, prompt } = useUiFeedback();
+  const { confirm, prompt, toast } = useUiFeedback();
   const { setTitle, setDirty } = useTabItem();
   const [error, setError] = useState<{ message: string; problems?: string[] } | null>(null);
   const [warning, setWarning] = useState('');
@@ -986,7 +986,9 @@ export function ProductDetail({ me }: { me: Me }) {
           <div style={{ marginTop: 8 }}>
             <InteractivePartSchema
               productId={p.id}
-              canManage={can('catalog.write')}
+              canManage={can('qc.manage')}
+              onNotice={(m) => toast(m, 'success')}
+              onError={(m) => toast(m, 'error')}
             />
           </div>
         )}
