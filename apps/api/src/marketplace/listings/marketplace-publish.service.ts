@@ -1375,4 +1375,112 @@ export class MarketplacePublishService {
       listingId: listing.id,
     };
   }
+
+  async bulkQuickPublish(
+    accountId: string,
+    dto: { variantIds: string[]; softLaunchZeroStock?: boolean },
+    auditCtx: AuditContext,
+  ) {
+    const uniqueVariantIds = Array.from(
+      new Set((dto.variantIds ?? []).map((id) => String(id).trim()).filter(Boolean)),
+    ).slice(0, 100);
+
+    if (uniqueVariantIds.length === 0) {
+      throw new BadRequestException('Toplu yayın için en az 1 ürün seçilmelidir.');
+    }
+
+    const succeeded: Array<{ variantId: string; productName: string; sku: string; listingId: string; status?: string }> = [];
+    const needsAttention: Array<{ variantId: string; productName: string; sku: string; reasons: string[] }> = [];
+
+    for (const variantId of uniqueVariantIds) {
+      try {
+        const prep = await this.prepareQuickPublish(accountId, { variantId });
+        const reasons: string[] = [];
+
+        if (!prep.suggestedSalePrice || prep.suggestedSalePrice <= 0) {
+          reasons.push('Satış fiyatı tanımsız (0 ₺)');
+        }
+        if (prep.recommendedMode === MarketplacePublishMode.NEW_CATALOG) {
+          if (prep.httpsImageCount === 0) {
+            reasons.push('HTTPS ürün görseli yok');
+          }
+          if (prep.brand.status === 'NEEDS_SELECTION') {
+            reasons.push(`Marka eşleşmedi (${prep.brand.brandName || 'Tanımsız'})`);
+          }
+          if (prep.category.status !== 'RESOLVED') {
+            reasons.push(`Kategori eşleşmedi (${prep.category.erpCategoryName})`);
+          }
+          const missingAttrs = prep.requiredAttributes.filter(
+            (a) => a.isRequired && !a.currentValue?.trim() && !a.currentValueId?.trim(),
+          );
+          if (missingAttrs.length > 0) {
+            reasons.push(`Eksik zorunlu özellik: ${missingAttrs.map((a) => a.name).join(', ')}`);
+          }
+        }
+
+        if (reasons.length > 0) {
+          needsAttention.push({
+            variantId,
+            productName: prep.productName,
+            sku: prep.effectiveSku,
+            reasons,
+          });
+          continue;
+        }
+
+        const attributeOverrides: Record<string, { value?: string; valueId?: string }> = {};
+        for (const attr of prep.requiredAttributes) {
+          if (attr.currentValue?.trim() || attr.currentValueId?.trim()) {
+            attributeOverrides[attr.externalAttributeId] = {
+              value: attr.currentValue?.trim() || undefined,
+              valueId: attr.currentValueId?.trim() || undefined,
+            };
+          }
+        }
+
+        const pubRes = await this.quickPublish(
+          accountId,
+          {
+            variantId,
+            publishMode: prep.recommendedMode,
+            salePrice: prep.suggestedSalePrice,
+            listPrice: prep.suggestedListPrice,
+            externalProductId: prep.catalogMatches[0]?.externalProductId,
+            externalSku: prep.effectiveSku,
+            externalBarcode: prep.effectiveBarcode || undefined,
+            softLaunchZeroStock: dto.softLaunchZeroStock ?? prep.availableStock <= 0,
+            externalBrandId: prep.brand.externalBrandId,
+            externalBrandName: prep.brand.externalBrandName,
+            externalCategoryId: prep.category.externalCategoryId,
+            externalCategoryPath: prep.category.externalCategoryPath,
+            attributeOverrides,
+          },
+          auditCtx,
+        );
+
+        succeeded.push({
+          variantId,
+          productName: prep.productName,
+          sku: prep.effectiveSku,
+          listingId: pubRes.listingId,
+          status: (pubRes as { status?: string }).status,
+        });
+      } catch (err) {
+        needsAttention.push({
+          variantId,
+          productName: variantId,
+          sku: '',
+          reasons: [err instanceof Error ? err.message : 'Yayınlama sırasında beklenmeyen hata oluştu.'],
+        });
+      }
+    }
+
+    return {
+      total: uniqueVariantIds.length,
+      succeededCount: succeeded.length,
+      needsAttentionCount: needsAttention.length,
+      succeeded,
+      needsAttention,
+    };
+  }
 }

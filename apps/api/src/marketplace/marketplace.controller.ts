@@ -17,6 +17,7 @@ import {
   PrepareQuickPublishDto,
   PublishListingDto,
   QuickPublishDto,
+  BulkQuickPublishDto,
   ReceiveReturnedUnitDto,
   ReconcileDriftDto,
   RemotePreviewQueryDto,
@@ -226,6 +227,16 @@ export class MarketplaceController {
     @AuditCtx() ctx: AuditContext,
   ) {
     return this.publishSvc.quickPublish(id, dto, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('accounts/:id/bulk-quick-publish')
+  bulkQuickPublish(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: BulkQuickPublishDto,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.publishSvc.bulkQuickPublish(id, dto, ctx);
   }
 
   // ── Kategori, Marka ve Özellik Eşleştirme (Faz 2) ──

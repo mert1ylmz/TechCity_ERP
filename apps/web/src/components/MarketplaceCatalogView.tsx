@@ -5,6 +5,7 @@ import { CatalogTransferModal } from './CatalogTransferModal';
 import { EditableGeneralCatalogItem, GeneralProductEditDrawer } from './GeneralProductEditDrawer';
 import { ListingEditDrawer } from './ListingEditDrawer';
 import { ChannelEmblem, getChannelMeta } from './MarketplaceEmblems';
+import { SendToMarketplaceModal } from './SendToMarketplaceModal';
 
 export interface CatalogAccountItem {
   id: string;
@@ -172,6 +173,18 @@ export function MarketplaceCatalogView({
   const [search, setSearch] = useState('');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [transferOpen, setTransferOpen] = useState(false);
+  const [bulkQuickOpen, setBulkQuickOpen] = useState(false);
+  const [bulkQuickAccountId, setBulkQuickAccountId] = useState('');
+  const [bulkQuickZeroStock, setBulkQuickZeroStock] = useState(false);
+  const [bulkQuickBusy, setBulkQuickBusy] = useState(false);
+  const [bulkQuickResult, setBulkQuickResult] = useState<{
+    total: number;
+    succeededCount: number;
+    needsAttentionCount: number;
+    succeeded: Array<{ variantId: string; productName: string; sku: string; status?: string }>;
+    needsAttention: Array<{ variantId: string; productName: string; sku: string; reasons: string[] }>;
+  } | null>(null);
+  const [singleFixItem, setSingleFixItem] = useState<GeneralCatalogItem | null>(null);
   const [drawerListingId, setDrawerListingId] = useState<string | null>(null);
   const [editingGeneralItem, setEditingGeneralItem] = useState<EditableGeneralCatalogItem | null>(null);
   const [priceDrafts, setPriceDrafts] = useState<Record<string, { listPrice?: string; salePrice?: string }>>({});
@@ -666,19 +679,42 @@ export function MarketplaceCatalogView({
           </button>
 
           {canManage && isGeneral && (
-            <button
-              type="button"
-              style={{
-                ...navyBtnStyle,
-                opacity: selectedIds.length === 0 ? 0.55 : 1,
-                cursor: selectedIds.length === 0 ? 'not-allowed' : 'pointer',
-              }}
-              disabled={selectedIds.length === 0}
-              onClick={() => setTransferOpen(true)}
-            >
-              <span>→</span>
-              <span>Kataloğa Aktar{selectedIds.length > 0 ? ` (${selectedIds.length})` : ''}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                className="primary"
+                style={{
+                  opacity: selectedIds.length === 0 ? 0.55 : 1,
+                  cursor: selectedIds.length === 0 ? 'not-allowed' : 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                }}
+                disabled={selectedIds.length === 0}
+                onClick={() => {
+                  const active = accounts.filter((a) => a.isActive);
+                  setBulkQuickAccountId((prev) => prev || active[0]?.id || '');
+                  setBulkQuickResult(null);
+                  setBulkQuickOpen(true);
+                }}
+              >
+                <span>⚡</span>
+                <span>Toplu Satışa Aç{selectedIds.length > 0 ? ` (${selectedIds.length})` : ''}</span>
+              </button>
+              <button
+                type="button"
+                style={{
+                  ...navyBtnStyle,
+                  opacity: selectedIds.length === 0 ? 0.55 : 1,
+                  cursor: selectedIds.length === 0 ? 'not-allowed' : 'pointer',
+                }}
+                disabled={selectedIds.length === 0}
+                onClick={() => setTransferOpen(true)}
+              >
+                <span>→</span>
+                <span>Kataloğa Aktar{selectedIds.length > 0 ? ` (${selectedIds.length})` : ''}</span>
+              </button>
+            </>
           )}
 
           {canManage && !isGeneral && (
@@ -1272,6 +1308,178 @@ export function MarketplaceCatalogView({
         onError={onError}
         onSaved={() => qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] })}
       />
+
+      {/* Bulk Quick Publish Modal (Faz 3) */}
+      {bulkQuickOpen && (
+        <div className="modal-backdrop" onClick={() => setBulkQuickOpen(false)}>
+          <div
+            className="modal"
+            style={{ maxWidth: 680, maxHeight: '88vh', overflowY: 'auto' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <div>
+                <h2 style={{ margin: 0 }}>⚡ Seçili Ürünleri Toplu Satışa Aç ({selectedIds.length} Ürün)</h2>
+                <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
+                  Markası, kategorisi ve zorunlu özellikleri hazır olan ürünler otomatik yayınlanır; eksiği olanlar listelenir.
+                </div>
+              </div>
+              <button type="button" className="sm" onClick={() => setBulkQuickOpen(false)}>
+                ✕ Kapat
+              </button>
+            </div>
+
+            <div className="field">
+              <label>Hedef Pazaryeri Mağazası *</label>
+              <select
+                value={bulkQuickAccountId}
+                onChange={(e) => setBulkQuickAccountId(e.target.value)}
+                disabled={bulkQuickBusy}
+              >
+                {accounts
+                  .filter((a) => a.isActive)
+                  .map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.channel} — {a.storeName}
+                    </option>
+                  ))}
+              </select>
+            </div>
+
+            <label className="check-inline" style={{ marginBottom: 14, fontSize: 12.5 }}>
+              <input
+                type="checkbox"
+                checked={bulkQuickZeroStock}
+                onChange={(e) => setBulkQuickZeroStock(e.target.checked)}
+                disabled={bulkQuickBusy}
+              />
+              <span>Tümünü ilk açılışta 0 stok ile aç (Soft Launch)</span>
+            </label>
+
+            {bulkQuickResult && (
+              <div style={{ display: 'grid', gap: 10, marginBottom: 14 }}>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <span className="badge ok">Yayına Gönderildi: {bulkQuickResult.succeededCount}</span>
+                  <span className={`badge ${bulkQuickResult.needsAttentionCount > 0 ? 'warn' : 'neutral'}`}>
+                    Eksik / İlgi Bekleyen: {bulkQuickResult.needsAttentionCount}
+                  </span>
+                </div>
+
+                {bulkQuickResult.needsAttention.length > 0 && (
+                  <div className="sub-card" style={{ maxHeight: 240, overflowY: 'auto' }}>
+                    <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 6 }}>
+                      Otomatik Gönderilemeyenler (Tek Tıkla Düzeltebilirsiniz)
+                    </div>
+                    <div style={{ display: 'grid', gap: 6 }}>
+                      {bulkQuickResult.needsAttention.map((na) => {
+                        const gRow = (items as GeneralCatalogItem[]).find((it) => it.variantId === na.variantId);
+                        return (
+                          <div
+                            key={na.variantId}
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: 8,
+                              padding: '6px 8px',
+                              borderRadius: 6,
+                              background: 'var(--surface)',
+                              border: '1px solid var(--border)',
+                              fontSize: 12,
+                            }}
+                          >
+                            <div>
+                              <strong>{na.productName}</strong>{' '}
+                              {na.sku ? <code className="muted">({na.sku})</code> : null}
+                              <div className="muted" style={{ color: 'var(--warn)', marginTop: 2 }}>
+                                {na.reasons.join(' · ')}
+                              </div>
+                            </div>
+                            {gRow && (
+                              <button
+                                type="button"
+                                className="sm"
+                                onClick={() => setSingleFixItem(gRow)}
+                              >
+                                Tekli Düzelt &amp; Aç
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="modal-actions">
+              <button type="button" onClick={() => setBulkQuickOpen(false)}>
+                Kapat
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={!bulkQuickAccountId || selectedIds.length === 0 || bulkQuickBusy}
+                onClick={async () => {
+                  setBulkQuickBusy(true);
+                  try {
+                    const res = await api<{
+                      total: number;
+                      succeededCount: number;
+                      needsAttentionCount: number;
+                      succeeded: Array<{ variantId: string; productName: string; sku: string; status?: string }>;
+                      needsAttention: Array<{ variantId: string; productName: string; sku: string; reasons: string[] }>;
+                    }>(`/marketplace/accounts/${bulkQuickAccountId}/bulk-quick-publish`, {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        variantIds: selectedIds,
+                        softLaunchZeroStock: bulkQuickZeroStock,
+                      }),
+                    });
+                    setBulkQuickResult(res);
+                    qc.invalidateQueries({ queryKey: ['mp-listings'] });
+                    qc.invalidateQueries({ queryKey: ['mp-dashboard'] });
+                    qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
+                    onNotice(
+                      `✓ ${res.succeededCount}/${res.total} ürün otomatik satışa açıldı.${
+                        res.needsAttentionCount > 0 ? ` (${res.needsAttentionCount} ürün eksik bilgiden dolayı listede)` : ''
+                      }`,
+                    );
+                    if (res.needsAttentionCount === 0) {
+                      setSelectedIds([]);
+                    }
+                  } catch (e) {
+                    onError(e instanceof Error ? e.message : 'Toplu satışa açma başarısız.');
+                  } finally {
+                    setBulkQuickBusy(false);
+                  }
+                }}
+              >
+                {bulkQuickBusy ? 'Hazırlanıyor & Gönderiliyor…' : 'Hazır Olanları Toplu Yayınla'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {singleFixItem && (
+        <SendToMarketplaceModal
+          productName={singleFixItem.productName}
+          variantOptions={[
+            {
+              id: singleFixItem.variantId,
+              sku: singleFixItem.sku,
+              salePrice: singleFixItem.salePrice,
+              barcodes: singleFixItem.barcode ? [{ code: singleFixItem.barcode, verified: true }] : [],
+            },
+          ]}
+          onClose={() => {
+            setSingleFixItem(null);
+            qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
+          }}
+        />
+      )}
     </div>
   );
 }

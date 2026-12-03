@@ -543,3 +543,13 @@ export class QuickPublishDto {
   @IsObject()
   attributeOverrides?: Record<string, { value?: string; valueId?: string }>;
 }
+
+export class BulkQuickPublishDto {
+  @IsArray()
+  @IsString({ each: true })
+  variantIds!: string[];
+
+  @IsOptional()
+  @IsBoolean()
+  softLaunchZeroStock?: boolean;
+}
