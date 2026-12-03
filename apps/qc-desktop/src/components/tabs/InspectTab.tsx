@@ -73,6 +73,7 @@ export function InspectTab({
   });
   const [scratchLevel, setScratchLevel] = useState<'LIGHT' | 'DEEP'>('LIGHT');
   const [qcTree, setQcTree] = useState<QcDecisionTree>(DEFAULT_QC_TREE);
+  const [isE4Scrap, setIsE4Scrap] = useState(false);
   const [grade, setGrade] = useState<string>('A');
   const [notes, setNotes] = useState('');
   const [warrantyNumber, setWarrantyNumber] = useState('');
@@ -82,10 +83,12 @@ export function InspectTab({
   const latestStatusesRef = useRef<Record<string, PartIssueStatus>>({});
   const latestScratchRef = useRef<'LIGHT' | 'DEEP'>('LIGHT');
   const latestTreeRef = useRef<QcDecisionTree>(DEFAULT_QC_TREE);
+  const latestE4Ref = useRef(false);
   latestBoxRef.current = boxStatus;
   latestStatusesRef.current = schemaPartStatuses;
   latestScratchRef.current = scratchLevel;
   latestTreeRef.current = qcTree;
+  latestE4Ref.current = isE4Scrap;
 
   const [queueFilter, setQueueFilter] = useState<QueueFilter>('all');
   const [queueSearch, setQueueSearch] = useState('');
@@ -102,6 +105,7 @@ export function InspectTab({
       setSchemaProgress({ completed: 0, total: 0, allDone: true });
       setScratchLevel('LIGHT');
       setQcTree(DEFAULT_QC_TREE);
+      setIsE4Scrap(false);
       setGrade('A');
       setNotes('');
       setWarrantyNumber('');
@@ -117,6 +121,7 @@ export function InspectTab({
     setSchemaProgress({ completed: 0, total: 0, allDone: true });
     setScratchLevel('LIGHT');
     setQcTree(DEFAULT_QC_TREE);
+    setIsE4Scrap(activeUnit.qcGrade === 'E4');
     setGrade(activeUnit.qcGrade || 'A');
     setNotes(activeUnit.qcNotes ?? '');
     setWarrantyNumber(activeUnit.warrantyNumber ?? '');
@@ -170,7 +175,22 @@ export function InspectTab({
     );
     latestTreeRef.current = syncedTree;
     setQcTree(syncedTree);
-    setGrade(worstGrade);
+    setGrade(latestE4Ref.current ? 'E4' : worstGrade);
+  };
+
+  const handleToggleE4Scrap = (next: boolean) => {
+    latestE4Ref.current = next;
+    setIsE4Scrap(next);
+    if (next) {
+      if (latestBoxRef.current === null) {
+        latestBoxRef.current = 'DAMAGED';
+        setBoxStatus('DAMAGED');
+      }
+      setGrade('E4');
+      setQcStep(2);
+    } else {
+      recomputeGradeFromSteps(latestTreeRef.current, latestBoxRef.current, latestStatusesRef.current, latestScratchRef.current);
+    }
   };
 
   const handleDerivedFindingsChange = (findings: DerivedCellFindings) => {
@@ -448,6 +468,8 @@ export function InspectTab({
           onTreeChange={(nextTree) =>
             recomputeGradeFromSteps(nextTree, latestBoxRef.current, latestStatusesRef.current, latestScratchRef.current)
           }
+          isE4Scrap={isE4Scrap}
+          onToggleE4Scrap={handleToggleE4Scrap}
           grade={grade}
           onGradeChange={setGrade}
           notes={notes}

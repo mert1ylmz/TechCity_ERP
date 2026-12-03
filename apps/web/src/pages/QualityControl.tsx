@@ -370,6 +370,7 @@ export function QualityControl({ me }: { me: Me }) {
   });
   const [scratchLevel, setScratchLevel] = useState<'LIGHT' | 'DEEP'>('LIGHT');
   const [missingFromStock, setMissingFromStock] = useState<boolean>(true);
+  const [isE4Scrap, setIsE4Scrap] = useState<boolean>(false);
   const [usedConsumables, setUsedConsumables] = useState<Record<string, number>>({});
   const [newConsumable, setNewConsumable] = useState({ name: '', code: '', unit: 'ADET', quantity: 10 });
   const [assignConsumable, setAssignConsumable] = useState({ consumableId: '', targetUserId: '', quantity: 1 });
@@ -388,10 +389,12 @@ export function QualityControl({ me }: { me: Me }) {
   const latestStatusesRef = useRef<Record<string, PartIssueStatus>>({});
   const latestScratchRef = useRef<'LIGHT' | 'DEEP'>('LIGHT');
   const latestTreeRef = useRef(qcTree);
+  const latestE4Ref = useRef(false);
   latestBoxRef.current = boxStatus;
   latestStatusesRef.current = schemaPartStatuses;
   latestScratchRef.current = scratchLevel;
   latestTreeRef.current = qcTree;
+  latestE4Ref.current = isE4Scrap;
 
   // Tab 2: KK Elemanı Muayene
   const [scanSerial, setScanSerial] = useState('');
@@ -687,7 +690,22 @@ export function QualityControl({ me }: { me: Me }) {
     const worstGrade = candidates.reduce((worst, cur) =>
       (GRADE_RANK[cur] ?? 0) > (GRADE_RANK[worst] ?? 0) ? cur : worst,
       'A');
-    setGrade(worstGrade);
+    setGrade(latestE4Ref.current ? 'E4' : worstGrade);
+  };
+
+  const handleToggleE4Scrap = (next: boolean) => {
+    latestE4Ref.current = next;
+    setIsE4Scrap(next);
+    if (next) {
+      if (latestBoxRef.current === null) {
+        latestBoxRef.current = 'DAMAGED';
+        setBoxStatus('DAMAGED');
+      }
+      setGrade('E4');
+      setQcStep(2);
+    } else {
+      recomputeGradeFromSteps(latestTreeRef.current, latestBoxRef.current, latestStatusesRef.current, latestScratchRef.current);
+    }
   };
 
   const handleDerivedFindingsChange = (findings: DerivedCellFindings) => {
@@ -960,6 +978,7 @@ export function QualityControl({ me }: { me: Me }) {
       setMissingSchemaPartIds([]);
       setSchemaProgress({ completed: 0, total: 0, allDone: true });
       setScratchLevel('LIGHT');
+      setIsE4Scrap(false);
       setQcTree({
         contentsComplete: true,
         missingPartNote: '',
@@ -2538,6 +2557,35 @@ export function QualityControl({ me }: { me: Me }) {
 
                   return (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 14 }}>
+                      <div
+                        style={{
+                          padding: '9px 12px',
+                          borderRadius: 8,
+                          border: isE4Scrap ? '1.5px solid var(--danger)' : '1px solid var(--border-strong)',
+                          background: isE4Scrap ? '#fef2f2' : 'var(--surface-subtle)',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 10,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <span style={{ fontSize: 13, fontWeight: 600 }}>
+                          {isE4Scrap
+                            ? '⚠️ Ürün E4 Hurda / Paramparça olarak sabitlendi — 2. adımda sağlam/kurtarılabilir parçaları sarf malzemeye ayırabilirsiniz.'
+                            : '⚠️ Ürün bariz hurda / paramparça mı?'}
+                        </span>
+                        <button
+                          type="button"
+                          aria-pressed={isE4Scrap}
+                          className={isE4Scrap ? 'sm danger' : 'sm'}
+                          style={!isE4Scrap ? { borderColor: '#f59e0b', background: '#fffbeb', color: '#92400e', fontWeight: 600 } : undefined}
+                          onClick={() => handleToggleE4Scrap(!isE4Scrap)}
+                        >
+                          {isE4Scrap ? '✓ E4 Sabitlendi (İptal)' : '⚠ E4 Hurda / Paramparça İşaretle'}
+                        </button>
+                      </div>
+
                       {/* 1. ADIM: Kutu İncelemesi */}
                       <div style={{ borderRadius: 8, border: '1.5px solid #cbd5e1', background: '#fff', overflow: 'hidden' }}>
                         <button
@@ -2623,7 +2671,7 @@ export function QualityControl({ me }: { me: Me }) {
                                 key={`${activeUnit.id}-${prodId}`}
                                 productId={prodId}
                                 unitId={activeUnit.id}
-                                unitGrade={activeUnit.qcGrade ?? grade}
+                                unitGrade={isE4Scrap ? 'E4' : (activeUnit.qcGrade ?? grade)}
                                 canManage={false}
                                 onNotice={(m) => setSuccess(m)}
                                 onError={(e) => setError(e)}

@@ -47,6 +47,8 @@ interface ActiveInspectionPanelProps {
   onScratchLevelChange: (level: 'LIGHT' | 'DEEP') => void;
   qcTree: QcDecisionTree;
   onTreeChange: (tree: QcDecisionTree) => void;
+  isE4Scrap: boolean;
+  onToggleE4Scrap: (val: boolean) => void;
   grade: string;
   onGradeChange: (grade: string) => void;
   notes: string;
@@ -82,6 +84,8 @@ export function ActiveInspectionPanel({
   onScratchLevelChange,
   qcTree,
   onTreeChange,
+  isE4Scrap,
+  onToggleE4Scrap,
   grade,
   onGradeChange,
   notes,
@@ -208,6 +212,28 @@ export function ActiveInspectionPanel({
         </div>
 
         <div className="qc-steps">
+          <div
+            className={`subquestion-box ${isE4Scrap ? 'danger' : 'neutral'}`}
+            style={{ marginBottom: 4 }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <IconAlert size={15} />
+              <span>
+                {isE4Scrap
+                  ? 'Ürün E4 Hurda / Paramparça olarak sabitlendi — 2. adımda sağlam/kurtarılabilir parçaları sarf malzemeye ayırabilirsiniz.'
+                  : 'Ürün bariz hurda / paramparça mı?'}
+              </span>
+            </span>
+            <button
+              type="button"
+              aria-pressed={isE4Scrap}
+              className={isE4Scrap ? 'sm danger' : 'sm warn'}
+              onClick={() => onToggleE4Scrap(!isE4Scrap)}
+            >
+              {isE4Scrap ? '✓ E4 Sabitlendi (İptal)' : '⚠ E4 Hurda / Paramparça İşaretle'}
+            </button>
+          </div>
+
           <div className={`step-card ${qcStep === 1 ? 'open' : ''}`}>
             <button type="button" className="step-head" aria-expanded={qcStep === 1} onClick={() => setQcStep(1)}>
               <span className="step-head-title">
@@ -272,7 +298,7 @@ export function ActiveInspectionPanel({
                     key={`${unit.id}-${prodId}`}
                     productId={prodId}
                     unitId={unit.id}
-                    unitGrade={unit.qcGrade ?? grade}
+                    unitGrade={isE4Scrap ? 'E4' : (unit.qcGrade ?? grade)}
                     onNotice={onNotice}
                     onError={onError}
                     onPartStatusesChange={onPartStatusesChange}

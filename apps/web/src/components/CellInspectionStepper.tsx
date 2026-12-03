@@ -786,7 +786,7 @@ export function CellInspectionStepper({
             </button>
           </div>
 
-          {unitId && (missingIds.length > 0 || defectiveCount > 0) && (
+          {unitId && (missingIds.length > 0 || defectiveCount > 0 || unitGrade === 'E4') && (
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', paddingTop: 4 }}>
               {missingIds.length > 0 && onReportDeficiency && (
                 <button
@@ -799,21 +799,31 @@ export function CellInspectionStepper({
                   🔧 Eksik Parça Bildir ({missingIds.length})
                 </button>
               )}
-              {unitGrade === 'E4' && onSalvageParts && (
+              {(unitGrade === 'E4' ||
+                Object.values(decisions).some((d) => d.status === 'CRACKED' || d.status === 'DAMAGED')) &&
+                onSalvageParts && (
                 <button
                   type="button"
                   className="sm primary"
                   style={{ background: '#16a34a', borderColor: '#16a34a' }}
                   disabled={busy}
-                  onClick={() =>
-                    void onSalvageParts(
-                      orderedParts
-                        .filter((p) => p.isSalvageable && !missingIds.includes(p.id))
-                        .map((p) => p.id),
-                    )
-                  }
+                  onClick={() => {
+                    const intactSalvageable = orderedParts
+                      .filter(
+                        (p) =>
+                          p.isSalvageable &&
+                          !missingIds.includes(p.id) &&
+                          decisions[p.id]?.status !== 'DAMAGED' &&
+                          decisions[p.id]?.status !== 'CRACKED',
+                      )
+                      .map((p) => p.id);
+                    const fallbackSalvageable = orderedParts
+                      .filter((p) => p.isSalvageable && !missingIds.includes(p.id))
+                      .map((p) => p.id);
+                    void onSalvageParts(intactSalvageable.length > 0 ? intactSalvageable : fallbackSalvageable);
+                  }}
                 >
-                  ♻️ E4 Sağlam Parçaları Kurtar
+                  ♻️ {unitGrade === 'E4' ? 'E4 Sağlam Parçaları Sarfa Ayır' : 'Sarf Malzemeye Ayır'}
                 </button>
               )}
             </div>

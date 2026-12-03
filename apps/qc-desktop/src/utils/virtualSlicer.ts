@@ -95,8 +95,8 @@ export function renderSlicedCellToCanvas(
   const natH = img.naturalHeight;
   if (!natW || !natH) return null;
 
-  const cssW = Math.max(280, canvas.clientWidth || 640);
-  const cssH = Math.max(360, canvas.clientHeight || 460);
+  const cssW = Math.max(360, canvas.clientWidth || 760);
+  const cssH = Math.max(420, canvas.clientHeight || 540);
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
   canvas.width = Math.round(cssW * dpr);
