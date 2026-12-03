@@ -1,4 +1,5 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import type { Me } from '../App';
@@ -522,9 +523,34 @@ export function MarketplacePanel({ me }: { me: Me }) {
   const canApproveDGrade = me.permissions.includes('user.manage') || me.permissions.includes('qc.manage');
   const canFulfill = canManage || me.permissions.includes('marketplace.fulfill');
   const canDecideReturns = canManage || me.permissions.includes('marketplace.returns_decide');
-  const [tab, setTab] = useState<TabKey>('products');
+  const [searchParams] = useSearchParams();
+  const [tab, setTab] = useState<TabKey>(() => {
+    const t = searchParams.get('tab');
+    if (t === 'orders' || t === 'reports') return 'orders';
+    if (t === 'returns') return 'returns';
+    if (t === 'settings') return 'settings';
+    return 'products';
+  });
   const [productsSubTab, setProductsSubTab] = useState<ProductsSubTab>('warehouse');
-  const [ordersSubTab, setOrdersSubTab] = useState<OrdersSubTab>('list');
+  const [ordersSubTab, setOrdersSubTab] = useState<OrdersSubTab>(() =>
+    searchParams.get('tab') === 'reports' ? 'profitability' : 'list',
+  );
+  useEffect(() => {
+    const p = searchParams.get('tab');
+    if (p === 'products') {
+      setTab('products');
+    } else if (p === 'orders') {
+      setTab('orders');
+      setOrdersSubTab((prev) => (prev === 'profitability' ? 'list' : prev));
+    } else if (p === 'returns') {
+      setTab('returns');
+    } else if (p === 'reports') {
+      setTab('orders');
+      setOrdersSubTab('profitability');
+    } else if (p === 'settings') {
+      setTab('settings');
+    }
+  }, [searchParams]);
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('accounts');
   const [warehouseSearch, setWarehouseSearch] = useState('');
   const [sendProductTarget, setSendProductTarget] = useState<{
@@ -1361,196 +1387,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
 
   return (
     <>
-      <div style={{ display: 'flex', gap: 14, alignItems: 'flex-start' }}>
-        {/* Sol Pixa Navigasyon Menüsü */}
-        <aside
-          style={{
-            width: 190,
-            flexShrink: 0,
-            background: '#ffffff',
-            border: '1px solid #eaecf0',
-            borderRadius: 12,
-            padding: '14px 10px',
-            boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)',
-            position: 'sticky',
-            top: 12,
-            display: 'grid',
-            gap: 4,
-          }}
-        >
-          <div style={{ padding: '4px 10px 8px', fontSize: 11.5, fontWeight: 700, color: '#667085', letterSpacing: '0.03em', textTransform: 'uppercase' }}>
-            Pazaryeri
-          </div>
-
-          {[
-            {
-              key: 'products',
-              label: 'Katalog Yönetimi',
-              icon: '📦',
-              active: tab === 'products',
-              onClick: () => setTab('products'),
-              badge: null as number | null,
-              badgeDanger: false,
-            },
-            {
-              key: 'orders',
-              label: 'Siparişler',
-              icon: '🛒',
-              active: tab === 'orders' && ordersSubTab !== 'profitability',
-              onClick: () => {
-                setTab('orders');
-                if (ordersSubTab === 'profitability') setOrdersSubTab('list');
-              },
-              badge: dash && dash.orders.pendingFulfillment > 0 ? dash.orders.pendingFulfillment : null,
-              badgeDanger: false,
-            },
-            {
-              key: 'returns',
-              label: 'İadeler',
-              icon: '↩️',
-              active: tab === 'returns',
-              onClick: () => setTab('returns'),
-              badge: dash && dash.returns.pendingDecision > 0 ? dash.returns.pendingDecision : null,
-              badgeDanger: false,
-            },
-            {
-              key: 'reports',
-              label: 'Raporlar',
-              icon: '📊',
-              active: tab === 'orders' && ordersSubTab === 'profitability',
-              onClick: () => {
-                setTab('orders');
-                setOrdersSubTab('profitability');
-              },
-              badge: null as number | null,
-              badgeDanger: false,
-            },
-            {
-              key: 'settings',
-              label: 'Mağazalar & Ayarlar',
-              icon: '⚙️',
-              active: tab === 'settings',
-              onClick: () => setTab('settings'),
-              badge: alertJobCount > 0 ? alertJobCount : null,
-              badgeDanger: true,
-            },
-          ].map((nav) => (
-            <button
-              key={nav.key}
-              type="button"
-              onClick={nav.onClick}
-              style={{
-                width: '100%',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                padding: '9px 12px',
-                borderRadius: 8,
-                border: 'none',
-                background: nav.active ? '#eef2ff' : 'transparent',
-                color: nav.active ? '#3730a3' : '#344054',
-                fontWeight: nav.active ? 700 : 500,
-                fontSize: 13,
-                cursor: 'pointer',
-                textAlign: 'left',
-                transition: 'background 0.12s ease',
-              }}
-            >
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                <span>{nav.icon}</span>
-                <span>{nav.label}</span>
-              </span>
-              {nav.badge !== null && (
-                <span
-                  style={{
-                    fontSize: 11,
-                    fontWeight: 700,
-                    padding: '1px 7px',
-                    borderRadius: 999,
-                    background: nav.badgeDanger ? '#fef3f2' : '#e0e7ff',
-                    color: nav.badgeDanger ? '#b42318' : '#3730a3',
-                  }}
-                >
-                  {nav.badge}
-                </span>
-              )}
-            </button>
-          ))}
-
-          {canManage && tab === 'settings' && settingsSubTab === 'accounts' && (
-            <button
-              type="button"
-              onClick={() => {
-                setErr('');
-                setAccountModal({
-                  channel: 'N11',
-                  storeName: '',
-                  appKey: '',
-                  appSecret: '',
-                  supplierId: '',
-                  vendorId: '',
-                  apiKey: '',
-                  apiSecret: '',
-                  merchantId: '',
-                  serviceKey: '',
-                  clientId: '',
-                  clientSecret: '',
-                  refreshToken: '',
-                  marketplaceId: 'A33AVAJ2PDY3EV',
-                  userAgent: '',
-                  defaultSafetyStock: '0',
-                });
-              }}
-              style={{
-                marginTop: 8,
-                padding: '8px 12px',
-                borderRadius: 8,
-                border: '1px solid #2c3856',
-                background: '#2c3856',
-                color: '#ffffff',
-                fontWeight: 600,
-                fontSize: 12.5,
-                cursor: 'pointer',
-              }}
-            >
-              + Yeni Mağaza Bağla
-            </button>
-          )}
-
-          {canFulfill && tab === 'returns' && (accountsQ.data?.length ?? 0) > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                setErr('');
-                setReturnModal({
-                  accountId: accountsQ.data![0].id,
-                  externalClaimId: '',
-                  externalOrderId: '',
-                  reasonText: '',
-                  externalSku: '',
-                  productName: '',
-                });
-              }}
-              style={{
-                marginTop: 8,
-                padding: '8px 12px',
-                borderRadius: 8,
-                border: '1px solid #2c3856',
-                background: '#2c3856',
-                color: '#ffffff',
-                fontWeight: 600,
-                fontSize: 12.5,
-                cursor: 'pointer',
-              }}
-            >
-              + İade Kaydı Aç
-            </button>
-          )}
-        </aside>
-
-        {/* Sağ Ana İçerik Alanı */}
-        <div style={{ flex: 1, minWidth: 0 }}>
+      <div style={{ minWidth: 0 }}>
           {msg && <div className="success" style={{ marginBottom: 12 }}>{msg}</div>}
           {unmatchedReconcileItems.length > 0 && (
             <div
@@ -1602,7 +1439,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
 
       {tab === 'settings' && (
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
-          <h2 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: '#101828', letterSpacing: '-0.02em' }}>
+          <h2 style={{ margin: 0, fontSize: 19, fontWeight: 700, color: '#101828', letterSpacing: '-0.02em' }}>
             Mağazalar &amp; Ayarlar
           </h2>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -1881,7 +1718,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
 
       {tab === 'orders' && ordersSubTab !== 'profitability' && (
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
-          <h2 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: '#101828', letterSpacing: '-0.02em' }}>
+          <h2 style={{ margin: 0, fontSize: 19, fontWeight: 700, color: '#101828', letterSpacing: '-0.02em' }}>
             {ordersSubTab === 'invoices' ? `Faturalar (${invoicesQ.data?.length ?? 0})` : `Siparişler (${ordersQ.data?.length ?? 0})`}
           </h2>
           <div style={{ display: 'inline-flex', gap: 4, padding: 4, borderRadius: 10, background: '#ffffff', border: '1px solid #eaecf0' }}>
@@ -2472,7 +2309,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
         return (
         <div style={{ display: 'grid', gap: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-            <h2 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: '#101828', letterSpacing: '-0.02em' }}>
+            <h2 style={{ margin: 0, fontSize: 19, fontWeight: 700, color: '#101828', letterSpacing: '-0.02em' }}>
               İadeler ({allReturns.length})
             </h2>
             <div style={{ display: 'flex', gap: 8 }}>
@@ -2807,7 +2644,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
         return (
         <div style={{ display: 'grid', gap: 16 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-            <h2 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: '#101828', letterSpacing: '-0.02em' }}>
+            <h2 style={{ margin: 0, fontSize: 19, fontWeight: 700, color: '#101828', letterSpacing: '-0.02em' }}>
               Raporlar · Kanal Kârlılığı ({rows.length})
             </h2>
             <button type="button" style={pixaOutlineBtnStyle} onClick={() => profitabilityQ.refetch()}>
@@ -3174,7 +3011,6 @@ export function MarketplacePanel({ me }: { me: Me }) {
           </div>
         </>
       )}
-        </div>
       </div>
 
       {accountModal && (

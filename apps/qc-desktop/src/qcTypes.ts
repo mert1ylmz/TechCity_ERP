@@ -124,7 +124,28 @@ export interface QcBenchmark {
   teamCompletedCount: number;
 }
 
-export type TabKey = 'handover' | 'inspect' | 'release' | 'eod_return';
+export type TabKey = 'inspect' | 'inventory';
+
+export interface QcMaterialRequestRow {
+  id: string;
+  productName: string;
+  barcodeCode?: string | null;
+  requestedQty: number;
+  status: string;
+  note?: string | null;
+  responseNote?: string | null;
+  createdAt: string;
+  requestedBy?: { id: string; fullName: string } | null;
+  warehouseUser?: { id: string; fullName: string } | null;
+}
+
+export interface QcConsumableItem {
+  id: string;
+  code: string;
+  name: string;
+  unit: string;
+  quantity: number;
+}
 
 export const UNIT_STATUS_TR: Record<string, string> = {
   PRE_ACCEPTED: 'Dış Kabul (Yolda)',
@@ -258,6 +279,10 @@ export function checkUnitWarrantyRequired(unit?: WarrantyCheckUnit | null): bool
 
 export type PartIssueStatus = 'SCRATCH' | 'CRACKED' | 'DAMAGED' | 'MISSING';
 
+export type BoxStatus = 'INTACT' | 'DAMAGED' | 'MISSING';
+
+export type BoxDamageLevel = 'MINIMAL' | 'MODERATE' | 'HEAVY';
+
 export type SchemaPartType = 'CHASSIS_ANGLE' | 'ACCESSORY_CONSUMABLE' | 'SPARE_PART';
 
 export type CellCondition = 'INTACT' | 'SCRATCH' | 'CRACKED' | 'DAMAGED';
@@ -316,9 +341,10 @@ export const GRADE_RANK: Record<string, number> = {
 
 export function computeGradeFromSteps(
   nextTree: QcDecisionTree,
-  nextBox: 'INTACT' | 'DAMAGED' | null,
+  nextBox: BoxStatus | null,
   nextStatuses: Record<string, PartIssueStatus>,
   nextScratch: 'LIGHT' | 'DEEP',
+  nextBoxDamage?: BoxDamageLevel | null,
 ): { syncedTree: QcDecisionTree; grade: string } {
   const vals = Object.values(nextStatuses);
   const hasScratch = vals.includes('SCRATCH');
@@ -331,7 +357,13 @@ export function computeGradeFromSteps(
   };
 
   const candidates: string[] = ['A'];
-  if (nextBox === 'DAMAGED') candidates.push('B');
+  if (nextBox === 'DAMAGED') {
+    if (nextBoxDamage === 'HEAVY') candidates.push('C');
+    else if (nextBoxDamage === 'MINIMAL') candidates.push('A');
+    else candidates.push('B');
+  } else if (nextBox === 'MISSING') {
+    candidates.push('D');
+  }
   if (hasScratch) candidates.push(nextScratch === 'DEEP' ? 'D' : 'C');
   if (hasDamaged) candidates.push(syncedTree.damageBlocksFunction ? 'E2' : 'D2');
   if (hasMissing) candidates.push(syncedTree.missingBlocksFunction ? 'E3' : 'D3');

@@ -27,6 +27,9 @@ export interface TrendyolCredentials {
   apiKey: string;
   apiSecret: string;
   userAgent?: string;
+  cargoCompanyId?: number;
+  shipmentAddressId?: number;
+  returningAddressId?: number;
 }
 
 @Injectable()
@@ -509,13 +512,20 @@ export class TrendyolAdapter
     });
 
     const items = products.map((p) => {
+      const brandId = Number(p.externalBrandId);
+      if (!Number.isInteger(brandId) || brandId <= 0) {
+        throw new BadRequestException(
+          `Trendyol ürün oluşturma için geçerli sayısal marka ID (brandId) zorunludur (ürün: ${p.barcode || p.externalSku}).`,
+        );
+      }
       const salePrice = Number(p.salePrice.toFixed(2));
       const listPrice = Number(Math.max(salePrice, p.listPrice ?? salePrice).toFixed(2));
+      const cargoCompanyId = Number(p.shipmentTemplate) || Number(creds.cargoCompanyId) || 10;
       return {
         barcode: p.barcode,
         title: p.title,
         productMainId: p.productMainId || p.externalSku,
-        brandId: Number(p.externalBrandId) || undefined,
+        brandId,
         categoryId: Number(p.externalCategoryId) || p.externalCategoryId,
         quantity: Math.max(0, Math.floor(p.quantity)),
         stockCode: p.externalSku,
@@ -525,11 +535,17 @@ export class TrendyolAdapter
         listPrice,
         salePrice,
         vatRate: p.vatRate ?? 20,
+        cargoCompanyId,
+        ...(creds.shipmentAddressId ? { shipmentAddressId: Number(creds.shipmentAddressId) } : {}),
+        ...(creds.returningAddressId ? { returningAddressId: Number(creds.returningAddressId) } : {}),
         images: p.images.map((url) => ({ url })),
         attributes: p.attributes.map((a) => ({
           attributeId: Number(a.attributeId) || a.attributeId,
-          ...(a.valueId ? { attributeValueId: Number(a.valueId) || a.valueId } : {}),
-          ...(a.customValue ? { customAttributeValue: a.customValue } : {}),
+          ...(a.valueId
+            ? { attributeValueId: Number(a.valueId) || a.valueId }
+            : a.customValue
+              ? { customAttributeValue: a.customValue }
+              : {}),
         })),
       };
     });

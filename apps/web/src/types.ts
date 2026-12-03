@@ -151,6 +151,17 @@ export const SUPPLIER_CHANNEL_TR: Record<string, string> = {
   OTHER: 'Diğer Tedarikçi',
 };
 
+export const SALES_CHANNEL_TR: Record<string, string> = {
+  HEPSIBURADA: 'Hepsiburada',
+  AMAZON: 'Amazon',
+  TRENDYOL: 'Trendyol',
+  IDEFIX: 'idefix',
+  PTTAVM: 'PTTAVM',
+  PHYSICAL_STORE: 'Fiziksel Mağaza',
+  DIRECT_BRAND: 'Marka / Distribütör',
+  OTHER: 'Diğer Kanal',
+};
+
 export const WAREHOUSE_CATEGORY_TR: Record<string, string> = {
   SELLABLE: 'Sağlam Ürün Deposu',
   OUTLET: 'Outlet Deposu',

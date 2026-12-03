@@ -1,6 +1,8 @@
 import React from 'react';
 import { AuthMe } from '../api';
 import {
+  BoxDamageLevel,
+  BoxStatus,
   checkUnitWarrantyRequired,
   countQcWords,
   DerivedCellFindings,
@@ -35,8 +37,10 @@ interface ActiveInspectionPanelProps {
   elapsedSeconds: number;
   qcStep: 1 | 2 | 3;
   setQcStep: (step: 1 | 2 | 3) => void;
-  boxStatus: 'INTACT' | 'DAMAGED' | null;
-  onSelectBoxStatus: (status: 'INTACT' | 'DAMAGED') => void;
+  boxStatus: BoxStatus | null;
+  onSelectBoxStatus: (status: BoxStatus) => void;
+  boxDamageLevel: BoxDamageLevel | null;
+  onSelectBoxDamageLevel: (lvl: BoxDamageLevel) => void;
   schemaPartStatuses: Record<string, PartIssueStatus>;
   onPartStatusesChange: (statuses: Record<string, PartIssueStatus>) => void;
   onMissingPartIdsChange: (missingIds: string[]) => void;
@@ -74,6 +78,8 @@ export function ActiveInspectionPanel({
   setQcStep,
   boxStatus,
   onSelectBoxStatus,
+  boxDamageLevel,
+  onSelectBoxDamageLevel,
   schemaPartStatuses,
   onPartStatusesChange,
   onMissingPartIdsChange,
@@ -242,16 +248,36 @@ export function ActiveInspectionPanel({
               </span>
               <span
                 className={`badge ${
-                  boxStatus === 'DAMAGED' ? 'WARNING' : boxStatus === 'INTACT' ? 'ACTIVE' : 'DRAFT'
+                  boxStatus === 'MISSING'
+                    ? 'FAIL'
+                    : boxStatus === 'DAMAGED'
+                      ? 'WARNING'
+                      : boxStatus === 'INTACT'
+                        ? 'ACTIVE'
+                        : 'DRAFT'
                 }`}
               >
-                {boxStatus === 'INTACT' ? 'Kutu Sağlam' : boxStatus === 'DAMAGED' ? 'Kutu Hasarlı' : 'Seçim Bekliyor'}
+                {boxStatus === 'INTACT'
+                  ? 'Kutu Sıfır'
+                  : boxStatus === 'MISSING'
+                    ? 'Kutu Yok (D)'
+                    : boxStatus === 'DAMAGED'
+                      ? `Kutu Hasarlı (${
+                          boxDamageLevel === 'MINIMAL'
+                            ? 'Çok Az - A'
+                            : boxDamageLevel === 'HEAVY'
+                              ? 'Ağır - C'
+                              : boxDamageLevel === 'MODERATE'
+                                ? 'Orta - B'
+                                : 'Seviye Seçin'
+                        })`
+                      : 'Seçim Bekliyor'}
               </span>
             </button>
             {qcStep === 1 && (
               <div className="step-body">
                 <div className="decision-row">
-                  <span style={{ fontSize: 13.5, fontWeight: 500 }}>Kutu sağlam mı, hasar almış mı? *</span>
+                  <span style={{ fontSize: 13.5, fontWeight: 500 }}>Kutu durumu nedir? *</span>
                   <div className="toolbar">
                     <button
                       type="button"
@@ -260,7 +286,7 @@ export function ActiveInspectionPanel({
                       onClick={() => onSelectBoxStatus('INTACT')}
                     >
                       <IconCheck size={15} />
-                      <span>Kutu Sağlam</span>
+                      <span>Kutu Sıfır</span>
                     </button>
                     <button
                       type="button"
@@ -269,10 +295,51 @@ export function ActiveInspectionPanel({
                       onClick={() => onSelectBoxStatus('DAMAGED')}
                     >
                       <IconAlert size={15} />
-                      <span>Kutu Hasar Almış</span>
+                      <span>Kutu Hasarlı</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={boxStatus === 'MISSING'}
+                      className={boxStatus === 'MISSING' ? 'btn danger' : 'btn'}
+                      onClick={() => onSelectBoxStatus('MISSING')}
+                    >
+                      <IconAlert size={15} />
+                      <span>Kutu Yok (D)</span>
                     </button>
                   </div>
                 </div>
+
+                {boxStatus === 'DAMAGED' && (
+                  <div className="subquestion-box neutral" style={{ marginTop: 10 }}>
+                    <span>Kutu hasarı ne seviyede? *</span>
+                    <div className="toolbar">
+                      <button
+                        type="button"
+                        aria-pressed={boxDamageLevel === 'MINIMAL'}
+                        className={boxDamageLevel === 'MINIMAL' ? 'sm primary' : 'sm'}
+                        onClick={() => onSelectBoxDamageLevel('MINIMAL')}
+                      >
+                        Çok Az / Önemsiz (A)
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={boxDamageLevel === 'MODERATE'}
+                        className={boxDamageLevel === 'MODERATE' ? 'sm warn' : 'sm'}
+                        onClick={() => onSelectBoxDamageLevel('MODERATE')}
+                      >
+                        Orta Hasarlı (B)
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={boxDamageLevel === 'HEAVY'}
+                        className={boxDamageLevel === 'HEAVY' ? 'sm danger' : 'sm'}
+                        onClick={() => onSelectBoxDamageLevel('HEAVY')}
+                      >
+                        Ağır Hasarlı / Yırtık (C)
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -284,13 +351,12 @@ export function ActiveInspectionPanel({
                 <span>2. Ürün İçeriği ve Parça İncelemesi</span>
               </span>
               <span className={`badge ${markedCount > 0 ? 'WARNING' : 'ACTIVE'}`}>
-                {markedCount === 0 ? 'Tüm Parçalar Tam / Sağlam' : `${markedCount} Parça İşaretli`}
+                {markedCount === 0 ? 'Tüm Parçalar Tam / Sıfır' : `${markedCount} Parça İşaretli`}
               </span>
             </button>
-            {qcStep === 2 && (
-              <div className="step-body">
+            <div className="step-body" style={{ display: qcStep === 2 ? undefined : 'none' }}>
                 <div className="muted" style={{ fontSize: 12.5 }}>
-                  Her hücreyi fiziksel ürünle karşılaştırarak <strong>Sağlam / Çizik / Çatlak / Kırık / Eksik (1-5)</strong> seçin; kusur veya eksikte açılan zorunlu alt soruyu <strong>(A/B)</strong> yanıtlayın.
+                  Her hücreyi fiziksel ürünle karşılaştırarak <strong>Sıfır / Çizik / Çatlak / Kırık / Eksik (1-5)</strong> seçin; kusur veya eksikte açılan zorunlu alt soruyu <strong>(A/B)</strong> yanıtlayın.
                 </div>
 
                 {prodId && (
@@ -419,11 +485,10 @@ export function ActiveInspectionPanel({
                     disabled={!schemaProgress.allDone}
                     onClick={() => setQcStep(3)}
                   >
-                    Fonksiyon Testine Geç
+                    Bitti
                   </button>
                 </div>
               </div>
-            )}
           </div>
 
           <div className={`step-card ${qcStep === 3 ? 'open' : ''}`}>
@@ -495,6 +560,12 @@ export function ActiveInspectionPanel({
                   <span className="badge ACTIVE" style={{ fontSize: 13 }}>
                     Derece {grade}
                   </span>
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-start', marginTop: 4 }}>
+                  <button type="button" className="btn secondary" onClick={() => setQcStep(2)}>
+                    ← 2. Adıma Dön (Parça Etiketini Değiştir)
+                  </button>
                 </div>
               </div>
             )}

@@ -561,7 +561,13 @@ export class ProductIdentityService {
           location: { include: { warehouse: { select: { name: true, category: true } } } },
           variant: {
             include: {
-              product: { select: { id: true, name: true } },
+              product: {
+                select: {
+                  id: true,
+                  name: true,
+                  brand: { select: { name: true, originCountry: true } },
+                },
+              },
               barcodes: { orderBy: [{ isPrimary: 'desc' }] },
             },
           },
@@ -575,6 +581,8 @@ export class ProductIdentityService {
         erpSerial: string;
         sourceVariantId: string;
         sourceProductName: string;
+        brandName: string | null;
+        originCountry: string;
         sourceChannel: string | null;
         customerShippedBarcode: string;
         channelListingBarcode: string | null;
@@ -653,6 +661,8 @@ export class ProductIdentityService {
           erpSerial: u.erpSerial.trim(),
           sourceVariantId: u.variantId,
           sourceProductName: u.variant.product.name,
+          brandName: u.variant.product.brand?.name ?? null,
+          originCountry: u.variant.product.brand?.originCountry?.trim() || 'Çin',
           sourceChannel: u.variant.sourceChannel ?? null,
           customerShippedBarcode,
           channelListingBarcode: channelListing.listingBarcode,

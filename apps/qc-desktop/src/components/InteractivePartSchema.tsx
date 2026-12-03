@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { api, resolveMediaUrl } from '../api';
 import type { DerivedCellFindings, PartIssueStatus, SchemaPartType } from '../qcTypes';
 import { CellInspectionStepper, StepperSchemaPart } from './CellInspectionStepper';
@@ -15,6 +15,7 @@ interface ProductSchemaData {
     StepperSchemaPart & {
       partType?: SchemaPartType;
       stocks?: { id: string; warehouseLocation: string; quantityAvailable: number }[];
+      compatibleStock?: number;
     }
   >;
 }
@@ -42,7 +43,6 @@ export function InteractivePartSchema({
   onDerivedFindingsChange,
   onProgressChange,
 }: Props) {
-  const qc = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [imgError, setImgError] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
@@ -171,29 +171,6 @@ export function InteractivePartSchema({
                 ? 'Eksik parça kaydedildi — Sarf stoğunda mevcut, tamir için kullanılabilir.'
                 : 'Eksik parça kaydedildi (Parça Bekliyor). Parça kurtarıldığında otomatik eşleşecektir.',
             );
-          } catch (err) {
-            onError?.((err as Error).message);
-          } finally {
-            setBusy(false);
-          }
-        }}
-        onSalvageParts={async (partIds) => {
-          if (!unitId || partIds.length === 0) return;
-          setBusy(true);
-          try {
-            const res = await api<{ salvagedCount: number; matchedDeficiencies: { id: string }[] }>(
-              '/qc/salvage',
-              {
-                method: 'POST',
-                body: JSON.stringify({ unitId, schemaPartIds: partIds, grade: unitGrade }),
-              },
-            );
-            const matchTxt =
-              res.matchedDeficiencies.length > 0
-                ? ` (${res.matchedDeficiencies.length} adet parça bekleyen ürünle eşleşti)`
-                : '';
-            onNotice?.(`${res.salvagedCount} adet parça sarf stoğuna eklendi.${matchTxt}`);
-            await qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
           } catch (err) {
             onError?.((err as Error).message);
           } finally {

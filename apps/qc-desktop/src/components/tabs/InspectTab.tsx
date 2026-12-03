@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api, AuthMe } from '../../api';
 import { useUiFeedback } from '../../context/UiFeedbackContext';
 import {
+  BoxDamageLevel,
+  BoxStatus,
   CheckpointTemplate,
   checkUnitWarrantyRequired,
   computeGradeFromSteps,
@@ -63,7 +65,8 @@ export function InspectTab({
   const [inlineError, setInlineError] = useState<string | null>(null);
 
   const [qcStep, setQcStep] = useState<1 | 2 | 3>(1);
-  const [boxStatus, setBoxStatus] = useState<'INTACT' | 'DAMAGED' | null>(null);
+  const [boxStatus, setBoxStatus] = useState<BoxStatus | null>(null);
+  const [boxDamageLevel, setBoxDamageLevel] = useState<BoxDamageLevel | null>(null);
   const [schemaPartStatuses, setSchemaPartStatuses] = useState<Record<string, PartIssueStatus>>({});
   const [missingSchemaPartIds, setMissingSchemaPartIds] = useState<string[]>([]);
   const [schemaProgress, setSchemaProgress] = useState<{ completed: number; total: number; allDone: boolean }>({
@@ -79,12 +82,14 @@ export function InspectTab({
   const [warrantyNumber, setWarrantyNumber] = useState('');
 
   // Stale closure önlemek için adım verilerinin anlık ref kopyaları
-  const latestBoxRef = useRef<'INTACT' | 'DAMAGED' | null>(null);
+  const latestBoxRef = useRef<BoxStatus | null>(null);
+  const latestBoxDamageRef = useRef<BoxDamageLevel | null>(null);
   const latestStatusesRef = useRef<Record<string, PartIssueStatus>>({});
   const latestScratchRef = useRef<'LIGHT' | 'DEEP'>('LIGHT');
   const latestTreeRef = useRef<QcDecisionTree>(DEFAULT_QC_TREE);
   const latestE4Ref = useRef(false);
   latestBoxRef.current = boxStatus;
+  latestBoxDamageRef.current = boxDamageLevel;
   latestStatusesRef.current = schemaPartStatuses;
   latestScratchRef.current = scratchLevel;
   latestTreeRef.current = qcTree;
@@ -100,6 +105,7 @@ export function InspectTab({
     if (!activeUnit) {
       setQcStep(1);
       setBoxStatus(null);
+      setBoxDamageLevel(null);
       setSchemaPartStatuses({});
       setMissingSchemaPartIds([]);
       setSchemaProgress({ completed: 0, total: 0, allDone: true });
@@ -116,6 +122,7 @@ export function InspectTab({
 
     setQcStep(1);
     setBoxStatus(null);
+    setBoxDamageLevel(null);
     setSchemaPartStatuses({});
     setMissingSchemaPartIds([]);
     setSchemaProgress({ completed: 0, total: 0, allDone: true });
@@ -159,12 +166,14 @@ export function InspectTab({
 
   const recomputeGradeFromSteps = (
     nextTree: QcDecisionTree = latestTreeRef.current,
-    nextBox: 'INTACT' | 'DAMAGED' | null = latestBoxRef.current,
+    nextBox: BoxStatus | null = latestBoxRef.current,
     nextStatuses: Record<string, PartIssueStatus> = latestStatusesRef.current,
     nextScratch: 'LIGHT' | 'DEEP' = latestScratchRef.current,
+    nextBoxDamage: BoxDamageLevel | null = latestBoxDamageRef.current,
   ) => {
     latestTreeRef.current = nextTree;
     latestBoxRef.current = nextBox;
+    latestBoxDamageRef.current = nextBoxDamage;
     latestStatusesRef.current = nextStatuses;
     latestScratchRef.current = nextScratch;
     const { syncedTree, grade: worstGrade } = computeGradeFromSteps(
@@ -172,6 +181,7 @@ export function InspectTab({
       nextBox,
       nextStatuses,
       nextScratch,
+      nextBoxDamage,
     );
     latestTreeRef.current = syncedTree;
     setQcTree(syncedTree);
@@ -184,12 +194,20 @@ export function InspectTab({
     if (next) {
       if (latestBoxRef.current === null) {
         latestBoxRef.current = 'DAMAGED';
+        latestBoxDamageRef.current = 'HEAVY';
         setBoxStatus('DAMAGED');
+        setBoxDamageLevel('HEAVY');
       }
       setGrade('E4');
       setQcStep(2);
     } else {
-      recomputeGradeFromSteps(latestTreeRef.current, latestBoxRef.current, latestStatusesRef.current, latestScratchRef.current);
+      recomputeGradeFromSteps(
+        latestTreeRef.current,
+        latestBoxRef.current,
+        latestStatusesRef.current,
+        latestScratchRef.current,
+        latestBoxDamageRef.current,
+      );
     }
   };
 
@@ -200,7 +218,13 @@ export function InspectTab({
       missingBlocksFunction: findings.missingBlocksFunction,
     };
     setScratchLevel(findings.scratchLevel);
-    recomputeGradeFromSteps(nextTree, latestBoxRef.current, latestStatusesRef.current, findings.scratchLevel);
+    recomputeGradeFromSteps(
+      nextTree,
+      latestBoxRef.current,
+      latestStatusesRef.current,
+      findings.scratchLevel,
+      latestBoxDamageRef.current,
+    );
   };
 
   const handleScanForQc = async (serialRaw?: string) => {
@@ -260,7 +284,15 @@ export function InspectTab({
 
     if (boxStatus === null) {
       setQcStep(1);
-      const msg = 'Lütfen 1. Adımda kutunun sağlam veya hasarlı olduğunu seçin.';
+      const msg = 'Lütfen 1. Adımda kutunun durumunu seçin.';
+      setInlineError(msg);
+      toast(msg, 'error');
+      return;
+    }
+
+    if (boxStatus === 'DAMAGED' && boxDamageLevel === null) {
+      setQcStep(1);
+      const msg = 'Lütfen 1. Adımda kutu hasar seviyesini seçin.';
       setInlineError(msg);
       toast(msg, 'error');
       return;
@@ -315,6 +347,22 @@ export function InspectTab({
         }));
 
       const treeCheckpoints = [
+        {
+          label: `Kutu durumu: ${
+            boxStatus === 'INTACT'
+              ? 'Kutu Sıfır'
+              : boxStatus === 'MISSING'
+                ? 'Kutu Yok (D)'
+                : `Kutu Hasarlı (${
+                    boxDamageLevel === 'MINIMAL'
+                      ? 'Çok Az - A'
+                      : boxDamageLevel === 'HEAVY'
+                        ? 'Ağır - C'
+                        : 'Orta - B'
+                  })`
+          }`,
+          passed: boxStatus === 'INTACT' || (boxStatus === 'DAMAGED' && boxDamageLevel === 'MINIMAL'),
+        },
         {
           label: `Kutu içeriği tam mı?${!qcTree.contentsComplete ? ` (Eksik: ${qcTree.missingPartNote || '-'} | İşlevi engelliyor mu: ${qcTree.missingBlocksFunction ? 'Evet' : 'Hayır'})` : ''}`,
           passed: qcTree.contentsComplete,
@@ -446,8 +494,20 @@ export function InspectTab({
           boxStatus={boxStatus}
           onSelectBoxStatus={(nextBox) => {
             setBoxStatus(nextBox);
+            setBoxDamageLevel(null);
+            latestBoxDamageRef.current = null;
             setInlineError(null);
-            recomputeGradeFromSteps(latestTreeRef.current, nextBox, latestStatusesRef.current, latestScratchRef.current);
+            recomputeGradeFromSteps(latestTreeRef.current, nextBox, latestStatusesRef.current, latestScratchRef.current, null);
+            if (nextBox !== 'DAMAGED') {
+              setQcStep(2);
+            }
+          }}
+          boxDamageLevel={boxDamageLevel}
+          onSelectBoxDamageLevel={(lvl) => {
+            setBoxDamageLevel(lvl);
+            latestBoxDamageRef.current = lvl;
+            setInlineError(null);
+            recomputeGradeFromSteps(latestTreeRef.current, latestBoxRef.current, latestStatusesRef.current, latestScratchRef.current, lvl);
             setQcStep(2);
           }}
           schemaPartStatuses={schemaPartStatuses}

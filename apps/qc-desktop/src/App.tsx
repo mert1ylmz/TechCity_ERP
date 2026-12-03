@@ -7,15 +7,15 @@ import { DirectPrinterSettingsModal, LabelPrintModal, PrintableLabel } from './c
 import { LoginView } from './components/LoginView';
 import { QcCardModal } from './components/QcCardModal';
 import { ReassignVariantModal } from './components/ReassignVariantModal';
-import { EodReturnTab } from './components/tabs/EodReturnTab';
-import { HandoverTab } from './components/tabs/HandoverTab';
 import { InspectTab } from './components/tabs/InspectTab';
-import { ReleaseTab } from './components/tabs/ReleaseTab';
+import { InventoryTab } from './components/tabs/InventoryTab';
 import { useUiFeedback } from './context/UiFeedbackContext';
 import {
   useInvalidateQcWorkflow,
   useQcBenchmark,
   useQcCheckpoints,
+  useQcConsumables,
+  useQcMyRequests,
   useQcQueue,
   useQcReleases,
   useQcReturns,
@@ -109,6 +109,8 @@ export function App() {
   const whStaffQ = useWarehouseStaff(enabled);
   const benchmarkQ = useQcBenchmark(enabled);
   const checkpointsQ = useQcCheckpoints(enabled);
+  const requestsQ = useQcMyRequests(enabled);
+  const consumablesQ = useQcConsumables(enabled);
 
   useEffect(() => {
     if (!enabled) {
@@ -138,6 +140,8 @@ export function App() {
   const returns = returnsQ.data ?? [];
   const whStaff = whStaffQ.data ?? [];
   const checkpoints = checkpointsQ.data ?? [];
+  const requests = requestsQ.data ?? [];
+  const consumables = consumablesQ.data ?? [];
 
   const myPendingTransfers = useMemo(
     () =>
@@ -169,10 +173,8 @@ export function App() {
 
   const focusActiveTabScanner = (targetTab: TabKey = tab) => {
     const refMap: Record<TabKey, React.RefObject<HTMLInputElement>> = {
-      handover: handoverScanRef,
       inspect: inspectScanRef,
-      release: releaseScanRef,
-      eod_return: eodScanRef,
+      inventory: handoverScanRef,
     };
     setTimeout(() => {
       refMap[targetTab].current?.focus();
@@ -200,10 +202,8 @@ export function App() {
         e.preventDefault();
         focusActiveTabScanner(tab);
       } else if (e.altKey && !e.ctrlKey && !e.metaKey) {
-        if (e.key === '1') void handleTabChange('handover');
-        else if (e.key === '2') void handleTabChange('inspect');
-        else if (e.key === '3') void handleTabChange('release');
-        else if (e.key === '4') void handleTabChange('eod_return');
+        if (e.key === '1') void handleTabChange('inspect');
+        else if (e.key === '2') void handleTabChange('inventory');
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -257,7 +257,15 @@ export function App() {
     );
   }
 
-  const refreshing = transfersQ.isFetching || queueQ.isFetching || releasesQ.isFetching || returnsQ.isFetching;
+  const refreshing =
+    transfersQ.isFetching ||
+    queueQ.isFetching ||
+    releasesQ.isFetching ||
+    returnsQ.isFetching ||
+    requestsQ.isFetching;
+
+  const inventoryBadgeCount =
+    myPendingTransfers.length + myInspectQueue.length + myReleaseQueue.length;
 
   return (
     <AppShell
@@ -265,10 +273,8 @@ export function App() {
       tab={tab}
       onTabChange={(next) => void handleTabChange(next)}
       counts={{
-        handover: myPendingTransfers.length,
         inspect: myInspectQueue.length,
-        release: myReleaseQueue.length,
-        eod_return: myEodHoldings.length,
+        inventory: inventoryBadgeCount,
       }}
       compactMode={compactMode}
       onToggleCompact={() => setCompactMode((v) => !v)}
@@ -287,15 +293,6 @@ export function App() {
         releaseCount={myReleaseQueue.length}
       />
 
-      {tab === 'handover' && (
-        <HandoverTab
-          transfers={myPendingTransfers}
-          scanInputRef={handoverScanRef}
-          onAccepted={() => invalidateWorkflow('handover')}
-          onGoToInspect={() => void handleTabChange('inspect')}
-        />
-      )}
-
       {tab === 'inspect' && (
         <InspectTab
           me={me}
@@ -313,25 +310,27 @@ export function App() {
         />
       )}
 
-      {tab === 'release' && (
-        <ReleaseTab
-          releaseQueue={myReleaseQueue}
-          releases={releases}
-          whStaff={whStaff}
-          scanInputRef={releaseScanRef}
-          onReleased={() => invalidateWorkflow('release')}
-        />
-      )}
-
-      {tab === 'eod_return' && (
-        <EodReturnTab
+      {tab === 'inventory' && (
+        <InventoryTab
           myId={me.id}
           canHandover={canHandover}
+          transfers={myPendingTransfers}
           holdings={myEodHoldings}
+          releaseQueue={myReleaseQueue}
+          releases={releases}
           returns={returns}
           whStaff={whStaff}
-          scanInputRef={eodScanRef}
-          onUpdated={() => invalidateWorkflow('eod_return')}
+          requests={requests}
+          consumables={consumables}
+          handoverScanRef={handoverScanRef}
+          releaseScanRef={releaseScanRef}
+          eodScanRef={eodScanRef}
+          onSelectUnitForInspect={(u) => {
+            setActiveUnit(u);
+            setTab('inspect');
+          }}
+          onOpenCard={(serial) => setSelectedCardSerial(serial)}
+          onWorkflowChanged={(scope) => invalidateWorkflow(scope ?? 'all')}
         />
       )}
 

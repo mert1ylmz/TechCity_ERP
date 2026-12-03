@@ -15,6 +15,7 @@ export interface BatchSubmissionResult {
   externalBatchId: string;
   submittedCount: number;
   status: 'SUBMITTED' | 'PARTIAL' | 'FAILED';
+  errorMessage?: string;
 }
 
 export interface RemoteStoreProduct {

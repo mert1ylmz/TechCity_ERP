@@ -13,6 +13,7 @@ import {
   IMarketplaceCoreAdapter,
   IOrderAdapter,
   MarketplaceCapabilities,
+  NormalizedOfferPayload,
   NormalizedOrder,
   RemoteStoreProduct,
 } from '../../interfaces/marketplace.interfaces';
@@ -54,9 +55,82 @@ export class HepsiburadaAdapter
       supportsInvoiceLink: true,
       supportsShippingLabel: false,
       supportsReturnsApi: false,
-      supportsCatalogOfferMatch: false,
+      supportsCatalogOfferMatch: true,
       supportsProductCreation: false,
     };
+  }
+
+  private extractHbErrors(data: unknown): string[] {
+    if (!data || typeof data !== 'object') return [];
+    const rawErrors = (data as Record<string, unknown>).errors;
+    if (!Array.isArray(rawErrors)) return [];
+    return rawErrors
+      .map((e) => {
+        if (typeof e === 'string') return e;
+        if (e && typeof e === 'object') {
+          const obj = e as Record<string, unknown>;
+          const msg = typeof obj.message === 'string' ? obj.message : JSON.stringify(obj);
+          return obj.line != null ? `Satır ${obj.line}: ${msg}` : msg;
+        }
+        return String(e);
+      })
+      .filter(Boolean);
+  }
+
+  async attachOfferToCatalog(
+    accountId: string,
+    offer: NormalizedOfferPayload,
+    idempotencyKey: string,
+  ): Promise<BatchSubmissionResult> {
+    const creds = await this.loadCredentials(accountId);
+    const mid = encodeURIComponent(creds.merchantId);
+    const { job } = await this.outbox.enqueue({
+      accountId,
+      jobType: 'HB_OFFER_ATTACH',
+      priority: 1,
+      idempotencyKey,
+      payloadSummary: {
+        count: 1,
+        skus: [offer.externalSku],
+        barcodes: [offer.barcode],
+      },
+    });
+
+    const body = [
+      {
+        hepsiburadaSku: offer.externalProductId || offer.externalSku,
+        merchantSku: offer.externalSku,
+        price: Number(offer.salePrice.toFixed(2)),
+        availableStock: Math.max(0, Math.floor(offer.quantity)),
+        dispatchTime: 2,
+      },
+    ];
+
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'POST',
+      `${this.listingBase}/listings/merchantid/${mid}/inventory-uploads`,
+      body,
+      job.id,
+    );
+
+    const hbErrors = this.extractHbErrors(res.data);
+    if (!res.ok || hbErrors.length > 0) {
+      const errorMessage = hbErrors.join(' | ') || res.errorMessage || `HTTP ${res.status}`;
+      const nonRetryable = hbErrors.length > 0 || (res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429);
+      await this.outbox.recordFailure(job.id, errorMessage, { nonRetryable });
+      return {
+        syncJobId: job.id,
+        externalBatchId: '',
+        submittedCount: 1,
+        status: 'FAILED',
+        errorMessage,
+      };
+    }
+
+    const uploadId = String(res.data?.id ?? '');
+    await this.outbox.markSubmitted(job.id, uploadId);
+    return { syncJobId: job.id, externalBatchId: uploadId, submittedCount: 1, status: 'SUBMITTED' };
   }
 
   async validateConnection(accountId: string): Promise<{ ok: boolean; message?: string }> {
@@ -252,10 +326,26 @@ export class HepsiburadaAdapter
       payloadSummary: { count: items.length, skus: items.slice(0, 10).map((i) => i.externalSku) },
     });
 
-    const listings = items.map((item) => ({
-      merchantSku: item.externalSku,
-      availableStock: Math.max(0, Math.floor(item.quantity)),
-    }));
+    const skus = items.map((i) => i.externalSku).filter(Boolean);
+    const existingListings =
+      typeof (this.prisma as { marketplaceListing?: { findMany?: unknown } }).marketplaceListing?.findMany === 'function' && skus.length > 0
+        ? await this.prisma.marketplaceListing.findMany({
+            where: { accountId, externalSku: { in: skus } },
+            select: { externalSku: true, lastSyncedPrice: true, externalProductId: true },
+          })
+        : [];
+    const bySku = new Map(existingListings.map((l) => [l.externalSku, l]));
+
+    const listings = items.map((item) => {
+      const cached = bySku.get(item.externalSku);
+      const cachedPrice = cached?.lastSyncedPrice != null ? Number(cached.lastSyncedPrice) : undefined;
+      return {
+        ...(cached?.externalProductId ? { hepsiburadaSku: cached.externalProductId } : {}),
+        merchantSku: item.externalSku,
+        availableStock: Math.max(0, Math.floor(item.quantity)),
+        ...(cachedPrice != null && Number.isFinite(cachedPrice) && cachedPrice > 0 ? { price: Number(cachedPrice.toFixed(2)) } : {}),
+      };
+    });
 
     const res = await this.requestJson<Record<string, unknown>>(
       accountId,
@@ -265,10 +355,12 @@ export class HepsiburadaAdapter
       job.id,
     );
 
-    if (!res.ok) {
-      const nonRetryable = res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429;
-      await this.outbox.recordFailure(job.id, res.errorMessage || `HTTP ${res.status}`, { nonRetryable });
-      return { syncJobId: job.id, externalBatchId: '', submittedCount: items.length, status: 'FAILED' };
+    const hbErrors = this.extractHbErrors(res.data);
+    if (!res.ok || hbErrors.length > 0) {
+      const errorMessage = hbErrors.join(' | ') || res.errorMessage || `HTTP ${res.status}`;
+      const nonRetryable = hbErrors.length > 0 || (res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429);
+      await this.outbox.recordFailure(job.id, errorMessage, { nonRetryable });
+      return { syncJobId: job.id, externalBatchId: '', submittedCount: items.length, status: 'FAILED', errorMessage };
     }
 
     const uploadId = String(res.data?.id ?? '');
@@ -300,10 +392,25 @@ export class HepsiburadaAdapter
       payloadSummary: { count: items.length, skus: items.slice(0, 10).map((i) => i.externalSku) },
     });
 
-    const listings = items.map((item) => ({
-      merchantSku: item.externalSku,
-      price: Number(item.salePrice.toFixed(2)),
-    }));
+    const skus = items.map((i) => i.externalSku).filter(Boolean);
+    const existingListings =
+      typeof (this.prisma as { marketplaceListing?: { findMany?: unknown } }).marketplaceListing?.findMany === 'function' && skus.length > 0
+        ? await this.prisma.marketplaceListing.findMany({
+            where: { accountId, externalSku: { in: skus } },
+            select: { externalSku: true, lastSyncedStock: true, externalProductId: true },
+          })
+        : [];
+    const bySku = new Map(existingListings.map((l) => [l.externalSku, l]));
+
+    const listings = items.map((item) => {
+      const cached = bySku.get(item.externalSku);
+      return {
+        ...(cached?.externalProductId ? { hepsiburadaSku: cached.externalProductId } : {}),
+        merchantSku: item.externalSku,
+        price: Number(item.salePrice.toFixed(2)),
+        ...(cached?.lastSyncedStock != null ? { availableStock: Math.max(0, Math.floor(cached.lastSyncedStock)) } : {}),
+      };
+    });
 
     const res = await this.requestJson<Record<string, unknown>>(
       accountId,
@@ -313,10 +420,12 @@ export class HepsiburadaAdapter
       job.id,
     );
 
-    if (!res.ok) {
-      const nonRetryable = res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429;
-      await this.outbox.recordFailure(job.id, res.errorMessage || `HTTP ${res.status}`, { nonRetryable });
-      return { syncJobId: job.id, externalBatchId: '', submittedCount: items.length, status: 'FAILED' };
+    const hbErrors = this.extractHbErrors(res.data);
+    if (!res.ok || hbErrors.length > 0) {
+      const errorMessage = hbErrors.join(' | ') || res.errorMessage || `HTTP ${res.status}`;
+      const nonRetryable = hbErrors.length > 0 || (res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429);
+      await this.outbox.recordFailure(job.id, errorMessage, { nonRetryable });
+      return { syncJobId: job.id, externalBatchId: '', submittedCount: items.length, status: 'FAILED', errorMessage };
     }
 
     const uploadId = String(res.data?.id ?? '');
@@ -336,13 +445,19 @@ export class HepsiburadaAdapter
       throw new BadRequestException(res.errorMessage || 'Hepsiburada batch durumu sorgulanamadı.');
     }
     const rawStatus = String(res.data?.status ?? 'IN_PROGRESS').toUpperCase();
+    const hbErrors = this.extractHbErrors(res.data);
     const status: 'IN_PROGRESS' | 'COMPLETED' | 'FAILED' =
       rawStatus.includes('FAIL') || rawStatus.includes('ERROR')
         ? 'FAILED'
         : rawStatus.includes('DONE') || rawStatus.includes('PROCESSED') || rawStatus.includes('COMPLET')
           ? 'COMPLETED'
           : 'IN_PROGRESS';
-    return { status, itemResults: [] };
+    const itemResults = hbErrors.map((msg) => ({
+      barcode: '',
+      success: false,
+      errorMessage: msg,
+    }));
+    return { status, itemResults };
   }
 
   async sendInvoiceLink(

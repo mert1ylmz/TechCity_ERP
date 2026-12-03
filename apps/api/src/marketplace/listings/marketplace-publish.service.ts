@@ -130,6 +130,23 @@ export class MarketplacePublishService {
     }
 
     if (publishMode === MarketplacePublishMode.CATALOG_MATCH) {
+      let adapter: ReturnType<AdapterRegistryService['getAdapter']> | undefined;
+      try {
+        adapter = this.registry.getAdapter(listing.account.channel);
+      } catch {
+        adapter = undefined;
+      }
+      if (
+        adapter &&
+        !adapter.attachOfferToCatalog &&
+        typeof adapter.getCapabilities === 'function' &&
+        !adapter.getCapabilities().supportsCatalogOfferMatch
+      ) {
+        blockers.push(
+          `${listing.account.channel} kanalı Mod A (Mevcut Katalog Eşleştirme) desteklemez; ürünü satıcı panelinde açmak için Mod B (Yeni Katalog / NEW_CATALOG) kullanmalısınız.`,
+        );
+      }
+
       const offerPreview: NormalizedOfferPayload = {
         externalProductId: listing.externalProductId || effectiveBarcode || '',
         externalSku: effectiveSku || '',
@@ -181,24 +198,52 @@ export class MarketplacePublishService {
       );
     }
 
+    const brandMapping =
+      product.brandId &&
+      typeof (this.prisma as { marketplaceBrandMapping?: { findUnique?: unknown } }).marketplaceBrandMapping?.findUnique ===
+        'function'
+        ? await this.prisma.marketplaceBrandMapping.findUnique({
+            where: {
+              channel_brandId: {
+                channel: listing.account.channel,
+                brandId: product.brandId,
+              },
+            },
+          })
+        : null;
+
+    if (listing.account.channel === MarketplaceChannel.TRENDYOL && !brandMapping?.externalBrandId) {
+      blockers.push(
+        `"${product.brand?.name ?? 'Ürün'}" markası TRENDYOL markasına henüz eşleştirilmedi (brandId zorunludur).`,
+      );
+    }
+
     const variantAttrs = (refVariant.attributes ?? {}) as Record<string, unknown>;
-    const resolvedAttributes: Array<{ attributeId: string; customValue?: string }> = [];
+    const resolvedAttributes: Array<{ attributeId: string; valueId?: string; customValue?: string }> = [];
 
     if (catMapping) {
       for (const attrMap of catMapping.attributeMappings) {
         const rawVal = attrMap.erpAttributeKey ? variantAttrs[attrMap.erpAttributeKey] : undefined;
         const valueMap = (attrMap.valueMapJson ?? {}) as Record<string, string>;
         const rawStr = rawVal != null && String(rawVal).trim() ? String(rawVal).trim() : undefined;
-        const mappedVal =
-          (rawStr && valueMap[rawStr]) || rawStr || attrMap.defaultValue || undefined;
+        const valueFromMap = rawStr ? valueMap[rawStr] : undefined;
+        const mappedVal = valueFromMap || rawStr || attrMap.defaultValue || undefined;
 
         if (attrMap.isRequired && !mappedVal) {
           blockers.push(`Zorunlu kategori özelliği eksik: ${attrMap.externalAttributeName}`);
         } else if (mappedVal) {
-          resolvedAttributes.push({
-            attributeId: attrMap.externalAttributeId,
-            customValue: mappedVal,
-          });
+          const isNumericValueId = Boolean(valueFromMap && /^\d+$/.test(String(valueFromMap).trim()));
+          resolvedAttributes.push(
+            isNumericValueId
+              ? {
+                  attributeId: attrMap.externalAttributeId,
+                  valueId: String(mappedVal).trim(),
+                }
+              : {
+                  attributeId: attrMap.externalAttributeId,
+                  customValue: mappedVal,
+                },
+          );
         }
       }
     }
@@ -234,6 +279,7 @@ export class MarketplacePublishService {
           title,
           description,
           externalCategoryId: catMapping.externalCategoryId,
+          externalBrandId: brandMapping?.externalBrandId ?? undefined,
           salePrice: priceCalc.computedPrice,
           listPrice: priceCalc.listPrice,
           quantity,
@@ -334,7 +380,9 @@ export class MarketplacePublishService {
       accountId: account.id,
       channel: account.channel,
       barcode: cleanBarcode,
-      supportsOfferMatch: Boolean(adapter.attachOfferToCatalog || adapter.pushStockBatch),
+      supportsOfferMatch: Boolean(
+        adapter.attachOfferToCatalog || adapter.getCapabilities?.().supportsCatalogOfferMatch,
+      ),
       matches: deduped,
       suggestedPublishMode:
         deduped.length > 0 ? MarketplacePublishMode.CATALOG_MATCH : MarketplacePublishMode.NEW_CATALOG,
@@ -408,14 +456,15 @@ export class MarketplacePublishService {
       }
 
       if (res.status === 'FAILED') {
+        const errMsg = res.errorMessage || 'Mod A teklif gönderimi başarısız oldu.';
         await this.prisma.marketplaceListing.update({
           where: { id: listing.id },
           data: {
             listingStatus: MarketplaceListingStatus.REJECTED,
-            lastError: 'Mod A teklif gönderimi başarısız oldu.',
+            lastError: errMsg,
           },
         });
-        throw new BadRequestException('Mod A teklif gönderimi başarısız oldu; API loglarını inceleyin.');
+        throw new BadRequestException(`${errMsg} — API loglarını inceleyin.`);
       }
 
       await this.prisma.marketplaceListing.update({
@@ -474,14 +523,15 @@ export class MarketplacePublishService {
     );
 
     if (res.status === 'FAILED') {
+      const errMsg = res.errorMessage || 'Ürün oluşturma batch gönderimi başarısız oldu.';
       await this.prisma.marketplaceListing.update({
         where: { id: listing.id },
         data: {
           listingStatus: MarketplaceListingStatus.REJECTED,
-          lastError: 'Ürün oluşturma batch gönderimi başarısız oldu.',
+          lastError: errMsg,
         },
       });
-      throw new BadRequestException('Ürün oluşturma batch gönderimi başarısız oldu; API loglarını inceleyin.');
+      throw new BadRequestException(`${errMsg} — API loglarını inceleyin.`);
     }
 
     await this.prisma.marketplaceListing.update({
@@ -546,14 +596,83 @@ export class MarketplacePublishService {
 
       try {
         const st = await adapter.getBatchStatus(job.accountId, job.externalBatchId);
+        const canUpdateListings =
+          typeof (this.prisma.marketplaceListing as { updateMany?: unknown })?.updateMany === 'function';
+        const summary = (job.payloadSummary ?? {}) as { barcodes?: string[]; skus?: string[] };
+        const summaryBarcodes = Array.isArray(summary.barcodes) ? summary.barcodes.filter(Boolean) : [];
+        const summarySkus = Array.isArray(summary.skus) ? summary.skus.filter(Boolean) : [];
+
         if (st.status === 'COMPLETED') {
           const hasItemError = st.itemResults.some((i) => !i.success);
           await this.outbox.markCompleted(job.id, { itemResults: st.itemResults }, hasItemError);
+
+          if (canUpdateListings) {
+            for (const item of st.itemResults) {
+              const targetCode = item.barcode?.trim();
+              if (!targetCode && !item.success && (summaryBarcodes.length > 0 || summarySkus.length > 0)) {
+                await this.prisma.marketplaceListing.updateMany({
+                  where: {
+                    accountId: job.accountId,
+                    OR: [
+                      ...(summaryBarcodes.length > 0 ? [{ externalBarcode: { in: summaryBarcodes } }] : []),
+                      ...(summarySkus.length > 0 ? [{ externalSku: { in: summarySkus } }] : []),
+                    ],
+                  },
+                  data: {
+                    listingStatus: MarketplaceListingStatus.REJECTED,
+                    lastError: item.errorMessage || 'Pazaryeri batch doğrulamasından reddedildi.',
+                  },
+                });
+                continue;
+              }
+              if (!targetCode) continue;
+              if (!item.success) {
+                await this.prisma.marketplaceListing.updateMany({
+                  where: {
+                    accountId: job.accountId,
+                    OR: [{ externalBarcode: targetCode }, { externalSku: targetCode }],
+                  },
+                  data: {
+                    listingStatus: MarketplaceListingStatus.REJECTED,
+                    lastError: item.errorMessage || 'Pazaryeri batch doğrulamasından reddedildi.',
+                  },
+                });
+              } else {
+                await this.prisma.marketplaceListing.updateMany({
+                  where: {
+                    accountId: job.accountId,
+                    listingStatus: MarketplaceListingStatus.PENDING_APPROVAL,
+                    OR: [{ externalBarcode: targetCode }, { externalSku: targetCode }],
+                  },
+                  data: {
+                    listingStatus: MarketplaceListingStatus.ACTIVE,
+                    lastError: null,
+                  },
+                });
+              }
+            }
+          }
           completed += 1;
         } else if (st.status === 'FAILED') {
-          await this.outbox.recordFailure(job.id, 'Pazaryeri batch görevi FAILED döndü.', {
+          const errText = 'Pazaryeri batch görevi FAILED döndü.';
+          await this.outbox.recordFailure(job.id, errText, {
             nonRetryable: true,
           });
+          if (canUpdateListings && (summaryBarcodes.length > 0 || summarySkus.length > 0)) {
+            await this.prisma.marketplaceListing.updateMany({
+              where: {
+                accountId: job.accountId,
+                OR: [
+                  ...(summaryBarcodes.length > 0 ? [{ externalBarcode: { in: summaryBarcodes } }] : []),
+                  ...(summarySkus.length > 0 ? [{ externalSku: { in: summarySkus } }] : []),
+                ],
+              },
+              data: {
+                listingStatus: MarketplaceListingStatus.REJECTED,
+                lastError: errText,
+              },
+            });
+          }
           failed += 1;
         } else {
           inProgress += 1;

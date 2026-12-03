@@ -10,14 +10,17 @@ import { MarketplacePublishService } from './marketplace-publish.service';
 
 describe('MarketplacePublishService', () => {
   let prisma: {
-    marketplaceListing: { findUnique: jest.Mock; findUniqueOrThrow: jest.Mock; update: jest.Mock };
+    marketplaceListing: { findUnique: jest.Mock; findUniqueOrThrow: jest.Mock; update: jest.Mock; updateMany: jest.Mock };
     marketplaceCategoryMapping: { findUnique: jest.Mock };
+    marketplaceBrandMapping: { findUnique: jest.Mock };
     marketplaceAccount: { findUnique: jest.Mock };
+    marketplaceSyncJob: { findMany: jest.Mock };
     productBarcode: { findMany: jest.Mock };
   };
   let registry: { getAdapter: jest.Mock };
   let stockSvc: { computeListingStock: jest.Mock };
   let pricingSvc: { computeListingPrice: jest.Mock };
+  let outbox: { markCompleted: jest.Mock; recordFailure: jest.Mock };
   let service: MarketplacePublishService;
 
   beforeEach(() => {
@@ -26,9 +29,12 @@ describe('MarketplacePublishService', () => {
         findUnique: jest.fn(),
         findUniqueOrThrow: jest.fn(),
         update: jest.fn(),
+        updateMany: jest.fn(),
       },
       marketplaceCategoryMapping: { findUnique: jest.fn() },
+      marketplaceBrandMapping: { findUnique: jest.fn().mockResolvedValue(null) },
       marketplaceAccount: { findUnique: jest.fn() },
+      marketplaceSyncJob: { findMany: jest.fn().mockResolvedValue([]) },
       productBarcode: { findMany: jest.fn().mockResolvedValue([]) },
     };
     registry = { getAdapter: jest.fn() };
@@ -40,13 +46,17 @@ describe('MarketplacePublishService', () => {
         guardrailStatus: 'OK',
       }),
     };
+    outbox = {
+      markCompleted: jest.fn(),
+      recordFailure: jest.fn(),
+    };
 
     service = new MarketplacePublishService(
       prisma as unknown as PrismaService,
       registry as unknown as AdapterRegistryService,
       stockSvc as unknown as MarketplaceStockService,
       pricingSvc as unknown as MarketplacePricingService,
-      {} as MarketplaceOutboxService,
+      outbox as unknown as MarketplaceOutboxService,
       { log: jest.fn() } as unknown as AuditService,
     );
   });
@@ -218,6 +228,97 @@ describe('MarketplacePublishService', () => {
     );
     expect(res.matches[1]).toEqual(
       expect.objectContaining({ externalProductId: 'B0REMOTE99', source: 'MARKETPLACE_API' }),
+    );
+  });
+
+  it('blocks Mod A (CATALOG_MATCH) when adapter does not support catalog offer attach (e.g. Trendyol)', async () => {
+    prisma.marketplaceListing.findUnique.mockResolvedValue({
+      ...baseListing,
+      publishMode: MarketplacePublishMode.CATALOG_MATCH,
+      account: { id: 'acc-ty', channel: MarketplaceChannel.TRENDYOL },
+    });
+    registry.getAdapter.mockReturnValue({
+      getCapabilities: () => ({ supportsCatalogOfferMatch: false }),
+    });
+
+    const res = await service.validateListingForPublish('lst-1');
+    expect(res.ready).toBe(false);
+    expect(res.blockers.some((b) => b.includes('NEW_CATALOG'))).toBe(true);
+  });
+
+  it('resolves externalBrandId and numeric valueId for Trendyol NEW_CATALOG', async () => {
+    prisma.marketplaceListing.findUnique.mockResolvedValue({
+      ...baseListing,
+      publishMode: MarketplacePublishMode.NEW_CATALOG,
+      account: { id: 'acc-ty', channel: MarketplaceChannel.TRENDYOL },
+      variant: {
+        ...baseListing.variant,
+        product: { ...baseListing.variant.product, brandId: 'br-1' },
+      },
+    });
+    prisma.marketplaceCategoryMapping.findUnique.mockResolvedValue({
+      id: 'cm-ty',
+      externalCategoryId: '999',
+      preparingDay: 2,
+      shipmentTemplate: '10',
+      attributeMappings: [
+        {
+          externalAttributeId: '338',
+          externalAttributeName: 'Renk',
+          isRequired: true,
+          erpAttributeKey: 'renk',
+          defaultValue: null,
+          valueMapJson: { Siyah: '1045' },
+        },
+      ],
+    });
+    prisma.marketplaceBrandMapping.findUnique.mockResolvedValue({
+      externalBrandId: '777',
+    });
+
+    const res = await service.validateListingForPublish('lst-1');
+    expect(res.ready).toBe(true);
+    expect(res.payloadPreview).toEqual(
+      expect.objectContaining({
+        externalBrandId: '777',
+        attributes: [{ attributeId: '338', valueId: '1045' }],
+      }),
+    );
+  });
+
+  it('writes REJECTED status and lastError back to MarketplaceListing when batch items fail in pollSubmittedJobs', async () => {
+    prisma.marketplaceSyncJob.findMany.mockResolvedValue([
+      {
+        id: 'job-1',
+        accountId: 'acc-ty',
+        externalBatchId: 'batch-1',
+        payloadSummary: { barcodes: ['8690000000012'] },
+        account: { channel: MarketplaceChannel.TRENDYOL },
+      },
+    ]);
+    registry.getAdapter.mockReturnValue({
+      getBatchStatus: jest.fn().mockResolvedValue({
+        status: 'COMPLETED',
+        itemResults: [
+          {
+            barcode: '8690000000012',
+            success: false,
+            errorMessage: 'barkod ile ürün bulunamadı.',
+          },
+        ],
+      }),
+    });
+
+    const pollRes = await service.pollSubmittedJobs('acc-ty');
+    expect(pollRes).toEqual({ checked: 1, completed: 1, failed: 0, inProgress: 0 });
+    expect(prisma.marketplaceListing.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ accountId: 'acc-ty' }),
+        data: {
+          listingStatus: MarketplaceListingStatus.REJECTED,
+          lastError: 'barkod ile ürün bulunamadı.',
+        },
+      }),
     );
   });
 });

@@ -1301,9 +1301,87 @@ export function ProductDetail({ me }: { me: Me }) {
                     </div>
 
                     {can('catalog.write') && editable && (
-                      <button className="sm" onClick={() => openEditVariantModal(v)}>
-                        ✏️ Fiyat &amp; Kod Düzenle
-                      </button>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <button className="sm" onClick={() => openEditVariantModal(v)}>
+                          ✏️ Fiyat &amp; Kod Düzenle
+                        </button>
+                        <button
+                          type="button"
+                          className="sm"
+                          onClick={async () => {
+                            const raw = await prompt({
+                              title: `Dummy Stok Aç — ${v.sku}`,
+                              message:
+                                'Pazaryeri Entegrasyonu → Genel Ürün Listesinde görünmesi için açılacak sanal (dummy) stok adedini girin (0 girerseniz kapatılır):',
+                              defaultValue: '5',
+                              placeholder: 'Örn. 5',
+                              required: true,
+                              confirmLabel: 'Dummy Stok Uygula',
+                            });
+                            if (raw === null) return;
+                            const qty = Math.max(0, Math.floor(Number(raw)));
+                            if (!Number.isFinite(qty)) {
+                              toast('Geçerli bir tam sayı girin.', 'error');
+                              return;
+                            }
+                            try {
+                              await api('/marketplace/catalog/dummy-stock', {
+                                method: 'POST',
+                                body: JSON.stringify({
+                                  variantId: v.id,
+                                  quantity: qty,
+                                  note: 'Ürün kartından dummy stok açıldı',
+                                }),
+                              });
+                              qc.invalidateQueries({ queryKey: ['product', id] });
+                              qc.invalidateQueries({ queryKey: ['mp-general-catalog'] });
+                              qc.invalidateQueries({ queryKey: ['mp-listings'] });
+                              toast(
+                                qty > 0
+                                  ? `✓ ${v.sku} için ${qty} adet dummy stok açıldı. Pazaryeri Entegrasyonu → Genel Ürün Listesinden aktarabilirsiniz.`
+                                  : `✓ ${v.sku} için dummy stok silindi ve kataloglardan kaldırıldı.`,
+                                'success',
+                              );
+                            } catch (err) {
+                              toast((err as Error).message, 'error');
+                            }
+                          }}
+                        >
+                          Dummy Stok Aç
+                        </button>
+                        <button
+                          type="button"
+                          className="sm danger-outline"
+                          onClick={async () => {
+                            const ok = await confirm({
+                              title: `Dummy Stok Sil — ${v.sku}`,
+                              message:
+                                'Bu varyanta ait dummy stok sıfırlanacak; fiziksel stok yoksa genel ürün listesinden ve pazaryeri kataloglarından kaldırılacaktır. Devam edilsin mi?',
+                              confirmLabel: 'Dummy Stoku Sil',
+                              danger: true,
+                            });
+                            if (!ok) return;
+                            try {
+                              await api('/marketplace/catalog/dummy-stock', {
+                                method: 'POST',
+                                body: JSON.stringify({
+                                  variantId: v.id,
+                                  quantity: 0,
+                                  note: 'Ürün kartından dummy stok silindi',
+                                }),
+                              });
+                              qc.invalidateQueries({ queryKey: ['product', id] });
+                              qc.invalidateQueries({ queryKey: ['mp-general-catalog'] });
+                              qc.invalidateQueries({ queryKey: ['mp-listings'] });
+                              toast(`✓ ${v.sku} için dummy stok silindi.`, 'success');
+                            } catch (err) {
+                              toast((err as Error).message, 'error');
+                            }
+                          }}
+                        >
+                          Dummy Stok Sil
+                        </button>
+                      </div>
                     )}
                   </div>
                 </div>

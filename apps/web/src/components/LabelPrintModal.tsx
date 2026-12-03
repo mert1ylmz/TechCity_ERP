@@ -23,6 +23,8 @@ export interface PrintableLabel {
   color?: string;
   grade?: string;
   altCode?: string;
+  originCountry?: string;
+  channelLabel?: string;
 }
 
 function BarcodeSvg({ value, height = '5mm' }: { value: string; height?: string }) {
@@ -70,7 +72,7 @@ function buildPrintHtml(labels: PrintableLabel[]): string {
           <div class="bc-row">
             <div class="svg-wrap"><svg viewBox="0 0 ${b2.totalWidth} 40" preserveAspectRatio="none" shape-rendering="crispEdges"><rect x="0" y="0" width="${b2.totalWidth}" height="40" fill="#fff"/>${rects2}</svg></div>
           </div>
-          <div class="serial">${escapeHtml(l.erpSerial)}</div>
+          <div class="serial">${escapeHtml(l.erpSerial)}${l.originCountry ? ` · Menşei: ${escapeHtml(l.originCountry)}` : ''}${l.channelLabel ? ` · ${escapeHtml(l.channelLabel)}` : ''}</div>
         </div>
       `;
     })
@@ -589,8 +591,10 @@ export function LabelPrintModal({ labels, onClose }: { labels: PrintableLabel[];
                   <BarcodeSvg value={l.erpSerial} height="5.4mm" />
                 </div>
               </div>
-              <div style={{ fontSize: 10, fontWeight: 700, fontFamily: 'monospace', letterSpacing: 0.5, lineHeight: 1 }}>
+              <div style={{ fontSize: 9.5, fontWeight: 700, fontFamily: 'monospace', letterSpacing: 0.3, lineHeight: 1 }}>
                 {l.erpSerial}
+                {l.originCountry ? ` · Menşei: ${l.originCountry}` : ''}
+                {l.channelLabel ? ` · ${l.channelLabel}` : ''}
               </div>
             </div>
           ))}

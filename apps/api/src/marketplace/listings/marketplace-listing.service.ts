@@ -1209,12 +1209,26 @@ export class MarketplaceListingService {
 
     await this.stockSvc.syncAffectedListings(variant.id, variant.equivalenceGroupId, auditCtx);
 
+    let removedListingsCount = 0;
+    if (parsedQty === 0) {
+      const physicalSellableCount = await this.prisma.unit.count({
+        where: { variantId: variant.id, status: 'SELLABLE' },
+      });
+      if (physicalSellableCount === 0) {
+        const deleted = await this.prisma.marketplaceListing.deleteMany({
+          where: { variantId: variant.id },
+        });
+        removedListingsCount = deleted.count;
+      }
+    }
+
     return {
       ok: true,
       variantId: updated.id,
       sku: updated.sku,
       dummyStockBalance: updated.dummyStockBalance,
       publishableDummyQty: parsedQty,
+      removedListingsCount,
     };
   }
 }

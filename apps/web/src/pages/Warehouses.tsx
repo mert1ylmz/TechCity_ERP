@@ -1,12 +1,12 @@
 import { FormEvent, Fragment, useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link, useSearchParams } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import { Me } from '../App';
 import { useUiFeedback } from '../context/UiFeedbackContext';
 import { CategoryPath } from '../components/CategoryPath';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
-import { LOCATION_TYPE_TR, QC_GRADES, SUPPLIER_CHANNEL_TR, UNIT_STATUS_TR, WAREHOUSE_CATEGORY_TR } from '../types';
+import { LOCATION_TYPE_TR, QC_GRADES, SALES_CHANNEL_TR, UNIT_STATUS_TR, WAREHOUSE_CATEGORY_TR } from '../types';
 import { playScanTone, ScanToneType } from '../utils/scanSound';
 
 type BeepType = ScanToneType;
@@ -151,6 +151,8 @@ export function Warehouses({ me }: { me: Me }) {
     canManageWh ||
     perms.has('goods_receipt.write') ||
     perms.has('warehouse.handover');
+  const canSalvageOrDeficiency = canManageWh || perms.has('warehouse.handover');
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const [whCode, setWhCode] = useState('');
   const [whName, setWhName] = useState('');
@@ -205,7 +207,20 @@ export function Warehouses({ me }: { me: Me }) {
   const [scopeSelectedUnitIds, setScopeSelectedUnitIds] = useState<string[]>([]);
   const [scopeRelocateTargetId, setScopeRelocateTargetId] = useState('');
 
-  const [mainTab, setMainTab] = useState<'warehouses' | 'dispatch'>('warehouses');
+  const [mainTab, setMainTab] = useState<'warehouses' | 'dispatch' | 'salvage'>(() =>
+    searchParams.get('tab') === 'salvage' ? 'salvage' : 'warehouses',
+  );
+  useEffect(() => {
+    const t = searchParams.get('tab');
+    if (t === 'salvage' && canSalvageOrDeficiency) {
+      setMainTab('salvage');
+    } else if (!t || t === 'warehouses') {
+      setMainTab((prev) => (prev === 'salvage' ? 'warehouses' : prev));
+    }
+  }, [searchParams, canSalvageOrDeficiency]);
+
+  const [salvageSelectedByUnit, setSalvageSelectedByUnit] = useState<Record<string, string[]>>({});
+  const [salvageLocByUnit, setSalvageLocByUnit] = useState<Record<string, string>>({});
   const [dispatchForm, setDispatchForm] = useState({
     code: '',
     salesChannel: 'HEPSIBURADA',
@@ -218,6 +233,10 @@ export function Warehouses({ me }: { me: Me }) {
     note: '',
   });
   const [dispatchBusy, setDispatchBusy] = useState(false);
+  const [scannerInput, setScannerInput] = useState('');
+  const [scanAutoDispatch, setScanAutoDispatch] = useState(false);
+  const [scanQueue, setScanQueue] = useState<Array<{ id: string; code: string; erpSerial?: string; qty: number }>>([]);
+  const scannerInputRef = useRef<HTMLInputElement>(null);
   const [dispatchResult, setDispatchResult] = useState<{
     altCode: string | null;
     canonicalName: string | null;
@@ -232,6 +251,8 @@ export function Warehouses({ me }: { me: Me }) {
       unitId: string;
       erpSerial: string;
       sourceProductName: string;
+      brandName?: string | null;
+      originCountry?: string;
       sourceChannel: string | null;
       customerShippedBarcode: string;
       warehouseName: string | null;
@@ -252,6 +273,111 @@ export function Warehouses({ me }: { me: Me }) {
   const putawayQ = useQuery({
     queryKey: ['qc-putaway'],
     queryFn: () => api<PutawayUnit[]>('/qc/putaway/queue'),
+  });
+
+  const e4UnitsQ = useQuery({
+    queryKey: ['qc-e4-units'],
+    enabled: canSalvageOrDeficiency,
+    queryFn: () =>
+      api<
+        Array<{
+          id: string;
+          erpSerial: string;
+          status: string;
+          qcGrade: string | null;
+          qcNotes: string | null;
+          updatedAt: string;
+          productId: string;
+          productName: string;
+          variantSku: string;
+          location: { id: string; code: string; warehouseName: string; warehouseCode: string | null } | null;
+          schemaParts: Array<{ id: string; partCode: string; partName: string; partType: string; isSalvageable: boolean }>;
+          alreadySalvagedPartIds: string[];
+          remainingSalvageableCount: number;
+        }>
+      >('/qc/e4-units'),
+  });
+
+  const sparePartsQ = useQuery({
+    queryKey: ['qc-spare-parts'],
+    enabled: canSalvageOrDeficiency,
+    queryFn: () =>
+      api<{
+        stocks: Array<{
+          id: string;
+          schemaPartId: string;
+          warehouseLocation: string;
+          quantityAvailable: number;
+          schemaPart: {
+            partCode: string;
+            partName: string;
+            schema: { product: { name: string } };
+          };
+        }>;
+        deficiencies: Array<{
+          id: string;
+          unitId: string;
+          unitErpSerial: string;
+          unitStatus: string | null;
+          unitGrade: string | null;
+          unitLocationLabel: string | null;
+          missingSchemaPartId: string;
+          note: string | null;
+          createdAt: string;
+          totalAvailableStock: number;
+          missingPart: { partCode: string; partName: string };
+        }>;
+      }>('/qc/spare-parts'),
+  });
+
+  const salvageMut = useMutation({
+    mutationFn: (payload: { unitId: string; schemaPartIds: string[]; warehouseLocation: string }) =>
+      api<{ salvagedCount: number; matchedDeficiencies: Array<{ id: string; unitId: string }> }>('/qc/salvage', {
+        method: 'POST',
+        body: JSON.stringify({ ...payload, grade: 'E4' }),
+      }),
+    onSuccess: (res, vars) => {
+      playTone('ok');
+      setError('');
+      setSalvageSelectedByUnit((prev) => ({ ...prev, [vars.unitId]: [] }));
+      const matchMsg =
+        res.matchedDeficiencies.length > 0
+          ? ` — Eksik parça bekleyen ${res.matchedDeficiencies.length} ürünle eşleşti! Aşağıdan KK'ya gönderebilirsiniz.`
+          : '';
+      setSuccess(`${res.salvagedCount} parça E4 üründen ayrılıp ${vars.warehouseLocation || 'SARF-GENEL'} rafına eklendi.${matchMsg}`);
+      void qc.invalidateQueries({ queryKey: ['qc-e4-units'] });
+      void qc.invalidateQueries({ queryKey: ['qc-spare-parts'] });
+    },
+    onError: (e: Error) => {
+      playTone('error');
+      setError(e.message);
+    },
+  });
+
+  const fulfillDeficiencyMut = useMutation({
+    mutationFn: (payload: { deficiencyId: string; externalPartArrived?: boolean }) =>
+      api<{ id: string; sentToQc: boolean }>(`/qc/deficiencies/${payload.deficiencyId}/fulfill`, {
+        method: 'POST',
+        body: JSON.stringify({
+          sendToQc: true,
+          externalPartArrived: Boolean(payload.externalPartArrived),
+        }),
+      }),
+    onSuccess: (res) => {
+      playTone('ok');
+      setError('');
+      setSuccess(
+        res.sentToQc
+          ? "Eksik parça tamamlandı ve ürün parçayla birlikte Kalite Kontrol (KK) kuyruğuna gönderildi."
+          : 'Eksik parça tamamlandı.',
+      );
+      void qc.invalidateQueries({ queryKey: ['qc-spare-parts'] });
+      void qc.invalidateQueries({ queryKey: ['qc-warehouses'] });
+    },
+    onError: (e: Error) => {
+      playTone('error');
+      setError(e.message);
+    },
   });
 
   const unitsQ = useQuery({
@@ -760,6 +886,124 @@ export function Warehouses({ me }: { me: Me }) {
     }
   };
 
+  const executeSingleDispatch = async (item: { code: string; erpSerial?: string; qty: number }) => {
+    const res = await api<NonNullable<typeof dispatchResult>>('/catalog/identity/dispatch', {
+      method: 'POST',
+      body: JSON.stringify({
+        code: item.code,
+        salesChannel: dispatchForm.salesChannel,
+        warehouseCategory: dispatchForm.warehouseCategory || undefined,
+        qcGrade: dispatchForm.qcGrade || undefined,
+        qty: item.erpSerial ? 1 : item.qty || 1,
+        erpSerial: item.erpSerial || undefined,
+        mode: dispatchForm.mode,
+        orderRef: dispatchForm.orderRef.trim() || undefined,
+        note: dispatchForm.note.trim() || undefined,
+      }),
+    });
+    setDispatchResult(res);
+    return res;
+  };
+
+  const handleBarcodeScanSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const clean = scannerInput.trim();
+    if (!clean) return;
+    setError('');
+    setSuccess('');
+
+    const isErpSerial = /^\d{10}$/.test(clean);
+    const item = isErpSerial
+      ? {
+          id: `${clean}-${Date.now()}`,
+          code: dispatchForm.code.trim() || clean,
+          erpSerial: clean,
+          qty: 1,
+        }
+      : {
+          id: `${clean}-${Date.now()}`,
+          code: clean,
+          qty: Math.max(1, Number(dispatchForm.qty) || 1),
+        };
+
+    if (!isErpSerial) {
+      setDispatchForm((prev) => ({ ...prev, code: clean }));
+    }
+
+    if (scanAutoDispatch) {
+      setDispatchBusy(true);
+      try {
+        const res = await executeSingleDispatch(item);
+        playTone('ok');
+        qc.invalidateQueries({ queryKey: ['qc-warehouses'] });
+        qc.invalidateQueries({ queryKey: ['warehouse-units'] });
+        qc.invalidateQueries({ queryKey: ['equivalence-groups'] });
+        qc.invalidateQueries({ queryKey: ['products'] });
+        setSuccess(
+          `✓ ${res.dispatchedUnits.length} cihaz (${res.mode === 'SELL' ? 'Satış Çıkışı' : 'Rezervasyon'}) anında işlendi.`,
+        );
+      } catch (err) {
+        playTone('error');
+        setError((err as Error).message);
+      } finally {
+        setDispatchBusy(false);
+        setScannerInput('');
+        scannerInputRef.current?.focus();
+      }
+      return;
+    }
+
+    if (isErpSerial && scanQueue.some((q) => q.erpSerial === clean)) {
+      playTone('error');
+      setError(`Bu ERP Seri Numarası (${clean}) zaten çıkış kuyruğunda.`);
+      setScannerInput('');
+      scannerInputRef.current?.focus();
+      return;
+    }
+
+    setScanQueue((prev) => [...prev, item]);
+    playTone('ok');
+    setScannerInput('');
+    scannerInputRef.current?.focus();
+  };
+
+  const handleDispatchQueue = async () => {
+    if (scanQueue.length === 0) return;
+    setDispatchBusy(true);
+    setError('');
+    setSuccess('');
+    let totalDispatched = 0;
+    const failed: Array<{ item: (typeof scanQueue)[number]; reason: string }> = [];
+
+    for (const item of scanQueue) {
+      try {
+        const res = await executeSingleDispatch(item);
+        totalDispatched += res.dispatchedUnits.length;
+      } catch (err) {
+        failed.push({ item, reason: (err as Error).message });
+      }
+    }
+
+    qc.invalidateQueries({ queryKey: ['qc-warehouses'] });
+    qc.invalidateQueries({ queryKey: ['warehouse-units'] });
+    qc.invalidateQueries({ queryKey: ['equivalence-groups'] });
+    qc.invalidateQueries({ queryKey: ['equivalence-detail'] });
+    qc.invalidateQueries({ queryKey: ['products'] });
+
+    setScanQueue(failed.map((f) => f.item));
+    if (failed.length > 0) {
+      playTone('error');
+      setError(`${failed.length} kalem çıkış yapılamadı: ${failed.map((f) => `${f.item.erpSerial || f.item.code} (${f.reason})`).join('; ')}`);
+    } else {
+      playTone('ok');
+    }
+    if (totalDispatched > 0) {
+      setSuccess(`✓ Toplu çıkış tamamlandı: ${totalDispatched} cihaz (${dispatchForm.mode === 'SELL' ? 'Satış Çıkışı' : 'Rezervasyon'}) işlendi.`);
+    }
+    setDispatchBusy(false);
+    scannerInputRef.current?.focus();
+  };
+
   const addPutawayBySerial = (e: FormEvent) => {
     e.preventDefault();
     const clean = putawaySerial.trim();
@@ -946,25 +1190,409 @@ export function Warehouses({ me }: { me: Me }) {
         <button
           type="button"
           className={`tab-btn ${mainTab === 'warehouses' ? 'active' : ''}`}
-          onClick={() => setMainTab('warehouses')}
+          onClick={() => {
+            setMainTab('warehouses');
+            setSearchParams({});
+          }}
         >
           🏢 Depolar, Raflar &amp; Seri Rafa Yerleştirme
         </button>
+        {canSalvageOrDeficiency && (
+          <button
+            type="button"
+            className={`tab-btn ${mainTab === 'salvage' ? 'active' : ''}`}
+            onClick={() => {
+              setMainTab('salvage');
+              setSearchParams({ tab: 'salvage' });
+            }}
+          >
+            🧩 E4 Ayırma &amp; Eksik Parçalılar ({(e4UnitsQ.data?.filter((u) => u.remainingSalvageableCount > 0).length ?? 0)} E4 /{' '}
+            {sparePartsQ.data?.deficiencies.length ?? 0} Eksik)
+          </button>
+        )}
         <button
           type="button"
           className={`tab-btn ${mainTab === 'dispatch' ? 'active' : ''}`}
-          onClick={() => setMainTab('dispatch')}
+          onClick={() => {
+            setMainTab('dispatch');
+            setSearchParams({});
+          }}
         >
-          📦 Satış / Kanal Çıkışı (Alternatif Kod)
+          Satış / Kanal Çıkışı (Alternatif Kod)
         </button>
       </div>
 
+      {mainTab === 'salvage' && canSalvageOrDeficiency && (
+        <div style={{ display: 'grid', gap: 16 }}>
+          {/* 1) Eksik Parçalı Ürünler (Parça Gelince / Çıkınca KK'ya Gönder) */}
+          <div className="card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+              <div>
+                <h2 style={{ margin: 0 }}>⚠️ Eksik Parçalı Ürünler</h2>
+                <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
+                  Eksik parçası dışarıdan geldiğinde veya başka bir E4 üründen ayrılıp sarf stoğuna eklendiğinde, ürünü parçayla birlikte Kalite Kontrol (KK) birimine gönderin.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => void sparePartsQ.refetch()}
+                disabled={sparePartsQ.isFetching}
+              >
+                🔄 Yenile
+              </button>
+            </div>
+            {(sparePartsQ.data?.deficiencies.length ?? 0) === 0 ? (
+              <div className="muted" style={{ padding: '16px 0' }}>
+                Şu anda eksik parça bekleyen ürün bulunmuyor.
+              </div>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>ERP Seri</th>
+                      <th>Eksik Parça</th>
+                      <th>Durum / Raf</th>
+                      <th>Sarf Stoğu</th>
+                      <th>Not</th>
+                      <th style={{ textAlign: 'right' }}>İşlem</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(sparePartsQ.data?.deficiencies ?? []).map((d) => {
+                      const hasStock = d.totalAvailableStock > 0;
+                      return (
+                        <tr key={d.id}>
+                          <td>
+                            <strong className="mono">{d.unitErpSerial}</strong>
+                            {d.unitGrade && <span className="badge neutral" style={{ marginLeft: 6 }}>{d.unitGrade}</span>}
+                          </td>
+                          <td>
+                            <strong>{d.missingPart.partCode}</strong> — {d.missingPart.partName}
+                          </td>
+                          <td className="muted">
+                            {d.unitStatus ? UNIT_STATUS_TR[d.unitStatus] ?? d.unitStatus : '—'}
+                            {d.unitLocationLabel ? ` · ${d.unitLocationLabel}` : ''}
+                          </td>
+                          <td>
+                            {hasStock ? (
+                              <span className="badge ACTIVE">{d.totalAvailableStock} adet hazır</span>
+                            ) : (
+                              <span className="badge" style={{ background: '#fef3c7', color: '#92400e' }}>
+                                Stokta Yok (0 adet)
+                              </span>
+                            )}
+                          </td>
+                          <td className="muted" style={{ fontSize: 12.5 }}>{d.note || '—'}</td>
+                          <td style={{ textAlign: 'right' }}>
+                            <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                              {hasStock ? (
+                                <button
+                                  type="button"
+                                  className="btn-primary"
+                                  disabled={fulfillDeficiencyMut.isPending}
+                                  onClick={() => fulfillDeficiencyMut.mutate({ deficiencyId: d.id })}
+                                >
+                                  📤 Parçayla Birlikte KK&apos;ya Gönder
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn-secondary"
+                                  disabled={fulfillDeficiencyMut.isPending}
+                                  onClick={async () => {
+                                    const ok = await confirm({
+                                      title: 'Dışarıdan Gelen Parçayla KK Sevki',
+                                      message: `${d.unitErpSerial} seri numaralı ürün için eksik parça (${d.missingPart.partCode} - ${d.missingPart.partName}) depoya ulaştı mı? Parçayı ürünle birleştirip Kalite Kontrole göndermek istiyor musunuz?`,
+                                      confirmLabel: "KK'ya Gönder",
+                                      cancelLabel: 'İptal',
+                                    });
+                                    if (ok) {
+                                      fulfillDeficiencyMut.mutate({ deficiencyId: d.id, externalPartArrived: true });
+                                    }
+                                  }}
+                                >
+                                  📦 Parça Geldi → KK&apos;ya Gönder
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* 2) E4 Hurda Ürünlerden Parça Ayırma */}
+          <div className="card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+              <div>
+                <h2 style={{ margin: 0 }}>🧩 E4 Ürünleri Parçalarına Ayır &amp; Rafa Ekle</h2>
+                <p className="muted" style={{ margin: '4px 0 0', fontSize: 13 }}>
+                  Kalite Kontrol tarafından <strong>E4</strong> derecesi verilen ürünleri parçalarına ayırıp seçtiğiniz sarf malzeme rafına ekleyin.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => void e4UnitsQ.refetch()}
+                disabled={e4UnitsQ.isFetching}
+              >
+                🔄 Yenile
+              </button>
+            </div>
+            {(e4UnitsQ.data?.length ?? 0) === 0 ? (
+              <div className="muted" style={{ padding: '16px 0' }}>
+                E4 kalite derecesinde bekleyen ürün bulunmuyor.
+              </div>
+            ) : (
+              <div style={{ display: 'grid', gap: 12 }}>
+                {(e4UnitsQ.data ?? []).map((u) => {
+                  const selectedIds = salvageSelectedByUnit[u.id] ?? [];
+                  const availableParts = u.schemaParts.filter((p) => !u.alreadySalvagedPartIds.includes(p.id));
+                  const allLocations = (q.data ?? []).flatMap((w) =>
+                    w.locations.map((l) => ({
+                      label: `${w.code ?? w.name} / ${l.code}`,
+                      code: `${w.code ?? w.name}-${l.code}`,
+                    })),
+                  );
+                  const chosenLoc = salvageLocByUnit[u.id] ?? 'SARF-GENEL';
+                  return (
+                    <div
+                      key={u.id}
+                      style={{
+                        border: '1px solid var(--border)',
+                        borderRadius: 10,
+                        padding: 14,
+                        background: 'var(--surface-subtle)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+                        <div>
+                          <strong className="mono">{u.erpSerial}</strong> — <strong>{u.productName}</strong>{' '}
+                          <span className="muted mono" style={{ fontSize: 12 }}>({u.variantSku})</span>
+                          <span className="badge" style={{ marginLeft: 8, background: '#fee2e2', color: '#991b1b' }}>
+                            Derece: E4
+                          </span>
+                          {u.location && (
+                            <span className="badge neutral" style={{ marginLeft: 6 }}>
+                              Raf: {u.location.warehouseCode ?? u.location.warehouseName} / {u.location.code}
+                            </span>
+                          )}
+                        </div>
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          Ayrılabilir Kalan Parça: <strong>{availableParts.length}</strong> / {u.schemaParts.length}
+                        </span>
+                      </div>
+
+                      {u.qcNotes && (
+                        <div className="muted" style={{ fontSize: 12.5, marginBottom: 8 }}>
+                          KK Notu: {u.qcNotes}
+                        </div>
+                      )}
+
+                      {u.schemaParts.length === 0 ? (
+                        <div className="muted" style={{ fontSize: 12.5 }}>
+                          Bu ürünün şemasında ayrılabilir sarf parça tanımlı değil.
+                        </div>
+                      ) : availableParts.length === 0 ? (
+                        <div style={{ fontSize: 12.5, color: '#15803d', fontWeight: 600 }}>
+                          ✓ Bu E4 ürününün tüm ayrılabilir parçaları sarf stoğuna eklendi.
+                        </div>
+                      ) : (
+                        <>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
+                            {u.schemaParts.map((p) => {
+                              const already = u.alreadySalvagedPartIds.includes(p.id);
+                              const checked = selectedIds.includes(p.id);
+                              return (
+                                <label
+                                  key={p.id}
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    padding: '5px 10px',
+                                    borderRadius: 6,
+                                    border: `1px solid ${already ? '#cbd5e1' : checked ? '#2563eb' : '#d1d5db'}`,
+                                    background: already ? '#f1f5f9' : checked ? '#eff6ff' : '#fff',
+                                    opacity: already ? 0.65 : 1,
+                                    cursor: already ? 'not-allowed' : 'pointer',
+                                    fontSize: 12.5,
+                                  }}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    disabled={already}
+                                    checked={already || checked}
+                                    onChange={() => {
+                                      setSalvageSelectedByUnit((prev) => {
+                                        const cur = prev[u.id] ?? [];
+                                        return {
+                                          ...prev,
+                                          [u.id]: cur.includes(p.id) ? cur.filter((x) => x !== p.id) : [...cur, p.id],
+                                        };
+                                      });
+                                    }}
+                                  />
+                                  <span>
+                                    <strong>{p.partCode}</strong> {p.partName} {already ? '(Eklendi)' : ''}
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                            <label style={{ fontSize: 12.5, fontWeight: 600 }}>Hedef Raf:</label>
+                            <select
+                              value={allLocations.some((l) => l.code === chosenLoc) ? chosenLoc : '__CUSTOM__'}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                if (v !== '__CUSTOM__') {
+                                  setSalvageLocByUnit((prev) => ({ ...prev, [u.id]: v }));
+                                }
+                              }}
+                              style={{ minWidth: 180 }}
+                            >
+                              <option value="SARF-GENEL">SARF-GENEL (Varsayılan)</option>
+                              {allLocations.map((l) => (
+                                <option key={l.code} value={l.code}>
+                                  {l.label}
+                                </option>
+                              ))}
+                              {!allLocations.some((l) => l.code === chosenLoc) && chosenLoc !== 'SARF-GENEL' && (
+                                <option value="__CUSTOM__">Özel Raf ({chosenLoc})</option>
+                              )}
+                            </select>
+                            <input
+                              type="text"
+                              value={chosenLoc}
+                              onChange={(e) => setSalvageLocByUnit((prev) => ({ ...prev, [u.id]: e.target.value }))}
+                              placeholder="Örn: SARF-RAF-A1"
+                              style={{ width: 160 }}
+                            />
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() =>
+                                setSalvageSelectedByUnit((prev) => ({
+                                  ...prev,
+                                  [u.id]: availableParts.map((p) => p.id),
+                                }))
+                              }
+                            >
+                              Tümünü Seç
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-primary"
+                              disabled={selectedIds.length === 0 || salvageMut.isPending}
+                              onClick={() =>
+                                salvageMut.mutate({
+                                  unitId: u.id,
+                                  schemaPartIds: selectedIds,
+                                  warehouseLocation: chosenLoc || 'SARF-GENEL',
+                                })
+                              }
+                            >
+                              🧩 Seçilenleri Ayır &amp; Rafa Ekle ({selectedIds.length})
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* 3) Sarf Malzeme Stok Özeti */}
+          <div className="card">
+            <h2 style={{ marginTop: 0 }}>📦 Raflardaki Sarf Malzeme Stoğu</h2>
+            {(sparePartsQ.data?.stocks.length ?? 0) === 0 ? (
+              <div className="muted">Henüz sarf stoğu kaydı yok.</div>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Ürün</th>
+                      <th>Parça</th>
+                      <th>Depo / Raf</th>
+                      <th>Müsait Adet</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(sparePartsQ.data?.stocks ?? []).map((st) => (
+                      <tr key={st.id}>
+                        <td>{st.schemaPart.schema.product.name}</td>
+                        <td>
+                          <strong>{st.schemaPart.partCode}</strong> — {st.schemaPart.partName}
+                        </td>
+                        <td className="mono">{st.warehouseLocation}</td>
+                        <td>
+                          <span className={`badge ${st.quantityAvailable > 0 ? 'ACTIVE' : 'neutral'}`}>
+                            {st.quantityAvailable} adet
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {mainTab === 'dispatch' && (
         <div className="card">
-          <h2 style={{ marginTop: 0 }}>📦 Alternatif Kod &amp; Çapraz Kanal Satış / Çıkış İstasyonu</h2>
-          <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>
-            Örn: <code>TCH-ALT-001</code> ile <strong>Hepsiburada</strong> siparişi çıkarken depo/raf kategorisine göre (<code>Sağlam</code> / <code>Outlet</code> / <code>Kutu Hasarlı</code> — V/K soneki yok!) fiziksel cihaz tahsis edilir. Pazaryerine <strong>HB Listeleme Kodu</strong>, müşteriye ise giden fiziksel cihazın gerçek <strong>Orijinal EAN Barkodu</strong> ve <strong>ERP Seri No</strong> yazılır.
+          <h2 style={{ marginTop: 0 }}>Alternatif Kod ve Çapraz Kanal Satış / Çıkış İstasyonu</h2>
+          <p className="muted" style={{ fontSize: 13, marginTop: 6, marginBottom: 14 }}>
+            Kanal ve depo kategorisine göre fiziksel cihaz tahsisi yapar. Barkod okuyucu ile 10 haneli ERP seri, EAN veya <code>TCH-ALT</code> okutarak seri çıkış yapabilirsiniz.
           </p>
+
+          <form
+            onSubmit={handleBarcodeScanSubmit}
+            style={{
+              display: 'flex',
+              gap: 10,
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              padding: '10px 12px',
+              marginBottom: 14,
+              borderRadius: 8,
+              border: '1.5px solid var(--accent)',
+              background: 'var(--accent-soft)',
+            }}
+          >
+            <strong style={{ fontSize: 13 }}>Barkod Okuyucu</strong>
+            <input
+              ref={scannerInputRef}
+              autoFocus
+              aria-label="Barkod okuyucu girişi"
+              value={scannerInput}
+              onChange={(e) => setScannerInput(e.target.value)}
+              placeholder="10 haneli ERP Seri, EAN veya TCH-ALT okutun (Enter)…"
+              style={{ flex: 1, minWidth: 260, background: '#fff' }}
+            />
+            <label className="check-inline" style={{ fontSize: 12.5, margin: 0 }}>
+              <input
+                type="checkbox"
+                checked={scanAutoDispatch}
+                onChange={(e) => setScanAutoDispatch(e.target.checked)}
+              />
+              <span>Okutunca Anında Çıkış Yap</span>
+            </label>
+            <button type="submit" className="sm primary" disabled={dispatchBusy || !scannerInput.trim()}>
+              {scanAutoDispatch ? 'Anında Çık' : '+ Kuyruğa Ekle'}
+            </button>
+          </form>
 
           <form onSubmit={handleDispatch} className="row" style={{ alignItems: 'flex-end' }}>
             <div className="field">
@@ -982,7 +1610,7 @@ export function Warehouses({ me }: { me: Me }) {
                 value={dispatchForm.salesChannel}
                 onChange={(e) => setDispatchForm({ ...dispatchForm, salesChannel: e.target.value })}
               >
-                {Object.entries(SUPPLIER_CHANNEL_TR).map(([k, v]) => (
+                {Object.entries(SALES_CHANNEL_TR).map(([k, v]) => (
                   <option key={k} value={k}>
                     {v}
                   </option>
@@ -999,6 +1627,7 @@ export function Warehouses({ me }: { me: Me }) {
                 <option value="SELLABLE">Sağlam Ürün Deposu (Normal)</option>
                 <option value="OUTLET">Outlet Deposu</option>
                 <option value="DAMAGED_BOX">Kutu Hasarlı Deposu</option>
+                <option value="PHYSICAL_STORE">Fiziksel Mağaza Deposu</option>
               </select>
             </div>
             <div className="field">
@@ -1023,7 +1652,7 @@ export function Warehouses({ me }: { me: Me }) {
                 placeholder="Opsiyonel: 1000000042"
               />
             </div>
-            <div className="field" style={{ maxWidth: 90 }}>
+            <div className="field" style={{ maxWidth: 140 }}>
               <label>Adet</label>
               <input
                 type="number"
@@ -1058,6 +1687,61 @@ export function Warehouses({ me }: { me: Me }) {
             </div>
           </form>
 
+          {scanQueue.length > 0 && (
+            <div
+              style={{
+                marginTop: 14,
+                padding: 12,
+                borderRadius: 8,
+                border: '1px solid var(--border-strong)',
+                background: 'var(--surface-subtle)',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+                <strong>Okutulan Çıkış Kuyruğu ({scanQueue.length} kalem)</strong>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" className="sm" disabled={dispatchBusy} onClick={() => setScanQueue([])}>
+                    Temizle
+                  </button>
+                  <button type="button" className="sm primary" disabled={dispatchBusy} onClick={() => void handleDispatchQueue()}>
+                    {dispatchBusy ? 'İşleniyor…' : `Tüm Kuyruğu Onayla (${scanQueue.length})`}
+                  </button>
+                </div>
+              </div>
+              <table>
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Kod / Barkod</th>
+                    <th>ERP Seri No</th>
+                    <th>Adet</th>
+                    <th style={{ textAlign: 'right' }}>İşlem</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {scanQueue.map((item, idx) => (
+                    <tr key={item.id}>
+                      <td>{idx + 1}</td>
+                      <td><code>{item.code}</code></td>
+                      <td>{item.erpSerial ? <span className="code-pill">{item.erpSerial}</span> : 'FIFO / Strateji'}</td>
+                      <td>{item.qty}</td>
+                      <td style={{ textAlign: 'right' }}>
+                        <button
+                          type="button"
+                          className="sm danger"
+                          disabled={dispatchBusy}
+                          onClick={() => setScanQueue((prev) => prev.filter((q) => q.id !== item.id))}
+                        >
+                          Kaldır
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
           {dispatchResult && (
             <div
               style={{
@@ -1076,8 +1760,37 @@ export function Warehouses({ me }: { me: Me }) {
                   )}{' '}
                   <span>{dispatchResult.canonicalName}</span>
                 </div>
-                <div className="badge neutral">
-                  Kalan Satılabilir Grup Stoğu: {dispatchResult.remainingGroupSellable} (Grup Kalıcı Aktif)
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <div className="badge neutral">
+                    Kalan Satılabilir Grup Stoğu: {dispatchResult.remainingGroupSellable} (Grup Kalıcı Aktif)
+                  </div>
+                  <button
+                    type="button"
+                    className="sm primary"
+                    onClick={() => {
+                      const isPhysicalStore =
+                        dispatchForm.salesChannel === 'PHYSICAL_STORE' ||
+                        dispatchResult.channelListing.channelLabel === 'Fiziksel Mağaza';
+                      setPrintLabels(
+                        dispatchResult.dispatchedUnits.map((du) => ({
+                          unitId: du.unitId,
+                          erpSerial: du.erpSerial,
+                          barcodeCode: du.customerShippedBarcode,
+                          productName: du.sourceProductName,
+                          brandName: du.brandName ?? undefined,
+                          grade: du.qcGrade ?? undefined,
+                          ...(isPhysicalStore
+                            ? {
+                                originCountry: du.originCountry?.trim() || 'Çin',
+                                channelLabel: dispatchResult.channelListing.channelLabel,
+                              }
+                            : {}),
+                        })),
+                      );
+                    }}
+                  >
+                    Mağaza / Sevkiyat Etiketi Yazdır ({dispatchResult.dispatchedUnits.length})
+                  </button>
                 </div>
               </div>
 
@@ -1115,7 +1828,7 @@ export function Warehouses({ me }: { me: Me }) {
                     <tr key={du.unitId}>
                       <td><span className="code-pill">{du.erpSerial}</span></td>
                       <td>
-                        {du.sourceChannel ? SUPPLIER_CHANNEL_TR[du.sourceChannel] ?? du.sourceChannel : '—'}
+                        {du.sourceChannel ? SALES_CHANNEL_TR[du.sourceChannel] ?? du.sourceChannel : '—'}
                         <div className="muted" style={{ fontSize: 11.5 }}>{du.sourceProductName}</div>
                       </td>
                       <td>
@@ -1509,7 +2222,7 @@ export function Warehouses({ me }: { me: Me }) {
                           }}
                         >
                           <div>
-                            <h3 style={{ margin: 0, fontSize: 15.5, display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
                               <span>
                                 {lockedOverflowCount > 0
                                   ? `🚨 Rafa Sığmayan / Fazla Ürünleri (${lockedOverflowCount} Adet) Başka Rafa Aktarma & Son Okutulanlar`

@@ -307,13 +307,16 @@ export class QcController {
     return this.svc.suggestCompatibleParts(partId);
   }
 
-  @RequirePermissions('qc.read')
   @Get('spare-parts')
-  listSparePartsAndDeficiencies() {
-    return this.svc.listSparePartsAndDeficiencies();
+  listSparePartsAndDeficiencies(@CurrentUser() user: AuthUser) {
+    return this.svc.listSparePartsAndDeficiencies(user);
   }
 
-  @RequirePermissions('qc.read')
+  @Get('e4-units')
+  listE4UnitsForDisassembly(@CurrentUser() user: AuthUser) {
+    return this.svc.listE4UnitsForDisassembly(user);
+  }
+
   @Post('salvage')
   salvagePartsFromUnit(
     @CurrentUser() user: AuthUser,
@@ -331,14 +334,14 @@ export class QcController {
     return this.svc.reportPartDeficiency(body);
   }
 
-  @RequirePermissions('qc.read')
   @Post('deficiencies/:id/fulfill')
   fulfillPartDeficiency(
     @CurrentUser() user: AuthUser,
     @AuditCtx() ctx: AuditContext,
     @Param('id', ParseUUIDPipe) id: string,
+    @Body() body?: { sendToQc?: boolean; externalPartArrived?: boolean; note?: string },
   ) {
-    return this.svc.fulfillPartDeficiency(user, ctx, id);
+    return this.svc.fulfillPartDeficiency(user, ctx, id, body);
   }
 
   @RequirePermissions('qc.read')

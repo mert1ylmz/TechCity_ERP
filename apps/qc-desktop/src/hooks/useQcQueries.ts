@@ -4,6 +4,8 @@ import { api } from '../api';
 import type {
   CheckpointTemplate,
   QcBenchmark,
+  QcConsumableItem,
+  QcMaterialRequestRow,
   QueueUnit,
   ReleaseRow,
   ReturnRow,
@@ -19,6 +21,8 @@ export const QC_QUERY_KEYS = {
   whStaff: ['qc-wh-staff'] as const,
   benchmark: ['qc-benchmark'] as const,
   checkpoints: ['qc-checkpoints'] as const,
+  requests: ['qc-requests'] as const,
+  consumables: ['qc-consumables'] as const,
 };
 
 export function useQcTransfers(enabled: boolean) {
@@ -84,11 +88,37 @@ export function useQcCheckpoints(enabled: boolean) {
   });
 }
 
+export function useQcMyRequests(enabled: boolean) {
+  return useQuery<QcMaterialRequestRow[]>({
+    queryKey: QC_QUERY_KEYS.requests,
+    queryFn: async () => {
+      const res = await api<QcMaterialRequestRow[] | { items?: QcMaterialRequestRow[] }>('/qc/requests?scope=me');
+      if (Array.isArray(res)) return res;
+      return Array.isArray(res?.items) ? res.items : [];
+    },
+    enabled,
+    refetchInterval: 30_000,
+  });
+}
+
+export function useQcConsumables(enabled: boolean) {
+  return useQuery<QcConsumableItem[]>({
+    queryKey: QC_QUERY_KEYS.consumables,
+    queryFn: async () => {
+      const res = await api<QcConsumableItem[] | { items?: QcConsumableItem[] }>('/qc/consumables');
+      if (Array.isArray(res)) return res;
+      return Array.isArray(res?.items) ? res.items : [];
+    },
+    enabled,
+    staleTime: 60_000,
+  });
+}
+
 export function useInvalidateQcWorkflow() {
   const qc = useQueryClient();
 
   return useCallback(
-    async (scope: 'all' | 'handover' | 'inspect' | 'release' | 'eod_return' = 'all') => {
+    async (scope: 'all' | 'handover' | 'inspect' | 'release' | 'eod_return' | 'requests' = 'all') => {
       const targets: Array<readonly string[]> = [];
       if (scope === 'all' || scope === 'handover') {
         targets.push(QC_QUERY_KEYS.transfers, QC_QUERY_KEYS.queue);
@@ -101,6 +131,9 @@ export function useInvalidateQcWorkflow() {
       }
       if (scope === 'all' || scope === 'eod_return') {
         targets.push(QC_QUERY_KEYS.queue, QC_QUERY_KEYS.returns);
+      }
+      if (scope === 'all' || scope === 'requests') {
+        targets.push(QC_QUERY_KEYS.requests, QC_QUERY_KEYS.consumables);
       }
 
       const unique = Array.from(new Set(targets));

@@ -123,6 +123,72 @@ export class QcService {
     @Optional() private readonly marketplaceStock?: MarketplaceStockService,
   ) {}
 
+  private async appendInspectionDurationCsv(row: {
+    erpSerial: string;
+    productName: string;
+    brandName: string;
+    categoryName: string;
+    inspectorName: string;
+    startedAt: Date;
+    completedAt: Date;
+    durationSeconds: number;
+    grade: string;
+  }) {
+    try {
+      const fsMod = await import('fs');
+      const pathMod = await import('path');
+      const reportsDir = pathMod.join(process.cwd(), 'uploads', 'reports');
+      fsMod.mkdirSync(reportsDir, { recursive: true });
+      const filePath = pathMod.join(reportsDir, 'qc-inspection-durations.csv');
+      const needsHeader = !fsMod.existsSync(filePath);
+
+      const csvCell = (val: string | number) => {
+        const s = String(val ?? '').replace(/"/g, '""');
+        return `"${s}"`;
+      };
+      const mins = Math.floor(row.durationSeconds / 60);
+      const secs = row.durationSeconds % 60;
+      const durationFormatted = `${mins}:${String(secs).padStart(2, '0')}`;
+
+      const line = [
+        csvCell(row.erpSerial),
+        csvCell(row.productName),
+        csvCell(row.brandName),
+        csvCell(row.categoryName),
+        csvCell(row.inspectorName),
+        csvCell(row.startedAt.toISOString()),
+        csvCell(row.completedAt.toISOString()),
+        csvCell(row.durationSeconds),
+        csvCell(durationFormatted),
+        csvCell(row.grade),
+      ].join(',');
+
+      if (needsHeader) {
+        const header = [
+          'ERP Seri No',
+          'Ürün Adı',
+          'Ürün Markası',
+          'Kategori',
+          'Yenileyen Kişi',
+          'Yenileme Başlangıç Zamanı',
+          'Yenileme Bitiş Zamanı',
+          'Yenileme Süresi (sn)',
+          'Yenileme Süresi (dk:sn)',
+          'Kalite Derecesi',
+        ]
+          .map(csvCell)
+          .join(',');
+        fsMod.writeFileSync(filePath, `\uFEFF${header}\n${line}\n`, 'utf8');
+      } else {
+        fsMod.appendFileSync(filePath, `${line}\n`, 'utf8');
+      }
+    } catch (err) {
+      this.logger.warn(
+        `QC muayene süresi CSV dosyasına yazılamadı: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   private async notifyMarketplaceStockSync(variantIds: string[], ctx: AuditContext) {
     if (!this.marketplaceStock || variantIds.length === 0) return;
     const uniqueVariantIds = [...new Set(variantIds.filter(Boolean))];
@@ -509,7 +575,14 @@ export class QcService {
                 include: {
                   variant: {
                     include: {
-                      product: { select: { id: true, name: true, categoryId: true } },
+                      product: {
+                  select: {
+                    id: true,
+                    name: true,
+                    categoryId: true,
+                    brand: { select: { name: true } },
+                  },
+                },
                       barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
                     },
                   },
@@ -1105,7 +1178,14 @@ export class QcService {
           include: {
             variant: {
               include: {
-                product: { select: { id: true, name: true, categoryId: true } },
+                product: {
+                  select: {
+                    id: true,
+                    name: true,
+                    categoryId: true,
+                    brand: { select: { name: true } },
+                  },
+                },
                 barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
                 equivalenceGroup: { select: { altCode: true, status: true } },
               },
@@ -1283,6 +1363,18 @@ export class QcService {
         tx,
       );
 
+      await this.appendInspectionDurationCsv({
+        erpSerial: unit.erpSerial,
+        productName: unit.variant.product.name,
+        brandName: unit.variant.product.brand?.name ?? '',
+        categoryName: catPath.join(' > '),
+        inspectorName: inspectorName || user.fullName || user.email || '',
+        startedAt,
+        completedAt: now,
+        durationSeconds,
+        grade: dto.grade,
+      });
+
       // Dummy stok / öncelikli KK siparişi uzlaştırması
       const isSellableGrade = dto.grade === 'A' || dto.grade === 'B' || dto.grade === 'C' || dto.grade === 'D';
       if (unit.priorityOrderId) {
@@ -1419,7 +1511,14 @@ export class QcService {
           include: {
             variant: {
               include: {
-                product: { select: { id: true, name: true, categoryId: true } },
+                product: {
+                  select: {
+                    id: true,
+                    name: true,
+                    categoryId: true,
+                    brand: { select: { name: true } },
+                  },
+                },
                 barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
                 equivalenceGroup: { select: { altCode: true, status: true } },
               },
@@ -1828,7 +1927,14 @@ export class QcService {
                 include: {
                   variant: {
                     include: {
-                      product: { select: { id: true, name: true, categoryId: true } },
+                      product: {
+                  select: {
+                    id: true,
+                    name: true,
+                    categoryId: true,
+                    brand: { select: { name: true } },
+                  },
+                },
                       barcodes: { orderBy: { isPrimary: 'desc' }, take: 1 },
                     },
                   },
@@ -3635,7 +3741,14 @@ Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 boun
       .slice(0, 5);
   }
 
-  async listSparePartsAndDeficiencies() {
+  private hasAnyPermission(user: AuthUser, permissions: string[]) {
+    return user.permissions.includes('user.manage') || permissions.some((p) => user.permissions.includes(p));
+  }
+
+  async listSparePartsAndDeficiencies(user?: AuthUser) {
+    if (user && !this.hasAnyPermission(user, ['qc.read', 'qc.inspect', 'qc.manage', 'warehouse.manage', 'warehouse.handover'])) {
+      throw new ForbiddenException('Sarf malzeme ve eksik parça listesini görüntüleme yetkiniz yok');
+    }
     const [stocks, deficiencies, transactions] = await Promise.all([
       this.prisma.sparePartInventory.findMany({
         orderBy: [{ quantityAvailable: 'desc' }, { updatedAt: 'desc' }],
@@ -3717,9 +3830,18 @@ Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 boun
     ]);
     const unitIds = [...new Set(deficiencies.map((d) => d.unitId).filter(Boolean))];
     const units = unitIds.length
-      ? await this.prisma.unit.findMany({ where: { id: { in: unitIds } }, select: { id: true, erpSerial: true } })
+      ? await this.prisma.unit.findMany({
+          where: { id: { in: unitIds } },
+          select: {
+            id: true,
+            erpSerial: true,
+            status: true,
+            qcGrade: true,
+            location: { select: { code: true, warehouse: { select: { name: true, code: true } } } },
+          },
+        })
       : [];
-    const unitSerialMap = new Map(units.map((u) => [u.id, u.erpSerial]));
+    const unitMap = new Map(units.map((u) => [u.id, u]));
     const enrichedDeficiencies = deficiencies.map((d) => {
       const directStock = d.missingPart.stocks.reduce((s, x) => s + x.quantityAvailable, 0);
       const compatStock = d.missingPart.compatibilities.reduce(
@@ -3734,13 +3856,103 @@ Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 boun
           ),
         0,
       );
+      const u = unitMap.get(d.unitId);
       return {
         ...d,
-        unitErpSerial: unitSerialMap.get(d.unitId) ?? d.unitId.slice(0, 8),
+        unitErpSerial: u?.erpSerial ?? d.unitId.slice(0, 8),
+        unitStatus: u?.status ?? null,
+        unitGrade: u?.qcGrade ?? null,
+        unitLocationLabel: u?.location
+          ? `${u.location.warehouse.code ?? u.location.warehouse.name} / ${u.location.code}`
+          : null,
         totalAvailableStock: directStock + compatStock,
       };
     });
     return { stocks, deficiencies: enrichedDeficiencies, transactions };
+  }
+
+  async listE4UnitsForDisassembly(user: AuthUser) {
+    if (!this.hasAnyPermission(user, ['warehouse.manage', 'warehouse.handover'])) {
+      throw new ForbiddenException('E4 parçalarına ayırma listesini yalnızca depo personeli görüntüleyebilir');
+    }
+    const units = await this.prisma.unit.findMany({
+      where: {
+        qcGrade: 'E4',
+        status: { not: UnitStatus.CANCELLED },
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: 100,
+      include: {
+        location: { select: { id: true, code: true, warehouse: { select: { id: true, name: true, code: true } } } },
+        variant: {
+          include: {
+            product: {
+              include: {
+                schemas: {
+                  where: { isActive: true },
+                  orderBy: { version: 'desc' },
+                  take: 1,
+                  include: {
+                    parts: {
+                      orderBy: { sequenceOrder: 'asc' },
+                      select: {
+                        id: true,
+                        partCode: true,
+                        partName: true,
+                        partType: true,
+                        isSalvageable: true,
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    const unitIds = units.map((u) => u.id);
+    const salvageTxs = unitIds.length
+      ? await this.prisma.sparePartTransaction.findMany({
+          where: { sourceUnitId: { in: unitIds }, transactionType: 'SALVAGE_IN' },
+          select: { sourceUnitId: true, schemaPartId: true },
+        })
+      : [];
+    const salvagedMap = new Map<string, string[]>();
+    for (const tx of salvageTxs) {
+      if (!tx.sourceUnitId) continue;
+      const arr = salvagedMap.get(tx.sourceUnitId) ?? [];
+      arr.push(tx.schemaPartId);
+      salvagedMap.set(tx.sourceUnitId, arr);
+    }
+
+    return units.map((u) => {
+      const schema = u.variant.product.schemas[0] ?? null;
+      const alreadySalvagedPartIds = salvagedMap.get(u.id) ?? [];
+      const salvageableParts = (schema?.parts ?? []).filter((p) => p.isSalvageable);
+      return {
+        id: u.id,
+        erpSerial: u.erpSerial,
+        status: u.status,
+        qcGrade: u.qcGrade,
+        qcNotes: u.qcNotes,
+        updatedAt: u.updatedAt,
+        productId: u.variant.product.id,
+        productName: u.variant.product.name,
+        variantSku: u.variant.sku,
+        location: u.location
+          ? {
+              id: u.location.id,
+              code: u.location.code,
+              warehouseName: u.location.warehouse.name,
+              warehouseCode: u.location.warehouse.code,
+            }
+          : null,
+        schemaParts: salvageableParts,
+        alreadySalvagedPartIds,
+        remainingSalvageableCount: salvageableParts.filter((p) => !alreadySalvagedPartIds.includes(p.id)).length,
+      };
+    });
   }
 
   async salvagePartsFromUnit(
@@ -3748,6 +3960,11 @@ Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 boun
     ctx: AuditContext,
     dto: { unitId: string; schemaPartIds: string[]; warehouseLocation?: string; grade?: string },
   ) {
+    if (!this.hasAnyPermission(user, ['warehouse.manage', 'warehouse.handover'])) {
+      throw new ForbiddenException(
+        'Parçalarına ayırma ve sarf stoğuna ekleme işlemi yalnızca depo personeli tarafından yapılabilir. Kalite kontrol personeli yalnızca kalite derecesi (E4) belirleyebilir.',
+      );
+    }
     const partIds = [...new Set(dto.schemaPartIds ?? [])].filter(Boolean);
     if (partIds.length === 0) throw new BadRequestException('En az 1 parça seçilmelidir');
     const loc = dto.warehouseLocation?.trim() || 'SARF-GENEL';
@@ -3853,9 +4070,20 @@ Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 boun
     return { deficiency, availableInStock: Boolean(stock), stock };
   }
 
-  async fulfillPartDeficiency(user: AuthUser, ctx: AuditContext, deficiencyId: string) {
+  async fulfillPartDeficiency(
+    user: AuthUser,
+    ctx: AuditContext,
+    deficiencyId: string,
+    dto?: { sendToQc?: boolean; externalPartArrived?: boolean; note?: string },
+  ) {
+    if (!this.hasAnyPermission(user, ['warehouse.manage', 'warehouse.handover', 'qc.manage', 'qc.inspect'])) {
+      throw new ForbiddenException('Eksik parça tamamlama ve KK sevki yetkiniz yok');
+    }
     return this.prisma.$transaction(async (tx) => {
-      const def = await tx.unitPartDeficiency.findUnique({ where: { id: deficiencyId } });
+      const def = await tx.unitPartDeficiency.findUnique({
+        where: { id: deficiencyId },
+        include: { missingPart: true },
+      });
       if (!def || def.status !== 'WAITING') {
         throw new BadRequestException('Bekleyen eksik parça kaydı bulunamadı');
       }
@@ -3875,32 +4103,83 @@ Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 boun
       const stock = await tx.sparePartInventory.findFirst({
         where: { schemaPartId: { in: candidatePartIds }, quantityAvailable: { gt: 0 } },
       });
-      if (!stock) {
+      if (!stock && !dto?.externalPartArrived) {
         throw new BadRequestException('Sarf stoğunda bu parçadan veya uyumlu muadilinden yeterli adet yok');
       }
-      await tx.sparePartInventory.update({
-        where: { id: stock.id },
-        data: { quantityAvailable: { decrement: 1 } },
-      });
-      await tx.sparePartTransaction.create({
-        data: {
-          schemaPartId: stock.schemaPartId,
-          transactionType: 'REPAIR_OUT',
-          quantity: 1,
-          targetUnitId: def.unitId,
-          performedById: user.id,
-          note:
-            stock.schemaPartId === def.missingSchemaPartId
-              ? 'Eksik parça tamamlandı'
-              : 'Uyumlu muadil parça ile tamamlandı',
-        },
-      });
+      if (stock) {
+        await tx.sparePartInventory.update({
+          where: { id: stock.id },
+          data: { quantityAvailable: { decrement: 1 } },
+        });
+        await tx.sparePartTransaction.create({
+          data: {
+            schemaPartId: stock.schemaPartId,
+            transactionType: 'REPAIR_OUT',
+            quantity: 1,
+            targetUnitId: def.unitId,
+            performedById: user.id,
+            note:
+              dto?.note?.trim() ||
+              (stock.schemaPartId === def.missingSchemaPartId
+                ? 'Eksik parça tamamlandı'
+                : 'Uyumlu muadil parça ile tamamlandı'),
+          },
+        });
+      } else {
+        await tx.sparePartTransaction.create({
+          data: {
+            schemaPartId: def.missingSchemaPartId,
+            transactionType: 'ADJUSTMENT',
+            quantity: 1,
+            targetUnitId: def.unitId,
+            performedById: user.id,
+            note: dto?.note?.trim() || 'Eksik parça dışarıdan/depoya teslim alındı ve ürünle birleştirildi',
+          },
+        });
+      }
+
       const updated = await tx.unitPartDeficiency.update({
         where: { id: deficiencyId },
         data: { status: 'FULFILLED', fulfilledAt: new Date() },
       });
-      await this.audit.log(ctx, 'QC_PART_DEFICIENCY_FULFILLED', 'UnitPartDeficiency', deficiencyId, undefined, undefined, tx);
-      return updated;
+
+      let sentToQc = false;
+      if (dto?.sendToQc !== false) {
+        const unit = await tx.unit.findUnique({ where: { id: def.unitId }, select: { id: true, status: true } });
+        if (unit && unit.status !== UnitStatus.CANCELLED && unit.status !== UnitStatus.SOLD) {
+          await tx.unit.update({
+            where: { id: def.unitId },
+            data: {
+              status: UnitStatus.QC_PENDING,
+              qcCompletedAt: null,
+              qcCompletedById: null,
+            },
+          });
+          sentToQc = true;
+          await this.event(tx, {
+            actorId: user.id,
+            eventType: 'DEFICIENCY_FULFILLED_SENT_TO_QC',
+            unitId: def.unitId,
+            note: `${def.missingPart.partCode} — ${def.missingPart.partName} parçası eklendi ve KK'ya gönderildi`,
+            data: {
+              deficiencyId,
+              schemaPartId: stock?.schemaPartId ?? def.missingSchemaPartId,
+              fromStock: Boolean(stock),
+            },
+          });
+        }
+      }
+
+      await this.audit.log(
+        ctx,
+        'QC_PART_DEFICIENCY_FULFILLED',
+        'UnitPartDeficiency',
+        deficiencyId,
+        undefined,
+        { sentToQc, fromStock: Boolean(stock) },
+        tx,
+      );
+      return { ...updated, sentToQc };
     });
   }
 

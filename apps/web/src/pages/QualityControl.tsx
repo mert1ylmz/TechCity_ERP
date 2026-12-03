@@ -360,7 +360,8 @@ export function QualityControl({ me }: { me: Me }) {
   const [spareSearch, setSpareSearch] = useState('');
   const [compatLinkPartId, setCompatLinkPartId] = useState<Record<string, string>>({});
   const [qcStep, setQcStep] = useState<1 | 2 | 3>(1);
-  const [boxStatus, setBoxStatus] = useState<'INTACT' | 'DAMAGED' | null>(null);
+  const [boxStatus, setBoxStatus] = useState<'INTACT' | 'DAMAGED' | 'MISSING' | null>(null);
+  const [boxDamageLevel, setBoxDamageLevel] = useState<'MINIMAL' | 'MODERATE' | 'HEAVY' | null>(null);
   const [schemaPartStatuses, setSchemaPartStatuses] = useState<Record<string, PartIssueStatus>>({});
   const [missingSchemaPartIds, setMissingSchemaPartIds] = useState<string[]>([]);
   const [schemaProgress, setSchemaProgress] = useState<{ completed: number; total: number; allDone: boolean }>({
@@ -385,12 +386,14 @@ export function QualityControl({ me }: { me: Me }) {
     functionsProperly: true,
   });
 
-  const latestBoxRef = useRef<'INTACT' | 'DAMAGED' | null>(null);
+  const latestBoxRef = useRef<'INTACT' | 'DAMAGED' | 'MISSING' | null>(null);
+  const latestBoxDamageRef = useRef<'MINIMAL' | 'MODERATE' | 'HEAVY' | null>(null);
   const latestStatusesRef = useRef<Record<string, PartIssueStatus>>({});
   const latestScratchRef = useRef<'LIGHT' | 'DEEP'>('LIGHT');
   const latestTreeRef = useRef(qcTree);
   const latestE4Ref = useRef(false);
   latestBoxRef.current = boxStatus;
+  latestBoxDamageRef.current = boxDamageLevel;
   latestStatusesRef.current = schemaPartStatuses;
   latestScratchRef.current = scratchLevel;
   latestTreeRef.current = qcTree;
@@ -645,14 +648,16 @@ export function QualityControl({ me }: { me: Me }) {
 
   const recomputeGradeFromSteps = (
     nextTree: typeof qcTree = latestTreeRef.current,
-    nextBox: 'INTACT' | 'DAMAGED' | null = latestBoxRef.current,
+    nextBox: 'INTACT' | 'DAMAGED' | 'MISSING' | null = latestBoxRef.current,
     nextStatuses: Record<string, PartIssueStatus> = latestStatusesRef.current,
     nextScratch: 'LIGHT' | 'DEEP' = latestScratchRef.current,
     nextMissingStock: boolean = missingFromStock,
+    nextBoxDamage: 'MINIMAL' | 'MODERATE' | 'HEAVY' | null = latestBoxDamageRef.current,
   ) => {
     void nextMissingStock;
     latestTreeRef.current = nextTree;
     latestBoxRef.current = nextBox;
+    latestBoxDamageRef.current = nextBoxDamage;
     latestStatusesRef.current = nextStatuses;
     latestScratchRef.current = nextScratch;
     const vals = Object.values(nextStatuses);
@@ -680,7 +685,13 @@ export function QualityControl({ me }: { me: Me }) {
       E4: 11,
     };
     const candidates: string[] = ['A'];
-    if (nextBox === 'DAMAGED') candidates.push('B');
+    if (nextBox === 'DAMAGED') {
+      if (nextBoxDamage === 'HEAVY') candidates.push('C');
+      else if (nextBoxDamage === 'MINIMAL') candidates.push('A');
+      else candidates.push('B');
+    } else if (nextBox === 'MISSING') {
+      candidates.push('D');
+    }
     if (hasScratch) candidates.push(nextScratch === 'DEEP' ? 'D' : 'C');
     if (hasDamaged) candidates.push(syncedTree.damageBlocksFunction ? 'E2' : 'D2');
     if (hasMissing) candidates.push(syncedTree.missingBlocksFunction ? 'E3' : 'D3');
@@ -699,12 +710,21 @@ export function QualityControl({ me }: { me: Me }) {
     if (next) {
       if (latestBoxRef.current === null) {
         latestBoxRef.current = 'DAMAGED';
+        latestBoxDamageRef.current = 'HEAVY';
         setBoxStatus('DAMAGED');
+        setBoxDamageLevel('HEAVY');
       }
       setGrade('E4');
       setQcStep(2);
     } else {
-      recomputeGradeFromSteps(latestTreeRef.current, latestBoxRef.current, latestStatusesRef.current, latestScratchRef.current);
+      recomputeGradeFromSteps(
+        latestTreeRef.current,
+        latestBoxRef.current,
+        latestStatusesRef.current,
+        latestScratchRef.current,
+        missingFromStock,
+        latestBoxDamageRef.current,
+      );
     }
   };
 
@@ -715,7 +735,14 @@ export function QualityControl({ me }: { me: Me }) {
       missingBlocksFunction: findings.missingBlocksFunction,
     };
     setScratchLevel(findings.scratchLevel);
-    recomputeGradeFromSteps(nextTree, latestBoxRef.current, latestStatusesRef.current, findings.scratchLevel);
+    recomputeGradeFromSteps(
+      nextTree,
+      latestBoxRef.current,
+      latestStatusesRef.current,
+      findings.scratchLevel,
+      missingFromStock,
+      latestBoxDamageRef.current,
+    );
   };
 
   const applyTreeAndSuggestGrade = (nextTree: typeof qcTree) => {
@@ -974,6 +1001,7 @@ export function QualityControl({ me }: { me: Me }) {
       setActiveUnit(unit);
       setQcStep(1);
       setBoxStatus(null);
+      setBoxDamageLevel(null);
       setSchemaPartStatuses({});
       setMissingSchemaPartIds([]);
       setSchemaProgress({ completed: 0, total: 0, allDone: true });
@@ -1005,6 +1033,16 @@ export function QualityControl({ me }: { me: Me }) {
   const handleComplete = async (e: FormEvent) => {
     e.preventDefault();
     if (!activeUnit) return;
+    if (boxStatus === null) {
+      setQcStep(1);
+      setError('Lütfen 1. Adımda kutunun durumunu seçin.');
+      return;
+    }
+    if (boxStatus === 'DAMAGED' && boxDamageLevel === null) {
+      setQcStep(1);
+      setError('Lütfen 1. Adımda kutu hasar seviyesini seçin.');
+      return;
+    }
     if (!schemaProgress.allDone) {
       setQcStep(2);
       const remaining = Math.max(1, schemaProgress.total - schemaProgress.completed);
@@ -1050,6 +1088,22 @@ export function QualityControl({ me }: { me: Me }) {
         }));
 
       const treeCheckpoints = [
+        {
+          label: `Kutu durumu: ${
+            boxStatus === 'INTACT'
+              ? 'Kutu Sıfır'
+              : boxStatus === 'MISSING'
+                ? 'Kutu Yok (D)'
+                : `Kutu Hasarlı (${
+                    boxDamageLevel === 'MINIMAL'
+                      ? 'Çok Az - A'
+                      : boxDamageLevel === 'HEAVY'
+                        ? 'Ağır - C'
+                        : 'Orta - B'
+                  })`
+          }`,
+          passed: boxStatus === 'INTACT' || (boxStatus === 'DAMAGED' && boxDamageLevel === 'MINIMAL'),
+        },
         {
           label: `Kutu içeriği tam mı?${!qcTree.contentsComplete ? ` (Eksik: ${qcTree.missingPartNote || '-'} | İşlevi engelliyor mu: ${qcTree.missingBlocksFunction ? 'Evet' : 'Hayır'})` : ''}`,
           passed: qcTree.contentsComplete,
@@ -2604,37 +2658,124 @@ export function QualityControl({ me }: { me: Me }) {
                           }}
                         >
                           <strong style={{ fontSize: 13.5, color: '#0f172a' }}>1. 📦 Kutu İncelemesi</strong>
-                          <span className={`badge ${boxStatus === 'DAMAGED' ? 'WARNING' : boxStatus === 'INTACT' ? 'ACTIVE' : 'DRAFT'}`} style={{ fontSize: 11 }}>
-                            {boxStatus === 'INTACT' ? '✓ Kutu Sağlam' : boxStatus === 'DAMAGED' ? '⚠️ Kutu Hasarlı' : 'Bekliyor'}
+                          <span
+                            className={`badge ${
+                              boxStatus === 'MISSING'
+                                ? 'FAIL'
+                                : boxStatus === 'DAMAGED'
+                                  ? 'WARNING'
+                                  : boxStatus === 'INTACT'
+                                    ? 'ACTIVE'
+                                    : 'DRAFT'
+                            }`}
+                            style={{ fontSize: 11 }}
+                          >
+                            {boxStatus === 'INTACT'
+                              ? '✓ Kutu Sıfır'
+                              : boxStatus === 'MISSING'
+                                ? '✕ Kutu Yok (D)'
+                                : boxStatus === 'DAMAGED'
+                                  ? `⚠️ Kutu Hasarlı (${
+                                      boxDamageLevel === 'MINIMAL'
+                                        ? 'Çok Az - A'
+                                        : boxDamageLevel === 'HEAVY'
+                                          ? 'Ağır - C'
+                                          : boxDamageLevel === 'MODERATE'
+                                            ? 'Orta - B'
+                                            : 'Seviye Seçin'
+                                    })`
+                                  : 'Bekliyor'}
                           </span>
                         </button>
                         {qcStep === 1 && (
-                          <div style={{ padding: '12px 14px', borderTop: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                            <span style={{ fontSize: 13 }}>Kutu sağlam mı, hasar almış mı?</span>
-                            <div style={{ display: 'flex', gap: 8 }}>
-                              <button
-                                type="button"
-                                className={boxStatus === 'INTACT' ? 'sm primary' : 'sm'}
-                                onClick={() => {
-                                  setBoxStatus('INTACT');
-                                  recomputeGradeFromSteps(qcTree, 'INTACT');
-                                  setQcStep(2);
-                                }}
-                              >
-                                ✓ Kutu Sağlam
-                              </button>
-                              <button
-                                type="button"
-                                className={boxStatus === 'DAMAGED' ? 'sm danger' : 'sm'}
-                                onClick={() => {
-                                  setBoxStatus('DAMAGED');
-                                  recomputeGradeFromSteps(qcTree, 'DAMAGED');
-                                  setQcStep(2);
-                                }}
-                              >
-                                ⚠️ Kutu Hasar Almış
-                              </button>
+                          <div style={{ padding: '12px 14px', borderTop: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: 13 }}>Kutu durumu nedir? *</span>
+                              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                                <button
+                                  type="button"
+                                  className={boxStatus === 'INTACT' ? 'sm primary' : 'sm'}
+                                  onClick={() => {
+                                    setBoxStatus('INTACT');
+                                    setBoxDamageLevel(null);
+                                    latestBoxDamageRef.current = null;
+                                    recomputeGradeFromSteps(qcTree, 'INTACT', latestStatusesRef.current, latestScratchRef.current, missingFromStock, null);
+                                    setQcStep(2);
+                                  }}
+                                >
+                                  ✓ Kutu Sıfır
+                                </button>
+                                <button
+                                  type="button"
+                                  className={boxStatus === 'DAMAGED' ? 'sm danger' : 'sm'}
+                                  onClick={() => {
+                                    setBoxStatus('DAMAGED');
+                                    setBoxDamageLevel(null);
+                                    latestBoxDamageRef.current = null;
+                                    recomputeGradeFromSteps(qcTree, 'DAMAGED', latestStatusesRef.current, latestScratchRef.current, missingFromStock, null);
+                                  }}
+                                >
+                                  ⚠️ Kutu Hasarlı
+                                </button>
+                                <button
+                                  type="button"
+                                  className={boxStatus === 'MISSING' ? 'sm danger' : 'sm'}
+                                  onClick={() => {
+                                    setBoxStatus('MISSING');
+                                    setBoxDamageLevel(null);
+                                    latestBoxDamageRef.current = null;
+                                    recomputeGradeFromSteps(qcTree, 'MISSING', latestStatusesRef.current, latestScratchRef.current, missingFromStock, null);
+                                    setQcStep(2);
+                                  }}
+                                >
+                                  ✕ Kutu Yok (D)
+                                </button>
+                              </div>
                             </div>
+
+                            {boxStatus === 'DAMAGED' && (
+                              <div style={{ padding: '10px 12px', borderRadius: 6, background: '#fffbeb', border: '1px solid #fde68a', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                <span style={{ fontSize: 12.5, fontWeight: 600 }}>Kutu hasarı ne seviyede? *</span>
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                  <button
+                                    type="button"
+                                    className={boxDamageLevel === 'MINIMAL' ? 'sm primary' : 'sm'}
+                                    onClick={() => {
+                                      setBoxDamageLevel('MINIMAL');
+                                      latestBoxDamageRef.current = 'MINIMAL';
+                                      recomputeGradeFromSteps(qcTree, 'DAMAGED', latestStatusesRef.current, latestScratchRef.current, missingFromStock, 'MINIMAL');
+                                      setQcStep(2);
+                                    }}
+                                  >
+                                    Çok Az / Önemsiz (A)
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={boxDamageLevel === 'MODERATE' ? 'sm warn' : 'sm'}
+                                    onClick={() => {
+                                      setBoxDamageLevel('MODERATE');
+                                      latestBoxDamageRef.current = 'MODERATE';
+                                      recomputeGradeFromSteps(qcTree, 'DAMAGED', latestStatusesRef.current, latestScratchRef.current, missingFromStock, 'MODERATE');
+                                      setQcStep(2);
+                                    }}
+                                  >
+                                    Orta Hasarlı (B)
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={boxDamageLevel === 'HEAVY' ? 'sm danger' : 'sm'}
+                                    onClick={() => {
+                                      setBoxDamageLevel('HEAVY');
+                                      latestBoxDamageRef.current = 'HEAVY';
+                                      recomputeGradeFromSteps(qcTree, 'DAMAGED', latestStatusesRef.current, latestScratchRef.current, missingFromStock, 'HEAVY');
+                                      setQcStep(2);
+                                    }}
+                                  >
+                                    Ağır Hasarlı / Yırtık (C)
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -2658,13 +2799,12 @@ export function QualityControl({ me }: { me: Me }) {
                         >
                           <strong style={{ fontSize: 13.5, color: '#0f172a' }}>2. 🧩 Ürün İçeriği &amp; Parça İncelemesi</strong>
                           <span className={`badge ${markedCount > 0 ? 'WARNING' : 'ACTIVE'}`} style={{ fontSize: 11 }}>
-                            {markedCount === 0 ? '✓ Tüm Parçalar Tam / Sağlam' : `⚠️ ${markedCount} Parça İşaretli`}
+                            {markedCount === 0 ? '✓ Tüm Parçalar Tam / Sıfır' : `⚠️ ${markedCount} Parça İşaretli`}
                           </span>
                         </button>
-                        {qcStep === 2 && (
-                          <div style={{ padding: '12px 14px', borderTop: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                        <div style={{ display: qcStep === 2 ? 'flex' : 'none', padding: '12px 14px', borderTop: '1px solid #e2e8f0', flexDirection: 'column', gap: 10 }}>
                             <div className="muted" style={{ fontSize: 12 }}>
-                              Her hücreyi fiziksel ürünle karşılaştırarak <strong>Sağlam / Çizik / Çatlak / Kırık / Eksik (1-5)</strong> seçin; kusur veya eksikte açılan zorunlu alt soruyu <strong>(A/B)</strong> yanıtlayın.
+                              Her hücreyi fiziksel ürünle karşılaştırarak <strong>Sıfır / Çizik / Çatlak / Kırık / Eksik (1-5)</strong> seçin; kusur veya eksikte açılan zorunlu alt soruyu <strong>(A/B)</strong> yanıtlayın.
                             </div>
                             {prodId && (
                               <InteractivePartSchema
@@ -2792,11 +2932,10 @@ export function QualityControl({ me }: { me: Me }) {
                                 <span />
                               )}
                               <button type="button" className="sm primary" disabled={!schemaProgress.allDone} onClick={() => setQcStep(3)}>
-                                2. Adımı Tamamla &amp; Fonksiyon Testine Geç →
+                                Bitti
                               </button>
                             </div>
                           </div>
-                        )}
                       </div>
 
                       {/* 3. ADIM: Fonksiyon Testi & Otomatik Derece */}
@@ -2840,6 +2979,11 @@ export function QualityControl({ me }: { me: Me }) {
                             <div style={{ padding: '8px 12px', borderRadius: 6, background: '#f0fdf4', border: '1px solid #86efac', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                               <span style={{ fontSize: 12.5, fontWeight: 600 }}>Hesaplanan Kalite Derecesi:</span>
                               <span className="badge ACTIVE" style={{ fontSize: 13, padding: '3px 10px' }}>{grade}</span>
+                            </div>
+                            <div style={{ display: 'flex', justifyContent: 'flex-start' }}>
+                              <button type="button" className="sm" onClick={() => setQcStep(2)}>
+                                ← 2. Adıma Dön (Parça Etiketini Değiştir)
+                              </button>
                             </div>
                           </div>
                         )}

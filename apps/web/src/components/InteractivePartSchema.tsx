@@ -451,26 +451,6 @@ export function InteractivePartSchema({
               setBusy(false);
             }
           }}
-          onSalvageParts={async (partIds) => {
-            if (!unitId || partIds.length === 0) return;
-            setBusy(true);
-            try {
-              const res = await api<{ salvagedCount: number; matchedDeficiencies: { id: string }[] }>('/qc/salvage', {
-                method: 'POST',
-                body: JSON.stringify({ unitId, schemaPartIds: partIds, grade: unitGrade }),
-              });
-              const matchTxt =
-                res.matchedDeficiencies.length > 0
-                  ? ` 🔔 ${res.matchedDeficiencies.length} adet parça bekleyen ürünle otomatik eşleşti!`
-                  : '';
-              notifySuccess(`♻️ ${res.salvagedCount} adet parça sarf stoğuna eklendi.${matchTxt}`);
-              qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
-            } catch (err) {
-              notifyError((err as Error).message);
-            } finally {
-              setBusy(false);
-            }
-          }}
         />
       </div>
     );

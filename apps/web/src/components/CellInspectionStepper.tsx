@@ -40,6 +40,8 @@ export interface StepperSchemaPart {
   bboxYmax?: number | null;
   bboxXmax?: number | null;
   isSalvageable: boolean;
+  stocks?: { id: string; warehouseLocation: string; quantityAvailable: number }[];
+  compatibleStock?: number;
 }
 
 interface CellInspectionStepperProps {
@@ -57,7 +59,6 @@ interface CellInspectionStepperProps {
   onDerivedFindingsChange?: (findings: DerivedCellFindings) => void;
   onProgressChange?: (info: { completed: number; total: number; allDone: boolean }) => void;
   onReportDeficiency?: (partId: string) => Promise<void>;
-  onSalvageParts?: (partIds: string[]) => Promise<void>;
 }
 
 const PART_TYPE_META: Record<SchemaPartType, { label: string; badgeClass: string }> = {
@@ -67,7 +68,7 @@ const PART_TYPE_META: Record<SchemaPartType, { label: string; badgeClass: string
 };
 
 const STATUS_LABEL_TR: Record<CellStatus, string> = {
-  INTACT: 'Sağlam',
+  INTACT: 'Sıfır',
   SCRATCH: 'Çizik',
   CRACKED: 'Çatlak',
   DAMAGED: 'Kırık',
@@ -144,14 +145,12 @@ export function CellInspectionStepper({
   corsRestricted = false,
   resolvedImgUrl,
   unitId,
-  unitGrade,
   busy = false,
   onPartStatusesChange,
   onMissingPartIdsChange,
   onDerivedFindingsChange,
   onProgressChange,
   onReportDeficiency,
-  onSalvageParts,
 }: CellInspectionStepperProps) {
   const orderedParts = useMemo(
     () =>
@@ -659,7 +658,7 @@ export function CellInspectionStepper({
                 className={`decision-btn decision-btn-wide ${activeDecision?.status === 'INTACT' ? 'active-ok' : ''}`}
                 onClick={() => selectStatus('INTACT')}
               >
-                ✓ (1) Sağlam
+                ✓ (1) Sıfır
               </button>
               <button
                 type="button"
@@ -709,6 +708,37 @@ export function CellInspectionStepper({
                   {activeComplete ? formatSubAnswerLabel(activeDecision) : 'Yanıt Zorunlu'}
                 </span>
               </div>
+              {activeDecision.status === 'MISSING' && (() => {
+                const directRows = (activePart.stocks ?? []).filter((s) => s.quantityAvailable > 0);
+                const directStock = directRows.reduce((s, x) => s + x.quantityAvailable, 0);
+                const compatStock = activePart.compatibleStock ?? 0;
+                const totalStock = directStock + compatStock;
+                const locLabel = directRows.map((s) => `${s.warehouseLocation} (${s.quantityAvailable})`).join(', ');
+                return (
+                  <div
+                    style={{
+                      marginTop: 8,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      fontSize: 12.5,
+                      border: `1px solid ${totalStock > 0 ? '#86efac' : '#fcd34d'}`,
+                      background: totalStock > 0 ? '#f0fdf4' : '#fffbeb',
+                      color: totalStock > 0 ? '#166534' : '#92400e',
+                      fontWeight: 600,
+                    }}
+                  >
+                    {totalStock > 0 ? (
+                      <>
+                        ✓ Sarf Stoğunda Mevcut: <strong>{totalStock} adet</strong>
+                        {locLabel ? ` · Raf: ${locLabel}` : ''}
+                        {compatStock > 0 ? ` · (${compatStock} uyumlu muadil dahil)` : ''}
+                      </>
+                    ) : (
+                      <>⚠ Sarf Stoğunda Yok (0 adet) — Kayıt açılırsa Depo &quot;Eksik Parçalılar&quot; ekranına düşecektir.</>
+                    )}
+                  </div>
+                );
+              })()}
               <p style={{ fontSize: 13, fontWeight: 600, margin: '8px 0 10px', color: 'var(--text)' }}>
                 {subMeta.question}
               </p>
@@ -786,46 +816,17 @@ export function CellInspectionStepper({
             </button>
           </div>
 
-          {unitId && (missingIds.length > 0 || defectiveCount > 0 || unitGrade === 'E4') && (
+          {unitId && missingIds.length > 0 && onReportDeficiency && (
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', paddingTop: 4 }}>
-              {missingIds.length > 0 && onReportDeficiency && (
-                <button
-                  type="button"
-                  className="sm"
-                  style={{ background: '#fef3c7', borderColor: '#f59e0b', color: '#92400e', fontWeight: 600 }}
-                  disabled={busy}
-                  onClick={() => void onReportDeficiency(missingIds[0])}
-                >
-                  🔧 Eksik Parça Bildir ({missingIds.length})
-                </button>
-              )}
-              {(unitGrade === 'E4' ||
-                Object.values(decisions).some((d) => d.status === 'CRACKED' || d.status === 'DAMAGED')) &&
-                onSalvageParts && (
-                <button
-                  type="button"
-                  className="sm primary"
-                  style={{ background: '#16a34a', borderColor: '#16a34a' }}
-                  disabled={busy}
-                  onClick={() => {
-                    const intactSalvageable = orderedParts
-                      .filter(
-                        (p) =>
-                          p.isSalvageable &&
-                          !missingIds.includes(p.id) &&
-                          decisions[p.id]?.status !== 'DAMAGED' &&
-                          decisions[p.id]?.status !== 'CRACKED',
-                      )
-                      .map((p) => p.id);
-                    const fallbackSalvageable = orderedParts
-                      .filter((p) => p.isSalvageable && !missingIds.includes(p.id))
-                      .map((p) => p.id);
-                    void onSalvageParts(intactSalvageable.length > 0 ? intactSalvageable : fallbackSalvageable);
-                  }}
-                >
-                  ♻️ {unitGrade === 'E4' ? 'E4 Sağlam Parçaları Sarfa Ayır' : 'Sarf Malzemeye Ayır'}
-                </button>
-              )}
+              <button
+                type="button"
+                className="sm"
+                style={{ background: '#fef3c7', borderColor: '#f59e0b', color: '#92400e', fontWeight: 600 }}
+                disabled={busy}
+                onClick={() => void onReportDeficiency(missingIds[0])}
+              >
+                🔧 Eksik Parça Bildir ({missingIds.length})
+              </button>
             </div>
           )}
         </div>

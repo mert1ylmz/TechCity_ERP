@@ -126,6 +126,8 @@ class QcVirtualSlicingPage {
               bboxXmin: 520,
               bboxYmax: 470,
               bboxXmax: 980,
+              compatibleStock: 0,
+              stocks: [{ id: 'st-1', warehouseLocation: 'SARF-RAF-A1', quantityAvailable: 3 }],
             },
             {
               id: 'part-tank',
@@ -176,7 +178,7 @@ class QcVirtualSlicingPage {
 }
 
 test.describe('QC Desktop Virtual Slicing & Mandatory 2-Stage Stepper', () => {
-  test('enforces cell locks, CHASSIS_ANGLE no-missing rule, missing part skipping & canvas rendering', async ({ page }) => {
+  test('enforces cell locks, CHASSIS_ANGLE no-missing rule, missing part stock & Step 2/3 round-trip', async ({ page }, testInfo) => {
     const errors: string[] = [];
     page.on('pageerror', (e) => errors.push(e.message));
     page.on('console', (m) => {
@@ -189,8 +191,11 @@ test.describe('QC Desktop Virtual Slicing & Mandatory 2-Stage Stepper', () => {
     await pom.mockApi(capturedCompleteBodies);
     await pom.loginAndOpenInspection();
 
-    // Adım 1: Kutu Sağlam -> otomatik Adım 2 (Sanal Dilimleme) açılır
-    await page.click('button:has-text("Kutu Sağlam")');
+    // Adım 1: Kutu Hasarlı -> Hasar Seviyesi Alt Sorusu ("Çok Az / Önemsiz (A)"), ardından Kutu Sıfır testi
+    await page.click('button:has-text("Kutu Hasarlı")');
+    await expect(page.locator('text=Kutu hasarı ne seviyede?')).toBeVisible();
+    await page.click('button:has-text("Çok Az / Önemsiz (A)")');
+    await expect(page.locator('text=Önerilen Derece: A')).toBeVisible();
     await expect(page.locator('.cell-stepper')).toBeVisible();
 
     // Canvas boyutu > 300 olmalı (büyük tek hücre odağı) ve yatay taşma olmamalı
@@ -204,7 +209,7 @@ test.describe('QC Desktop Virtual Slicing & Mandatory 2-Stage Stepper', () => {
     await expect(page.locator('text=Hücre 1 / 3')).toBeVisible();
     await expect(page.locator('button:has-text("(5) Eksik")')).toBeDisabled();
     await expect(page.locator('button:has-text("Sonraki Hücre")')).toBeDisabled();
-    await expect(page.locator('button:has-text("Fonksiyon Testine Geç")')).toBeDisabled();
+    await expect(page.locator('button:has-text("Bitti")')).toBeDisabled();
 
     // Anti-rush 250ms kilit geçtikten sonra (2) Çizik seç -> alt soru açılmalı, Sonraki hala kilitli olmalı
     await page.waitForTimeout(300);
@@ -216,9 +221,11 @@ test.describe('QC Desktop Virtual Slicing & Mandatory 2-Stage Stepper', () => {
     await page.click('button:has-text("(B) Derin / Belirgin Çizik (D)")');
     await expect(page.locator('text=Hücre 2 / 3')).toBeVisible();
 
-    // Hücre 2 (ACCESSORY_CONSUMABLE): (5) Eksik seç -> Eksik alt sorusu açılmalı
+    // Hücre 2 (ACCESSORY_CONSUMABLE): (5) Eksik seç -> Eksik alt sorusu + anlık sarf stoku görünmeli
     await page.waitForTimeout(300);
     await page.click('button:has-text("(5) Eksik")');
+    await expect(page.locator('text=Sarf Stoğunda Mevcut:')).toBeVisible();
+    await expect(page.locator('text=SARF-RAF-A1 (3)')).toBeVisible();
     await expect(page.locator('text=Eksik parça ürünün kullanımını / çalışmasını engelliyor mu?')).toBeVisible();
     await expect(page.locator('button:has-text("Sonraki Hücre")')).toBeDisabled();
 
@@ -226,19 +233,30 @@ test.describe('QC Desktop Virtual Slicing & Mandatory 2-Stage Stepper', () => {
     await page.click('button:has-text("(B) Evet, Kullanıma Engel (E3)")');
     await expect(page.locator('text=Hücre 3 / 3')).toBeVisible();
 
-    // Hücre 3 (SPARE_PART): (1) Sağlam seç -> tüm hücreler tamamlanır
+    // Hücre 3 (SPARE_PART): (1) Sıfır seç -> tüm hücreler tamamlanır (Sarfa Ayır butonu KK için görünmemeli)
     await page.waitForTimeout(300);
-    await page.click('button:has-text("(1) Sağlam")');
+    await page.click('button:has-text("(1) Sıfır")');
+    await expect(page.locator('button:has-text("Sarf Malzemeye Ayır")')).toHaveCount(0);
 
-    // Tüm hücreler tamamlandı -> Fonksiyon Testine Geç açılmalı ve E3 önerilmeli
-    await expect(page.locator('button:has-text("Fonksiyon Testine Geç")')).toBeEnabled();
+    // Tüm hücreler tamamlandı -> Bitti aktif olmalı ve E3 önerilmeli
+    await expect(page.locator('button:has-text("Bitti")')).toBeEnabled();
     await expect(page.locator('text=Önerilen Derece: E3')).toBeVisible();
     await expect(page.locator('text=Hücre Alt Soru Özeti:')).toBeVisible();
 
     await page.screenshot({
-      path: '/Users/mert/.gemini/antigravity/brain/a502d8bd-a230-4446-ae97-8df27fff0cc5/scratch/screenshots/virtual-slicing-1440.png',
+      path: testInfo.outputPath('virtual-slicing-1440.png'),
       fullPage: true,
     });
+
+    // Bitti'ye basınca 3. Adım açılmalı, 2. Adıma Dön ile seçimler korunmalı ve etiket değiştirilebilmeli
+    await page.click('button:has-text("Bitti")');
+    await expect(page.locator('text=Ürün elektrik alıyor ve açılıyor mu?')).toBeVisible();
+    await page.click('button:has-text("← 2. Adıma Dön (Parça Etiketini Değiştir)")');
+    await expect(page.locator('.cell-stepper')).toBeVisible();
+    await expect(page.locator('text=Tamamlanan: 3/3')).toBeVisible();
+    const canvasAfterBack = await canvas.boundingBox();
+    expect(canvasAfterBack?.width ?? 0).toBeGreaterThan(300);
+    await page.click('button:has-text("Bitti")');
 
     // 1024x700 minimum Electron penceresinde yatay taşma olmamalı
     await page.setViewportSize({ width: 1024, height: 700 });

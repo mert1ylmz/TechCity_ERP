@@ -291,6 +291,31 @@ export function GeneralProductEditDrawer({
               >
                 {dummyBusy ? 'Kaydediliyor...' : 'Dummy Stok Kaydet'}
               </button>
+              {(item.dummyStockBalance ?? 0) < 0 && (
+                <button
+                  type="button"
+                  className="sm danger-outline"
+                  disabled={!canManage || dummyBusy}
+                  onClick={async () => {
+                    setDummyBusy(true);
+                    try {
+                      await api('/marketplace/catalog/dummy-stock', {
+                        method: 'POST',
+                        body: JSON.stringify({ variantId: item.variantId, quantity: 0 }),
+                      });
+                      setDummyQty('0');
+                      onNotice('Dummy stok silindi; fiziksel stok yoksa genel ürün listesinden ve pazaryeri kataloglarından kaldırıldı.');
+                      onSaved();
+                    } catch (err) {
+                      onError(err instanceof Error ? err.message : 'Dummy stok silinemedi');
+                    } finally {
+                      setDummyBusy(false);
+                    }
+                  }}
+                >
+                  Dummy Stok Sil
+                </button>
+              )}
             </div>
           </div>
 

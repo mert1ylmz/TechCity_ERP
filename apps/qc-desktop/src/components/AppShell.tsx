@@ -2,13 +2,11 @@ import React from 'react';
 import { AuthMe } from '../api';
 import { initials, TabKey } from '../qcTypes';
 import {
-  IconInbox,
+  IconLayers,
   IconLogout,
   IconPrinter,
   IconRefresh,
-  IconReturn,
   IconScan,
-  IconSend,
 } from './Icons';
 
 interface AppShellProps {
@@ -29,21 +27,13 @@ interface AppShellProps {
 }
 
 const SECTION_META: Record<TabKey, { title: string; subtitle: string }> = {
-  handover: {
-    title: 'Depocudan Teslim Al',
-    subtitle: 'Depo personelinin zimmetlediği ürünlerin tamamının ERP serisini okutarak teslim alın.',
-  },
   inspect: {
     title: 'KK Muayene İstasyonu',
-    subtitle: 'ERP seri okutma, parça şeması incelemesi, 3 adımlı karar ağacı, derece ve 50×30 mm etiket baskısı.',
+    subtitle: 'ERP seri okutma, büyütülmüş parça incelemesi, derece ve 50×30 mm etiket baskısı.',
   },
-  release: {
-    title: 'Depocuya Teslim Et',
-    subtitle: 'Muayenesi tamamlanan ürünleri seri okutarak veya seçerek depoya çıkış fişine ekleyin.',
-  },
-  eod_return: {
-    title: 'Gün Sonu Kalan Ürün İadesi',
-    subtitle: 'Gün sonunda kontrolü tamamlanmayan ve elinizde kalan cihazları depoya geri teslim edin.',
+  inventory: {
+    title: 'Envanterim',
+    subtitle: 'Depodan teslim alınacaklar, elimdeki cihazlar, bitenler, depoya çıkış ve sarf/eksik malzeme talepleri.',
   },
 };
 
@@ -64,10 +54,8 @@ export function AppShell({
   children,
 }: AppShellProps) {
   const navItems: Array<{ key: TabKey; label: string; shortcut: string; icon: React.ReactNode }> = [
-    { key: 'handover', label: '1. Depocudan Teslim Al', shortcut: 'Alt+1', icon: <IconInbox size={16} /> },
-    { key: 'inspect', label: '2. KK Muayene', shortcut: 'Alt+2', icon: <IconScan size={16} /> },
-    { key: 'release', label: '3. Depocuya Teslim Et', shortcut: 'Alt+3', icon: <IconSend size={16} /> },
-    { key: 'eod_return', label: '4. Gün Sonu İade', shortcut: 'Alt+4', icon: <IconReturn size={16} /> },
+    { key: 'inspect', label: '1. KK Muayene', shortcut: 'Alt+1', icon: <IconScan size={16} /> },
+    { key: 'inventory', label: '2. Envanterim', shortcut: 'Alt+2', icon: <IconLayers size={16} /> },
   ];
 
   return (
@@ -105,7 +93,7 @@ export function AppShell({
           </div>
           <div className="shortcut-row">
             <span>Sekme geçişi</span>
-            <span className="kbd">Alt+1..4</span>
+            <span className="kbd">Alt+1..2</span>
           </div>
         </div>
 
