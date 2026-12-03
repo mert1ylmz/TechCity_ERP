@@ -6,6 +6,7 @@ import { CredentialCryptoService } from '../../core/credential-crypto.service';
 import {
   BatchSubmissionResult,
   ExternalAttributeDef,
+  ExternalBrand,
   ExternalCategoryNode,
   ICatalogAdapter,
   IInventoryPriceAdapter,
@@ -491,6 +492,31 @@ export class TrendyolAdapter
         values: vals,
       };
     });
+  }
+
+  async getBrands(accountId: string, query?: string): Promise<ExternalBrand[]> {
+    const q = (query ?? '').trim();
+    const path = q
+      ? `/integration/product/brands/by-name?name=${encodeURIComponent(q)}`
+      : '/integration/product/brands?page=0&size=500';
+    const res = await this.requestJson<unknown>(accountId, 'GET', path);
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Trendyol marka listesi alınamadı.');
+    }
+    const rawList = Array.isArray(res.data)
+      ? res.data
+      : res.data && typeof res.data === 'object' && Array.isArray((res.data as Record<string, unknown>).brands)
+        ? ((res.data as Record<string, unknown>).brands as unknown[])
+        : [];
+    return rawList
+      .map((entry) => {
+        const b = (entry ?? {}) as Record<string, unknown>;
+        return {
+          externalBrandId: String(b.id ?? ''),
+          name: String(b.name ?? ''),
+        };
+      })
+      .filter((b) => Boolean(b.externalBrandId && b.name));
   }
 
   async createProductsBatch(

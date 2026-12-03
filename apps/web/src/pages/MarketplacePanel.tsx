@@ -5,6 +5,7 @@ import { api } from '../api';
 import type { Me } from '../App';
 import { InlineCatalogMatchModal, UnmatchedOrderItemTarget } from '../components/InlineCatalogMatchModal';
 import { MarketplaceCatalogView } from '../components/MarketplaceCatalogView';
+import { MarketplaceCategoryMappingStudio } from '../components/MarketplaceCategoryMappingStudio';
 import { ChannelEmblem } from '../components/MarketplaceEmblems';
 import { useUiFeedback } from '../context/UiFeedbackContext';
 import {
@@ -280,46 +281,6 @@ interface MarketplaceReturnRow {
     receivedAt?: string | null;
     qcGradeAfterReturn?: string | null;
     unit?: { id: string; erpSerial: string; status: string; qcGrade?: string | null } | null;
-  }>;
-}
-
-interface ErpCategoryRow {
-  id: string;
-  name: string;
-  parentId?: string | null;
-}
-
-interface ExternalCategoryRow {
-  externalCategoryId: string;
-  name: string;
-  path: string;
-  isLeaf: boolean;
-}
-
-interface ExternalAttributeRow {
-  externalAttributeId: string;
-  name: string;
-  isRequired: boolean;
-  allowCustomValue?: boolean;
-  values?: Array<{ id: string; name: string }>;
-}
-
-interface CategoryMappingRow {
-  id: string;
-  channel: Channel;
-  categoryId: string;
-  externalCategoryId: string;
-  externalCategoryPath: string;
-  shipmentTemplate?: string | null;
-  preparingDay: number;
-  category: { id: string; name: string };
-  attributeMappings: Array<{
-    id: string;
-    externalAttributeId: string;
-    externalAttributeName: string;
-    isRequired: boolean;
-    erpAttributeKey?: string | null;
-    defaultValue?: string | null;
   }>;
 }
 
@@ -639,18 +600,6 @@ export function MarketplacePanel({ me }: { me: Me }) {
   const [publishListingId, setPublishListingId] = useState<string | null>(null);
   const [softLaunchZeroStock, setSoftLaunchZeroStock] = useState(true);
 
-  // Kategori & Özellik Mapping Durumları (Faz 2)
-  const [mapAccountId, setMapAccountId] = useState('');
-  const [mapErpCategoryId, setMapErpCategoryId] = useState('');
-  const [extCatSearch, setExtCatSearch] = useState('');
-  const [extCatQueryTrigger, setExtCatQueryTrigger] = useState('');
-  const [selectedExtCat, setSelectedExtCat] = useState<ExternalCategoryRow | null>(null);
-  const [shipmentTemplate, setShipmentTemplate] = useState('1');
-  const [preparingDay, setPreparingDay] = useState('3');
-  const [attrDraftById, setAttrDraftById] = useState<
-    Record<string, { erpAttributeKey: string; defaultValue: string }>
-  >({});
-
   // Filtreler
   const [jobStatusFilter, setJobStatusFilter] = useState('');
   const [logChannelFilter, setLogChannelFilter] = useState('');
@@ -757,50 +706,6 @@ export function MarketplacePanel({ me }: { me: Me }) {
         `/marketplace/accounts/${previewAccount!.id}/remote-orders?page=0&size=20`,
       ),
     enabled: Boolean(previewAccount) && previewKind === 'orders',
-  });
-
-  const erpCategoriesQ = useQuery({
-    queryKey: ['mp-erp-categories'],
-    queryFn: () => api<ErpCategoryRow[]>('/catalog/categories'),
-    enabled: tab === 'settings' && settingsSubTab === 'mappings',
-  });
-
-  const categoryMappingsQ = useQuery({
-    queryKey: ['mp-category-mappings'],
-    queryFn: () => api<CategoryMappingRow[]>('/marketplace/mappings/categories'),
-    enabled: tab === 'settings' && settingsSubTab === 'mappings',
-  });
-
-  const effectiveMapAccountId = mapAccountId || accountsQ.data?.[0]?.id || '';
-
-  const extCategoriesQ = useQuery({
-    queryKey: ['mp-ext-categories', effectiveMapAccountId, extCatQueryTrigger],
-    queryFn: () =>
-      api<ExternalCategoryRow[]>(
-        `/marketplace/accounts/${effectiveMapAccountId}/external-categories${
-          extCatQueryTrigger ? `?search=${encodeURIComponent(extCatQueryTrigger)}` : ''
-        }`,
-      ),
-    enabled:
-      tab === 'settings' &&
-      settingsSubTab === 'mappings' &&
-      Boolean(effectiveMapAccountId) &&
-      Boolean(extCatQueryTrigger),
-  });
-
-  const extAttrsQ = useQuery({
-    queryKey: ['mp-ext-attrs', effectiveMapAccountId, selectedExtCat?.externalCategoryId],
-    queryFn: () =>
-      api<ExternalAttributeRow[]>(
-        `/marketplace/accounts/${effectiveMapAccountId}/external-categories/${encodeURIComponent(
-          selectedExtCat!.externalCategoryId,
-        )}/attributes`,
-      ),
-    enabled:
-      tab === 'settings' &&
-      settingsSubTab === 'mappings' &&
-      Boolean(effectiveMapAccountId) &&
-      Boolean(selectedExtCat),
   });
 
   const publishValidationQ = useQuery({
@@ -1197,47 +1102,6 @@ export function MarketplacePanel({ me }: { me: Me }) {
       qc.invalidateQueries({ queryKey: ['mp-pending-invoices'] });
       setErr('');
       setMsg('Fatura pazaryerine iletildi.');
-    },
-    onError: (e: Error) => setErr(e.message),
-  });
-
-  const saveCategoryMappingMut = useMutation({
-    mutationFn: async () => {
-      const account = (accountsQ.data ?? []).find((a) => a.id === effectiveMapAccountId);
-      if (!account || !mapErpCategoryId || !selectedExtCat) {
-        throw new Error('Mağaza, ERP kategorisi ve pazaryeri kategorisi seçilmelidir.');
-      }
-      const savedCat = await api<CategoryMappingRow>('/marketplace/mappings/categories', {
-        method: 'POST',
-        body: JSON.stringify({
-          channel: account.channel,
-          categoryId: mapErpCategoryId,
-          externalCategoryId: selectedExtCat.externalCategoryId,
-          externalCategoryPath: selectedExtCat.path,
-          shipmentTemplate: shipmentTemplate.trim() || undefined,
-          preparingDay: Number(preparingDay) || 3,
-        }),
-      });
-      if (extAttrsQ.data && extAttrsQ.data.length > 0) {
-        await api(`/marketplace/mappings/categories/${savedCat.id}/attributes`, {
-          method: 'PUT',
-          body: JSON.stringify({
-            items: extAttrsQ.data.map((a) => ({
-              externalAttributeId: a.externalAttributeId,
-              externalAttributeName: a.name,
-              isRequired: a.isRequired,
-              erpAttributeKey: attrDraftById[a.externalAttributeId]?.erpAttributeKey || undefined,
-              defaultValue: attrDraftById[a.externalAttributeId]?.defaultValue || undefined,
-            })),
-          }),
-        });
-      }
-      return savedCat;
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['mp-category-mappings'] });
-      setErr('');
-      setMsg('Kategori ve özellik eşleştirmesi kaydedildi.');
     },
     onError: (e: Error) => setErr(e.message),
   });
@@ -2045,253 +1909,15 @@ export function MarketplacePanel({ me }: { me: Me }) {
       })()}
 
       {tab === 'settings' && settingsSubTab === 'mappings' && (
-        <div style={{ display: 'grid', gap: 14 }}>
-          <div style={{ ...pixaTableWrapStyle, padding: 18 }}>
-            <h3 style={{ marginTop: 0 }}>ERP Kategorisi → Pazaryeri Kategori &amp; Özellik Eşleştirme</h3>
-            <p className="muted" style={{ fontSize: 12.5, marginTop: 0 }}>
-              Bir ERP kategorisini kanal kategorisine bir defa bağladığınızda, o kategorideki tüm ürünlerde otomatik kullanılır.
-            </p>
-            <div className="row">
-              <div className="field">
-                <label>Mağaza / Kanal</label>
-                <select
-                  value={effectiveMapAccountId}
-                  onChange={(e) => {
-                    setMapAccountId(e.target.value);
-                    setSelectedExtCat(null);
-                  }}
-                >
-                  {(accountsQ.data ?? []).map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.channel} — {a.storeName}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field">
-                <label>ERP Kategorisi *</label>
-                <select
-                  value={mapErpCategoryId}
-                  onChange={(e) => setMapErpCategoryId(e.target.value)}
-                >
-                  <option value="">ERP kategorisi seçin…</option>
-                  {(erpCategoriesQ.data ?? []).map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field" style={{ gridColumn: '1 / -1' }}>
-                <label>Pazaryeri Kategorisi Ara (Örn. Kulaklık, Telefon, Saat)</label>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <input
-                    value={extCatSearch}
-                    onChange={(e) => setExtCatSearch(e.target.value)}
-                    placeholder="En az 2 karakter yazıp Ara butonuna basın…"
-                    style={{ flex: 1 }}
-                  />
-                  <button
-                    type="button"
-                    className="primary"
-                    disabled={!effectiveMapAccountId || extCategoriesQ.isFetching}
-                    onClick={() => setExtCatQueryTrigger(extCatSearch.trim() || ' ')}
-                  >
-                    {extCategoriesQ.isFetching ? 'Aranıyor…' : 'Pazaryerinden Ara'}
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {extCategoriesQ.data && (
-              <div style={{ marginTop: 10 }}>
-                <label style={{ display: 'block', marginBottom: 4 }}>
-                  Bulunan Kategoriler ({extCategoriesQ.data.length})
-                </label>
-                <div
-                  style={{
-                    maxHeight: 180,
-                    overflow: 'auto',
-                    border: '1px solid var(--border)',
-                    borderRadius: 6,
-                    padding: 6,
-                  }}
-                >
-                  {extCategoriesQ.data.map((ec) => (
-                    <div
-                      key={ec.externalCategoryId}
-                      onClick={() => setSelectedExtCat(ec)}
-                      style={{
-                        padding: '5px 8px',
-                        cursor: 'pointer',
-                        borderRadius: 4,
-                        background:
-                          selectedExtCat?.externalCategoryId === ec.externalCategoryId
-                            ? 'var(--surface-subtle)'
-                            : 'transparent',
-                        fontSize: 12.5,
-                      }}
-                    >
-                      <code>{ec.externalCategoryId}</code> — {ec.path} {ec.isLeaf ? '✓' : ''}
-                    </div>
-                  ))}
-                  {extCategoriesQ.data.length === 0 && (
-                    <div className="muted" style={{ fontSize: 12 }}>
-                      Sonuç bulunamadı.
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {selectedExtCat && (
-              <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-                <div style={{ fontWeight: 600, marginBottom: 8 }}>
-                  Seçili Hedef: <code>{selectedExtCat.externalCategoryId}</code> — {selectedExtCat.path}
-                </div>
-                <div className="row">
-                  <div className="field">
-                    <label>Kargo Şablonu (shipmentTemplate)</label>
-                    <input
-                      value={shipmentTemplate}
-                      onChange={(e) => setShipmentTemplate(e.target.value)}
-                    />
-                  </div>
-                  <div className="field">
-                    <label>Hazırlık Süresi (Gün)</label>
-                    <input
-                      type="number"
-                      min={1}
-                      value={preparingDay}
-                      onChange={(e) => setPreparingDay(e.target.value)}
-                    />
-                  </div>
-                </div>
-
-                {extAttrsQ.isLoading && <div className="muted">Kategori özellikleri çekiliyor…</div>}
-                {extAttrsQ.data && extAttrsQ.data.length > 0 && (
-                  <div style={{ marginTop: 10 }}>
-                    <strong>Kategori Özellikleri ({extAttrsQ.data.length})</strong>
-                    <table style={{ marginTop: 6 }}>
-                      <thead>
-                        <tr>
-                          <th>Özellik Adı</th>
-                          <th>Zorunlu</th>
-                          <th>ERP `Variant.attributes` Anahtarı</th>
-                          <th>Varsayılan Sabit Değer</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {extAttrsQ.data.slice(0, 30).map((attr) => (
-                          <tr key={attr.externalAttributeId}>
-                            <td>
-                              {attr.name} <code className="muted">({attr.externalAttributeId})</code>
-                            </td>
-                            <td>
-                              {attr.isRequired ? (
-                                <span className="badge danger">Zorunlu</span>
-                              ) : (
-                                <span className="badge neutral">Opsiyonel</span>
-                              )}
-                            </td>
-                            <td>
-                              <input
-                                value={attrDraftById[attr.externalAttributeId]?.erpAttributeKey || ''}
-                                onChange={(e) =>
-                                  setAttrDraftById((prev) => ({
-                                    ...prev,
-                                    [attr.externalAttributeId]: {
-                                      erpAttributeKey: e.target.value,
-                                      defaultValue: prev[attr.externalAttributeId]?.defaultValue || '',
-                                    },
-                                  }))
-                                }
-                                placeholder="Örn. renk, kapasite"
-                              />
-                            </td>
-                            <td>
-                              <input
-                                value={attrDraftById[attr.externalAttributeId]?.defaultValue || ''}
-                                onChange={(e) =>
-                                  setAttrDraftById((prev) => ({
-                                    ...prev,
-                                    [attr.externalAttributeId]: {
-                                      erpAttributeKey: prev[attr.externalAttributeId]?.erpAttributeKey || '',
-                                      defaultValue: e.target.value,
-                                    },
-                                  }))
-                                }
-                                placeholder={attr.values?.[0]?.name || 'Varsayılan değer'}
-                              />
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                {canManage && (
-                  <div style={{ marginTop: 12 }}>
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={saveCategoryMappingMut.isPending}
-                      onClick={() => saveCategoryMappingMut.mutate()}
-                    >
-                      {saveCategoryMappingMut.isPending
-                        ? 'Kaydediliyor…'
-                        : 'Kategori & Özellik Eşleştirmesini Kaydet'}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="card flush">
-            <table>
-              <thead>
-                <tr>
-                  <th>Kanal</th>
-                  <th>ERP Kategorisi</th>
-                  <th>Pazaryeri Kategorisi</th>
-                  <th>Özellik Eşleşmeleri</th>
-                  <th>Kargo / Hazırlık</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(categoryMappingsQ.data ?? []).map((cm) => (
-                  <tr key={cm.id}>
-                    <td>
-                      <span className="badge info">{cm.channel}</span>
-                    </td>
-                    <td>
-                      <strong>{cm.category.name}</strong>
-                    </td>
-                    <td>
-                      <code>{cm.externalCategoryId}</code> · {cm.externalCategoryPath}
-                    </td>
-                    <td style={{ fontSize: 12 }}>
-                      {cm.attributeMappings.length} özellik (
-                      {cm.attributeMappings.filter((a) => a.isRequired).length} zorunlu)
-                    </td>
-                    <td style={{ fontSize: 12 }}>
-                      Şablon: {cm.shipmentTemplate || '—'} · {cm.preparingDay} gün
-                    </td>
-                  </tr>
-                ))}
-                {!categoryMappingsQ.isLoading && (categoryMappingsQ.data?.length ?? 0) === 0 && (
-                  <tr>
-                    <td colSpan={5} className="muted">
-                      Henüz kayıtlı kategori eşleştirmesi yok.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <MarketplaceCategoryMappingStudio
+          accounts={accountsQ.data ?? []}
+          canManage={canManage}
+          onSuccess={(message) => {
+            setErr('');
+            setMsg(message);
+          }}
+          onError={(message) => setErr(message)}
+        />
       )}
 
       {tab === 'returns' && (() => {

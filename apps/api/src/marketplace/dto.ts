@@ -448,3 +448,98 @@ export class CreateMarketplaceInvoiceDto {
   @IsBoolean()
   sendImmediately?: boolean;
 }
+
+export class PrepareQuickPublishDto {
+  @IsOptional()
+  @IsString()
+  variantId?: string;
+
+  @IsOptional()
+  @IsString()
+  equivalenceGroupId?: string;
+
+  @IsOptional()
+  @IsString()
+  externalCategoryId?: string;
+
+  @IsOptional()
+  @IsString()
+  externalCategoryPath?: string;
+}
+
+export class QuickPublishDto {
+  @IsOptional()
+  @IsString()
+  variantId?: string;
+
+  @IsOptional()
+  @IsString()
+  equivalenceGroupId?: string;
+
+  @IsEnum(MarketplacePublishMode)
+  publishMode!: MarketplacePublishMode;
+
+  @IsNumber()
+  @Min(0.01)
+  salePrice!: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0.01)
+  listPrice?: number;
+
+  @IsOptional()
+  @IsString()
+  externalProductId?: string;
+
+  @IsOptional()
+  @IsString()
+  externalSku?: string;
+
+  @IsOptional()
+  @IsString()
+  externalBarcode?: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsEnum(QcGrade, { each: true })
+  allowedGrades?: QcGrade[];
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  safetyStock?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  softLaunchZeroStock?: boolean;
+
+  @IsOptional()
+  @IsString()
+  externalBrandId?: string;
+
+  @IsOptional()
+  @IsString()
+  externalBrandName?: string;
+
+  @IsOptional()
+  @IsString()
+  externalCategoryId?: string;
+
+  @IsOptional()
+  @IsString()
+  externalCategoryPath?: string;
+
+  @IsOptional()
+  @IsString()
+  shipmentTemplate?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  preparingDay?: number;
+
+  @IsOptional()
+  @IsObject()
+  attributeOverrides?: Record<string, { value?: string; valueId?: string }>;
+}

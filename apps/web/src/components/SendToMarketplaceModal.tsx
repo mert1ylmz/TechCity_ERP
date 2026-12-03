@@ -16,28 +16,18 @@ interface MarketplaceAccountRow {
   defaultSafetyStock?: number;
 }
 
-interface MarketplaceListingSummary {
-  id: string;
-  accountId: string;
-  variantId?: string | null;
-  equivalenceGroupId?: string | null;
-  publishMode: PublishMode;
-  externalProductId?: string | null;
-  externalSku?: string | null;
-  externalBarcode?: string | null;
-  isEnabled: boolean;
-  listingStatus: string;
-  allowedGrades: QcGrade[];
-  safetyStock: number;
-  minAllowedPrice?: number | string | null;
-}
-
-interface CatalogSearchResponse {
-  accountId: string;
-  channel: Channel;
-  barcode: string;
-  supportsOfferMatch: boolean;
-  matches: Array<{
+interface PreparePublishResponse {
+  account: { id: string; channel: Channel; storeName: string };
+  variantId: string;
+  equivalenceGroupId: string | null;
+  productName: string;
+  effectiveSku: string;
+  effectiveBarcode: string;
+  availableStock: number;
+  httpsImageCount: number;
+  supportsCatalogOfferMatch: boolean;
+  recommendedMode: PublishMode;
+  catalogMatches: Array<{
     externalProductId: string;
     barcode: string;
     title: string;
@@ -45,30 +35,48 @@ interface CatalogSearchResponse {
     imageUrl?: string;
     source: 'ERP_CACHE' | 'MARKETPLACE_API';
   }>;
-  suggestedPublishMode: PublishMode;
+  existingListingId: string | null;
+  brand: {
+    status: 'RESOLVED' | 'NEEDS_SELECTION' | 'OPTIONAL';
+    brandId: string | null;
+    brandName: string;
+    externalBrandId?: string;
+    externalBrandName?: string;
+    autoMatched: boolean;
+    candidates: Array<{ externalBrandId: string; name: string }>;
+  };
+  category: {
+    status: 'RESOLVED' | 'NEEDS_SELECTION';
+    erpCategoryId: string;
+    erpCategoryName: string;
+    externalCategoryId?: string;
+    externalCategoryPath?: string;
+    suggestions: Array<{
+      externalCategoryId: string;
+      name: string;
+      path: string;
+      isLeaf: boolean;
+    }>;
+  };
+  requiredAttributes: Array<{
+    externalAttributeId: string;
+    name: string;
+    isRequired: boolean;
+    currentValue?: string;
+    currentValueId?: string;
+    source: 'LISTING_OVERRIDE' | 'VARIANT' | 'TITLE_INFERENCE' | 'CATEGORY_DEFAULT' | 'MISSING';
+    allowCustomValue: boolean;
+    values: Array<{ id: string; name: string }>;
+  }>;
+  suggestedSalePrice: number;
+  suggestedListPrice?: number;
 }
 
-interface ValidationResponse {
-  ready: boolean;
-  publishMode: PublishMode;
-  blockers: string[];
-  warnings: string[];
-  payloadPreview: {
-    externalSku: string;
-    barcode: string;
-    title: string;
-    salePrice: number;
-    listPrice?: number;
-    quantity: number;
-  } | null;
-  offerPreview: {
-    externalProductId: string;
-    externalSku: string;
-    barcode: string;
-    salePrice: number;
-    listPrice?: number;
-    quantity: number;
-  } | null;
+interface ExternalCategorySearchRow {
+  externalCategoryId: string;
+  name: string;
+  path: string;
+  isLeaf: boolean;
 }
 
 export interface SendToMarketplaceVariantOption {
@@ -94,6 +102,14 @@ interface Props {
 
 const ALL_GRADES: QcGrade[] = ['A', 'B', 'C', 'D1', 'D2', 'D3'];
 
+const ATTR_SOURCE_LABEL: Record<string, string> = {
+  LISTING_OVERRIDE: 'Ürüne Özel',
+  VARIANT: 'Varyant Kartı',
+  TITLE_INFERENCE: 'Başlıktan Otomatik',
+  CATEGORY_DEFAULT: 'Kategori Şablonu',
+  MISSING: 'Seçim Gerekli',
+};
+
 export function SendToMarketplaceModal({
   onClose,
   variantOptions,
@@ -103,42 +119,35 @@ export function SendToMarketplaceModal({
   const qc = useQueryClient();
   const isGroupMode = Boolean(equivalenceGroup);
 
-  const [selectedVariantId, setSelectedVariantId] = useState(
-    variantOptions?.[0]?.id ?? '',
-  );
+  const [selectedVariantId, setSelectedVariantId] = useState(variantOptions?.[0]?.id ?? '');
   const selectedVariant = variantOptions?.find((v) => v.id === selectedVariantId) ?? variantOptions?.[0];
 
-  const defaultBarcode = isGroupMode
-    ? equivalenceGroup?.primaryBarcode ?? ''
-    : selectedVariant?.barcodes?.find((b) => b.verified)?.code ??
-      selectedVariant?.barcodes?.[0]?.code ??
-      '';
-  const defaultSku = isGroupMode
-    ? equivalenceGroup?.altCode ?? ''
-    : selectedVariant?.sku ?? '';
-
   const [accountId, setAccountId] = useState('');
-  const [publishMode, setPublishMode] = useState<PublishMode>('CATALOG_MATCH');
+  const [publishMode, setPublishMode] = useState<PublishMode>('NEW_CATALOG');
+  const [salePrice, setSalePrice] = useState('');
+  const [listPrice, setListPrice] = useState('');
   const [externalProductId, setExternalProductId] = useState('');
-  const [externalSku, setExternalSku] = useState(defaultSku);
-  const [externalBarcode, setExternalBarcode] = useState(defaultBarcode);
+  const [externalSku, setExternalSku] = useState('');
+  const [externalBarcode, setExternalBarcode] = useState('');
   const [allowedGrades, setAllowedGrades] = useState<QcGrade[]>(['A', 'B']);
   const [safetyStock, setSafetyStock] = useState('0');
-  const [minAllowedPrice, setMinAllowedPrice] = useState('');
-  const [softLaunchZeroStock, setSoftLaunchZeroStock] = useState(true);
+  const [softLaunchZeroStock, setSoftLaunchZeroStock] = useState(false);
 
-  const [validation, setValidation] = useState<ValidationResponse | null>(null);
+  // Satır içi Marka & Kategori & Özellik Çözümleme Durumları
+  const [pickedBrandId, setPickedBrandId] = useState('');
+  const [pickedBrandName, setPickedBrandName] = useState('');
+  const [pickedCategory, setPickedCategory] = useState<{ id: string; path: string } | null>(null);
+  const [catSearchText, setCatSearchText] = useState('');
+  const [catSearchTrigger, setCatSearchTrigger] = useState('');
+  const [attrValues, setAttrValues] = useState<Record<string, { value: string; valueId?: string }>>({});
+  const [showAdvanced, setShowAdvanced] = useState(false);
+
   const [err, setErr] = useState('');
   const [okMsg, setOkMsg] = useState('');
 
   const accountsQ = useQuery({
     queryKey: ['mp-accounts'],
     queryFn: () => api<MarketplaceAccountRow[]>('/marketplace/accounts'),
-  });
-
-  const listingsQ = useQuery({
-    queryKey: ['mp-listings'],
-    queryFn: () => api<MarketplaceListingSummary[]>('/marketplace/listings'),
   });
 
   const activeAccounts = (accountsQ.data ?? []).filter((a) => a.isActive);
@@ -149,390 +158,613 @@ export function SendToMarketplaceModal({
     }
   }, [accountId, activeAccounts]);
 
+  // Hedef mağaza veya varyant değiştiğinde satır içi seçimleri sıfırla
   useEffect(() => {
-    if (!isGroupMode && selectedVariant) {
-      setExternalSku(selectedVariant.sku);
-      setExternalBarcode(
-        selectedVariant.barcodes?.find((b) => b.verified)?.code ??
-          selectedVariant.barcodes?.[0]?.code ??
-          '',
-      );
-      setValidation(null);
-    }
-  }, [isGroupMode, selectedVariant]);
+    setPickedBrandId('');
+    setPickedBrandName('');
+    setPickedCategory(null);
+    setCatSearchText('');
+    setCatSearchTrigger('');
+    setAttrValues({});
+    setErr('');
+    setOkMsg('');
+  }, [accountId, selectedVariant?.id, equivalenceGroup?.id]);
 
-  const existingListing = (listingsQ.data ?? []).find((l) => {
-    if (l.accountId !== accountId) return false;
-    return isGroupMode
-      ? l.equivalenceGroupId === equivalenceGroup?.id
-      : l.variantId === selectedVariant?.id;
-  });
-
-  useEffect(() => {
-    if (existingListing) {
-      setPublishMode(existingListing.publishMode);
-      setExternalProductId(existingListing.externalProductId ?? '');
-      if (existingListing.externalSku) setExternalSku(existingListing.externalSku);
-      if (existingListing.externalBarcode) setExternalBarcode(existingListing.externalBarcode);
-      if (existingListing.allowedGrades.length > 0) {
-        setAllowedGrades(existingListing.allowedGrades);
-      }
-      setSafetyStock(String(existingListing.safetyStock ?? 0));
-      setMinAllowedPrice(
-        existingListing.minAllowedPrice != null ? String(existingListing.minAllowedPrice) : '',
-      );
-    }
-  }, [existingListing?.id]);
-
-  const catalogSearchQ = useQuery({
-    queryKey: ['mp-catalog-search', accountId, externalBarcode],
+  const prepareQ = useQuery({
+    queryKey: [
+      'mp-prepare-publish',
+      accountId,
+      isGroupMode ? equivalenceGroup?.id : selectedVariant?.id,
+      pickedCategory?.id ?? '',
+    ],
     queryFn: () =>
-      api<CatalogSearchResponse>(
-        `/marketplace/accounts/${accountId}/catalog-search?barcode=${encodeURIComponent(externalBarcode.trim())}`,
+      api<PreparePublishResponse>(`/marketplace/accounts/${accountId}/prepare-publish`, {
+        method: 'POST',
+        body: JSON.stringify({
+          variantId: isGroupMode ? undefined : selectedVariant?.id,
+          equivalenceGroupId: isGroupMode ? equivalenceGroup?.id : undefined,
+          externalCategoryId: pickedCategory?.id,
+          externalCategoryPath: pickedCategory?.path,
+        }),
+      }),
+    enabled: Boolean(accountId && (isGroupMode ? equivalenceGroup?.id : selectedVariant?.id)),
+  });
+
+  const catSearchQ = useQuery({
+    queryKey: ['mp-modal-ext-cats', accountId, catSearchTrigger],
+    queryFn: () =>
+      api<ExternalCategorySearchRow[]>(
+        `/marketplace/accounts/${accountId}/external-categories?search=${encodeURIComponent(catSearchTrigger)}`,
       ),
-    enabled: Boolean(accountId && externalBarcode.trim()),
+    enabled: Boolean(accountId && catSearchTrigger.trim()),
   });
 
   useEffect(() => {
-    if (!existingListing && catalogSearchQ.data) {
-      setPublishMode(catalogSearchQ.data.suggestedPublishMode);
-      if (catalogSearchQ.data.matches.length > 0 && !externalProductId) {
-        setExternalProductId(catalogSearchQ.data.matches[0].externalProductId);
-      }
+    const p = prepareQ.data;
+    if (!p) return;
+    setPublishMode(p.recommendedMode);
+    setExternalSku(p.effectiveSku || '');
+    setExternalBarcode(p.effectiveBarcode || '');
+    if (p.catalogMatches.length > 0 && !externalProductId) {
+      setExternalProductId(p.catalogMatches[0].externalProductId);
     }
-  }, [catalogSearchQ.data, existingListing]);
-
-  async function ensureListingSaved(): Promise<string> {
-    if (!accountId) throw new Error('Lütfen hedef pazaryeri mağazasını seçin.');
-    if (!isGroupMode && !selectedVariant?.id) throw new Error('Varyant seçilmelidir.');
-
-    const payload = {
-      publishMode,
-      externalProductId: externalProductId.trim() || undefined,
-      externalSku: externalSku.trim() || undefined,
-      externalBarcode: externalBarcode.trim() || undefined,
-      allowedGrades,
-      safetyStock: Number(safetyStock) || 0,
-      minAllowedPrice: minAllowedPrice.trim() ? Number(minAllowedPrice) : undefined,
-    };
-
-    if (existingListing) {
-      const updated = await api<{ id: string }>(`/marketplace/listings/${existingListing.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify(payload),
-      });
-      return updated.id;
+    if (p.suggestedSalePrice > 0) {
+      setSalePrice(String(p.suggestedSalePrice));
+    } else if (selectedVariant?.salePrice != null && Number(selectedVariant.salePrice) > 0) {
+      setSalePrice(String(selectedVariant.salePrice));
+    }
+    if (p.suggestedListPrice && p.suggestedListPrice > 0) {
+      setListPrice(String(p.suggestedListPrice));
+    }
+    setSoftLaunchZeroStock(p.availableStock <= 0);
+    if (p.brand.externalBrandId) {
+      setPickedBrandId(p.brand.externalBrandId);
+      setPickedBrandName(p.brand.externalBrandName || p.brand.brandName);
+    }
+    if (p.category.status === 'NEEDS_SELECTION' && !catSearchText) {
+      setCatSearchText(p.category.erpCategoryName);
     }
 
-    const created = await api<{ id: string }>('/marketplace/listings', {
-      method: 'POST',
-      body: JSON.stringify({
-        accountId,
-        variantId: isGroupMode ? undefined : selectedVariant?.id,
-        equivalenceGroupId: isGroupMode ? equivalenceGroup?.id : undefined,
-        isEnabled: false,
-        ...payload,
-      }),
-    });
-    return created.id;
-  }
+    const nextAttrs: Record<string, { value: string; valueId?: string }> = {};
+    for (const a of p.requiredAttributes) {
+      nextAttrs[a.externalAttributeId] = {
+        value: a.currentValue ?? '',
+        valueId: a.currentValueId,
+      };
+    }
+    setAttrValues(nextAttrs);
+  }, [prepareQ.data]);
 
-  const validateMut = useMutation({
+  const quickPublishMut = useMutation({
     mutationFn: async () => {
-      const listingId = await ensureListingSaved();
-      return api<ValidationResponse>(
-        `/marketplace/listings/${listingId}/validate-publish?softLaunchZeroStock=${softLaunchZeroStock}`,
+      if (!accountId) throw new Error('Hedef mağaza seçilmelidir.');
+      const priceNum = Number(salePrice);
+      if (!Number.isFinite(priceNum) || priceNum <= 0) {
+        throw new Error('Satışa açmak için 0’dan büyük bir satış fiyatı girmelisiniz.');
+      }
+
+      const p = prepareQ.data;
+      if (publishMode === 'NEW_CATALOG') {
+        if (p?.brand.status === 'NEEDS_SELECTION' && !pickedBrandId.trim()) {
+          throw new Error('Marka eşleşmesi zorunludur. Listeden markayı seçin.');
+        }
+        if (p?.category.status === 'NEEDS_SELECTION' && !pickedCategory?.id) {
+          throw new Error('Kategori eşleşmesi zorunludur. Önerilerden veya arayarak bir kategori seçin.');
+        }
+        const missingAttr = (p?.requiredAttributes ?? []).find((a) => {
+          if (!a.isRequired) return false;
+          const draft = attrValues[a.externalAttributeId];
+          return !draft?.value?.trim() && !draft?.valueId?.trim();
+        });
+        if (missingAttr) {
+          throw new Error(`Zorunlu kategori özelliği eksik: ${missingAttr.name}`);
+        }
+      }
+
+      const attributeOverrides: Record<string, { value?: string; valueId?: string }> = {};
+      for (const a of p?.requiredAttributes ?? []) {
+        const draft = attrValues[a.externalAttributeId];
+        if (!draft?.value?.trim() && !draft?.valueId?.trim()) continue;
+        let matchedId = draft.valueId;
+        if (!matchedId && draft.value && a.values.length > 0) {
+          const hit = a.values.find(
+            (v) => v.name.trim().toLocaleLowerCase('tr-TR') === draft.value.trim().toLocaleLowerCase('tr-TR'),
+          );
+          if (hit) matchedId = hit.id;
+        }
+        attributeOverrides[a.externalAttributeId] = {
+          value: draft.value.trim() || undefined,
+          valueId: matchedId || undefined,
+        };
+      }
+
+      return api<{ listingId: string; status?: string; batchId?: string; message?: string }>(
+        `/marketplace/accounts/${accountId}/quick-publish`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            variantId: isGroupMode ? undefined : selectedVariant?.id,
+            equivalenceGroupId: isGroupMode ? equivalenceGroup?.id : undefined,
+            publishMode,
+            salePrice: priceNum,
+            listPrice: listPrice.trim() && Number(listPrice) > 0 ? Number(listPrice) : undefined,
+            externalProductId: externalProductId.trim() || undefined,
+            externalSku: externalSku.trim() || undefined,
+            externalBarcode: externalBarcode.trim() || undefined,
+            allowedGrades,
+            safetyStock: Number(safetyStock) || 0,
+            softLaunchZeroStock,
+            externalBrandId: pickedBrandId.trim() || undefined,
+            externalBrandName: pickedBrandName.trim() || undefined,
+            externalCategoryId: pickedCategory?.id || p?.category.externalCategoryId,
+            externalCategoryPath: pickedCategory?.path || p?.category.externalCategoryPath,
+            attributeOverrides,
+          }),
+        },
       );
     },
     onSuccess: (res) => {
-      setErr('');
-      setOkMsg('');
-      setValidation(res);
       qc.invalidateQueries({ queryKey: ['mp-listings'] });
-    },
-    onError: (e: Error) => {
-      setOkMsg('');
-      setErr(e.message);
-    },
-  });
-
-  const publishMut = useMutation({
-    mutationFn: async () => {
-      const listingId = await ensureListingSaved();
-      const val = await api<ValidationResponse>(
-        `/marketplace/listings/${listingId}/validate-publish?softLaunchZeroStock=${softLaunchZeroStock}`,
-      );
-      setValidation(val);
-      if (!val.ready) {
-        throw new Error(val.blockers.join(' | '));
-      }
-      return api<{
-        listingId: string;
-        publishMode: PublishMode;
-        batchResult: { externalBatchId: string; syncJobId: string; status: string };
-      }>(`/marketplace/listings/${listingId}/publish`, {
-        method: 'POST',
-        body: JSON.stringify({ softLaunchZeroStock }),
-      });
-    },
-    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['mp-dashboard'] });
+      qc.invalidateQueries({ queryKey: ['mp-category-mappings'] });
+      qc.invalidateQueries({ queryKey: ['mp-brand-mappings'] });
       setErr('');
       setOkMsg(
-        `Yayınlama kuyruğuna alındı (${res.publishMode === 'CATALOG_MATCH' ? 'Mod A — Teklif Bağlama' : 'Mod B — Yeni Kart'}). Batch: ${res.batchResult.externalBatchId || res.batchResult.syncJobId}`,
+        res.message ||
+          `Ürün başarıyla pazaryerine gönderildi${res.batchId ? ` (Batch: ${res.batchId})` : ''}.`,
       );
+    },
+    onError: (e: Error) => setErr(e.message),
+  });
+
+  const saveDraftMut = useMutation({
+    mutationFn: async () => {
+      if (!accountId) throw new Error('Hedef mağaza seçilmelidir.');
+      const payload = {
+        publishMode,
+        externalProductId: externalProductId.trim() || undefined,
+        externalSku: externalSku.trim() || undefined,
+        externalBarcode: externalBarcode.trim() || undefined,
+        allowedGrades,
+        safetyStock: Number(safetyStock) || 0,
+      };
+      if (prepareQ.data?.existingListingId) {
+        return api<{ id: string }>(`/marketplace/listings/${prepareQ.data.existingListingId}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+      }
+      return api<{ id: string }>('/marketplace/listings', {
+        method: 'POST',
+        body: JSON.stringify({
+          accountId,
+          variantId: isGroupMode ? undefined : selectedVariant?.id,
+          equivalenceGroupId: isGroupMode ? equivalenceGroup?.id : undefined,
+          ...payload,
+        }),
+      });
+    },
+    onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['mp-listings'] });
-      qc.invalidateQueries({ queryKey: ['mp-jobs'] });
-      qc.invalidateQueries({ queryKey: ['mp-summary'] });
+      setErr('');
+      setOkMsg('Listeleme taslağı kaydedildi.');
     },
-    onError: (e: Error) => {
-      setOkMsg('');
-      setErr(e.message);
-    },
+    onError: (e: Error) => setErr(e.message),
   });
 
   const toggleGrade = (g: QcGrade) => {
-    setAllowedGrades((prev) =>
-      prev.includes(g) ? (prev.length > 1 ? prev.filter((x) => x !== g) : prev) : [...prev, g],
-    );
+    setAllowedGrades((prev) => (prev.includes(g) ? prev.filter((x) => x !== g) : [...prev, g]));
   };
+
+  const p = prepareQ.data;
+  const requiredList = p?.requiredAttributes ?? [];
+  const requiredReadyCount = requiredList.filter((a) => {
+    const d = attrValues[a.externalAttributeId];
+    return Boolean(d?.value?.trim() || d?.valueId?.trim());
+  }).length;
+  const brandOk = !p || p.brand.status !== 'NEEDS_SELECTION' || Boolean(pickedBrandId.trim());
+  const catOk = !p || p.category.status === 'RESOLVED' || Boolean(pickedCategory?.id);
+  const attrsOk = requiredList.length === 0 || requiredReadyCount === requiredList.length;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div
-        className="modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Mağazaya Ürün Gönder"
-        style={{ maxWidth: 640, width: '96%', maxHeight: '90vh', overflowY: 'auto' }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <h2>Mağazaya Ürün Gönder</h2>
-        <p className="muted" style={{ fontSize: 12.5, marginTop: -4 }}>
-          {isGroupMode ? (
-            <>
-              Eşdeğerlik Grubu: <strong>{equivalenceGroup?.altCode}</strong> — {equivalenceGroup?.canonicalName}
-            </>
-          ) : (
-            <>
-              Ürün: <strong>{productName}</strong>
-            </>
-          )}
-        </p>
+      <div className="modal" style={{ maxWidth: 740, maxHeight: '90vh', overflowY: 'auto' }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+          <div>
+            <h2 style={{ margin: 0 }}>Hızlı Pazaryerinde Satışa Aç</h2>
+            <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
+              {isGroupMode
+                ? `Eşdeğerlik Grubu: ${equivalenceGroup?.altCode} — ${equivalenceGroup?.canonicalName}`
+                : productName || p?.productName || selectedVariant?.sku}
+            </div>
+          </div>
+          <button type="button" className="sm" onClick={onClose}>
+            ✕ Kapat
+          </button>
+        </div>
 
-        {err && <div className="alert error" style={{ marginBottom: 12 }}>{err}</div>}
-        {okMsg && <div className="alert success" style={{ marginBottom: 12 }}>{okMsg}</div>}
+        {err && <div className="error" style={{ marginBottom: 10 }}>{err}</div>}
+        {okMsg && (
+          <div
+            style={{
+              background: 'var(--ok-bg)',
+              color: 'var(--ok)',
+              border: '1px solid var(--ok-border)',
+              borderRadius: 8,
+              padding: '10px 12px',
+              marginBottom: 10,
+              fontSize: 13,
+              fontWeight: 500,
+            }}
+          >
+            {okMsg}
+          </div>
+        )}
 
-        {!isGroupMode && variantOptions && variantOptions.length > 1 && (
-          <div className="field">
-            <label>Varyant</label>
-            <select value={selectedVariantId} onChange={(e) => setSelectedVariantId(e.target.value)}>
-              {variantOptions.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.sku} {v.name ? `— ${v.name}` : ''}
+        {/* Hedef Mağaza & Varyant */}
+        <div className="row" style={{ marginBottom: 12 }}>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label>Hedef Pazaryeri Mağazası *</label>
+            <select value={accountId} onChange={(e) => setAccountId(e.target.value)}>
+              {activeAccounts.length === 0 && <option value="">Aktif mağaza bulunamadı</option>}
+              {activeAccounts.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.channel} — {a.storeName} {a.isKillSwitchOn ? '(Kill Switch Aktif)' : ''}
                 </option>
               ))}
             </select>
           </div>
-        )}
-
-        <div className="field">
-          <label>Hedef Pazaryeri Mağazası *</label>
-          <select
-            value={accountId}
-            onChange={(e) => {
-              setAccountId(e.target.value);
-              setValidation(null);
-            }}
-          >
-            {activeAccounts.length === 0 && <option value="">Aktif mağaza bulunamadı</option>}
-            {activeAccounts.map((acc) => (
-              <option key={acc.id} value={acc.id}>
-                {acc.channel} — {acc.storeName}
-                {acc.isKillSwitchOn ? ' (Kill Switch Açık)' : ''}
-              </option>
-            ))}
-          </select>
-          {existingListing && (
-            <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
-              Bu mağaza için mevcut listeleme bulundu ({existingListing.listingStatus}) — ayarlar güncellenip yayınlanır.
+          {!isGroupMode && variantOptions && variantOptions.length > 1 && (
+            <div className="field" style={{ marginBottom: 0 }}>
+              <label>Varyant</label>
+              <select value={selectedVariant?.id ?? ''} onChange={(e) => setSelectedVariantId(e.target.value)}>
+                {variantOptions.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.sku} {v.name ? `— ${v.name}` : ''}
+                  </option>
+                ))}
+              </select>
             </div>
           )}
         </div>
 
-        <div className="field">
-          <label>Yayınlama Şekli</label>
-          <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 500 }}>
-              <input
-                type="radio"
-                name="mpPublishMode"
-                checked={publishMode === 'CATALOG_MATCH'}
-                onChange={() => setPublishMode('CATALOG_MATCH')}
-              />
-              Pazaryerinde Zaten Var (Mevcut Ürüne Teklif Ver)
-            </label>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 500 }}>
-              <input
-                type="radio"
-                name="mpPublishMode"
-                checked={publishMode === 'NEW_CATALOG'}
-                onChange={() => setPublishMode('NEW_CATALOG')}
-              />
-              Pazaryerinde Yok (Yeni Ürün Kartı Aç)
-            </label>
+        {prepareQ.isLoading && (
+          <div className="sub-card" style={{ marginBottom: 12 }}>
+            <div className="muted" style={{ fontSize: 13 }}>
+              Marka, kategori, barkod eşleşmesi ve zorunlu özellikler otomatik çözümleniyor…
+            </div>
           </div>
-        </div>
+        )}
 
-        {catalogSearchQ.data && catalogSearchQ.data.matches.length > 0 && (
-          <div
-            style={{
-              padding: 10,
-              borderRadius: 8,
-              border: '1px solid #bfdbfe',
-              background: '#eff6ff',
-              marginBottom: 12,
-              fontSize: 12.5,
-            }}
-          >
-            <strong>Bulunan Katalog Eşleşmeleri ({catalogSearchQ.data.matches.length}):</strong>
-            <div style={{ display: 'grid', gap: 6, marginTop: 6 }}>
-              {catalogSearchQ.data.matches.map((m) => (
-                <div
-                  key={`${m.externalProductId}:${m.barcode}`}
-                  style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}
+        {p && (
+          <>
+            {/* Otomatik Hazırlık Özeti */}
+            <div
+              className="sub-card"
+              style={{
+                marginBottom: 12,
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 8,
+              }}
+            >
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <span className={`badge ${brandOk ? 'ok' : 'warn'}`}>
+                  Marka: {brandOk ? (pickedBrandName || p.brand.externalBrandName || p.brand.brandName || 'OK') : 'Seçim Gerekli'} {brandOk ? '✓' : ''}
+                  {p.brand.autoMatched ? ' (Oto)' : ''}
+                </span>
+                <span className={`badge ${catOk ? 'ok' : 'warn'}`}>
+                  Kategori: {catOk ? 'Hazır ✓' : 'Seçim Gerekli'}
+                </span>
+                {publishMode === 'NEW_CATALOG' && (
+                  <span className={`badge ${attrsOk ? 'ok' : 'warn'}`}>
+                    Özellik: {requiredReadyCount}/{requiredList.length}
+                  </span>
+                )}
+                <span className={`badge ${p.availableStock > 0 ? 'info' : 'neutral'}`}>
+                  Stok: {p.availableStock}
+                </span>
+                <span className={`badge ${p.httpsImageCount > 0 ? 'ok' : 'danger'}`}>
+                  HTTPS Görsel: {p.httpsImageCount}
+                </span>
+              </div>
+              {p.supportsCatalogOfferMatch && (
+                <select
+                  className="sm"
+                  style={{ width: 'auto' }}
+                  value={publishMode}
+                  onChange={(e) => setPublishMode(e.target.value as PublishMode)}
                 >
-                  <div>
-                    <span className="badge info">{m.source}</span> <strong>{m.externalProductId}</strong> — {m.title}
+                  <option value="CATALOG_MATCH">Mod A · Kataloğa Bağla</option>
+                  <option value="NEW_CATALOG">Mod B · Yeni Ürün Aç</option>
+                </select>
+              )}
+            </div>
+
+            {p.httpsImageCount === 0 && publishMode === 'NEW_CATALOG' && (
+              <div className="error" style={{ marginBottom: 12, fontSize: 12.5 }}>
+                Üründe kalıcı HTTPS görseli bulunamadı. Ürün kartına görsel eklemeden Mod B yayını yapılamaz.
+              </div>
+            )}
+
+            {/* Mod A Eşleşmeleri */}
+            {publishMode === 'CATALOG_MATCH' && p.catalogMatches.length > 0 && (
+              <div className="sub-card" style={{ marginBottom: 12 }}>
+                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>
+                  Mevcut Katalog Eşleşmesi (Buybox)
+                </div>
+                <div style={{ display: 'grid', gap: 6 }}>
+                  {p.catalogMatches.slice(0, 3).map((m) => (
+                    <button
+                      key={m.externalProductId}
+                      type="button"
+                      onClick={() => setExternalProductId(m.externalProductId)}
+                      style={{
+                        textAlign: 'left',
+                        padding: '7px 10px',
+                        borderRadius: 6,
+                        border:
+                          externalProductId === m.externalProductId
+                            ? '1.5px solid var(--accent)'
+                            : '1px solid var(--border)',
+                        background:
+                          externalProductId === m.externalProductId ? 'var(--accent-soft)' : 'var(--surface)',
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <strong>{m.externalProductId}</strong> — {m.title}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Satır İçi Marka Seçimi (yalnızca çözümlenemediyse) */}
+            {publishMode === 'NEW_CATALOG' && p.brand.status === 'NEEDS_SELECTION' && (
+              <div className="sub-card" style={{ marginBottom: 12 }}>
+                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>
+                  Marka Eşleşmesi Seçin ({p.brand.brandName || 'Marka'})
+                </div>
+                {p.brand.candidates.length > 0 && (
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                    {p.brand.candidates.map((c) => (
+                      <button
+                        key={c.externalBrandId}
+                        type="button"
+                        className={`sm ${pickedBrandId === c.externalBrandId ? 'primary' : ''}`}
+                        onClick={() => {
+                          setPickedBrandId(c.externalBrandId);
+                          setPickedBrandName(c.name);
+                        }}
+                      >
+                        {c.name} (#{c.externalBrandId})
+                      </button>
+                    ))}
                   </div>
+                )}
+                <input
+                  value={pickedBrandId}
+                  onChange={(e) => setPickedBrandId(e.target.value)}
+                  placeholder="Pazaryeri Sayısal Marka ID (Örn. 1043)"
+                />
+              </div>
+            )}
+
+            {/* Satır İçi Kategori Seçimi (yalnızca eşleştirilmemişse) */}
+            {publishMode === 'NEW_CATALOG' && p.category.status === 'NEEDS_SELECTION' && (
+              <div className="sub-card" style={{ marginBottom: 12 }}>
+                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>
+                  Kategori Eşleştir ({p.category.erpCategoryName})
+                </div>
+                <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+                  <input
+                    value={catSearchText}
+                    onChange={(e) => setCatSearchText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        setCatSearchTrigger(catSearchText.trim() || ' ');
+                      }
+                    }}
+                    placeholder="Pazaryeri kategorisi ara…"
+                    style={{ flex: 1 }}
+                  />
                   <button
                     type="button"
                     className="sm"
-                    onClick={() => {
-                      setPublishMode('CATALOG_MATCH');
-                      setExternalProductId(m.externalProductId);
-                    }}
+                    onClick={() => setCatSearchTrigger(catSearchText.trim() || ' ')}
                   >
-                    Seç
+                    {catSearchQ.isFetching ? 'Aranıyor…' : 'Ara'}
                   </button>
                 </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-          <div className="field">
-            <label>Pazaryeri SKU *</label>
-            <input value={externalSku} onChange={(e) => setExternalSku(e.target.value)} />
-          </div>
-          <div className="field">
-            <label>Barkod (EAN) *</label>
-            <input value={externalBarcode} onChange={(e) => setExternalBarcode(e.target.value)} />
-          </div>
-        </div>
-
-        {publishMode === 'CATALOG_MATCH' && (
-          <div className="field">
-            <label>Harici Katalog Kodu (ASIN / HB SKU / Listing ID)</label>
-            <input
-              value={externalProductId}
-              onChange={(e) => setExternalProductId(e.target.value)}
-              placeholder="Örn: B0..., HBCV..., ListingID"
-            />
-          </div>
-        )}
-
-        <div className="field">
-          <label>İzin Verilen QC Dereceleri</label>
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-            {ALL_GRADES.map((g) => (
-              <label key={g} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                <input
-                  type="checkbox"
-                  checked={allowedGrades.includes(g)}
-                  onChange={() => toggleGrade(g)}
-                />
-                {g}
-              </label>
-            ))}
-          </div>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-          <div className="field">
-            <label>Güvenlik Stoğu</label>
-            <input
-              type="number"
-              min={0}
-              value={safetyStock}
-              onChange={(e) => setSafetyStock(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label>Minimum Fiyat Kilidi (TL, Opsiyonel)</label>
-            <input
-              type="number"
-              min={0}
-              step="0.01"
-              value={minAllowedPrice}
-              onChange={(e) => setMinAllowedPrice(e.target.value)}
-            />
-          </div>
-        </div>
-
-        <div className="field">
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <input
-              type="checkbox"
-              checked={softLaunchZeroStock}
-              onChange={(e) => setSoftLaunchZeroStock(e.target.checked)}
-            />
-            Önce Stoksuz (0) Test Yayını Yap (canlı sayfayı kontrol ettikten sonra stoğu aç)
-          </label>
-        </div>
-
-        {validation && (
-          <div
-            style={{
-              padding: 12,
-              borderRadius: 8,
-              border: `1px solid ${validation.ready ? '#86efac' : '#fca5a5'}`,
-              background: validation.ready ? '#f0fdf4' : '#fef2f2',
-              marginBottom: 12,
-              fontSize: 12.5,
-            }}
-          >
-            <div>
-              <strong>Ön Kontrol Sonucu:</strong>{' '}
-              <span className={`badge ${validation.ready ? 'success' : 'danger'}`}>
-                {validation.ready ? 'Yayına Hazır' : 'Engel Var'}
-              </span>
-            </div>
-            {(validation.payloadPreview || validation.offerPreview) && (
-              <div style={{ marginTop: 6 }}>
-                Hesaplanan Fiyat:{' '}
-                <strong>
-                  {(validation.offerPreview ?? validation.payloadPreview)!.salePrice.toFixed(2)} TL
-                </strong>{' '}
-                · Gönderilecek Stok:{' '}
-                <strong>{(validation.offerPreview ?? validation.payloadPreview)!.quantity}</strong>
+                <div style={{ maxHeight: 150, overflowY: 'auto', display: 'grid', gap: 4 }}>
+                  {(catSearchQ.data ?? p.category.suggestions).map((s) => (
+                    <button
+                      key={s.externalCategoryId}
+                      type="button"
+                      onClick={() => setPickedCategory({ id: s.externalCategoryId, path: s.path })}
+                      style={{
+                        textAlign: 'left',
+                        padding: '6px 9px',
+                        borderRadius: 6,
+                        border:
+                          pickedCategory?.id === s.externalCategoryId
+                            ? '1px solid var(--accent)'
+                            : '1px solid var(--border)',
+                        background:
+                          pickedCategory?.id === s.externalCategoryId
+                            ? 'var(--accent-soft)'
+                            : 'var(--surface)',
+                        fontSize: 12,
+                      }}
+                    >
+                      <code>{s.externalCategoryId}</code> — {s.path} {s.isLeaf ? '✓' : ''}
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
-            {validation.blockers.length > 0 && (
-              <ul style={{ margin: '6px 0 0 18px', color: '#991b1b' }}>
-                {validation.blockers.map((b, idx) => (
-                  <li key={idx}>{b}</li>
-                ))}
-              </ul>
+
+            {/* Ürüne Özel Zorunlu Özellikler */}
+            {publishMode === 'NEW_CATALOG' && requiredList.length > 0 && (
+              <div className="sub-card" style={{ marginBottom: 12 }}>
+                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8 }}>
+                  Zorunlu Kategori Özellikleri ({requiredReadyCount}/{requiredList.length} hazır)
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  {requiredList.map((attr) => {
+                    const draft = attrValues[attr.externalAttributeId] ?? { value: '' };
+                    const datalistId = `quick-attr-${attr.externalAttributeId}`;
+                    const isFilled = Boolean(draft.value.trim() || draft.valueId?.trim());
+                    return (
+                      <div key={attr.externalAttributeId} className="field" style={{ marginBottom: 0 }}>
+                        <label style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                          <span>{attr.name} *</span>
+                          <span className="muted" style={{ fontWeight: 400, fontSize: 11 }}>
+                            {isFilled ? ATTR_SOURCE_LABEL[attr.source] || 'Hazır' : 'Eksik'}
+                          </span>
+                        </label>
+                        <input
+                          list={attr.values.length > 0 ? datalistId : undefined}
+                          value={draft.value}
+                          onChange={(e) => {
+                            const nextVal = e.target.value;
+                            const hit = attr.values.find(
+                              (v) => v.name.trim().toLocaleLowerCase('tr-TR') === nextVal.trim().toLocaleLowerCase('tr-TR'),
+                            );
+                            setAttrValues((prev) => ({
+                              ...prev,
+                              [attr.externalAttributeId]: {
+                                value: nextVal,
+                                valueId: hit?.id,
+                              },
+                            }));
+                          }}
+                          placeholder={
+                            attr.values.length > 0
+                              ? `${attr.values.length} değerden seçin (Örn. ${attr.values[0].name})`
+                              : `${attr.name} değeri girin`
+                          }
+                          style={{
+                            borderColor: isFilled ? undefined : 'var(--warn)',
+                          }}
+                        />
+                        {attr.values.length > 0 && (
+                          <datalist id={datalistId}>
+                            {attr.values.map((v) => (
+                              <option key={v.id} value={v.name} />
+                            ))}
+                          </datalist>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             )}
-            {validation.warnings.length > 0 && (
-              <ul style={{ margin: '6px 0 0 18px', color: '#92400e' }}>
-                {validation.warnings.map((w, idx) => (
-                  <li key={idx}>{w}</li>
-                ))}
-              </ul>
+
+            {/* Fiyat & Stok */}
+            <div className="row" style={{ marginBottom: 10 }}>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label>Satış Fiyatı (TRY) *</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  value={salePrice}
+                  onChange={(e) => setSalePrice(e.target.value)}
+                  placeholder="Örn. 1499.90"
+                />
+              </div>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label>Liste / Üstü Çizili Fiyat (Opsiyonel)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  value={listPrice}
+                  onChange={(e) => setListPrice(e.target.value)}
+                  placeholder="Örn. 1799.90"
+                />
+              </div>
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 8,
+                marginBottom: 12,
+              }}
+            >
+              <label className="check-inline" style={{ margin: 0, fontSize: 12.5 }}>
+                <input
+                  type="checkbox"
+                  checked={softLaunchZeroStock}
+                  onChange={(e) => setSoftLaunchZeroStock(e.target.checked)}
+                />
+                <span>İlk açılışta 0 stok ile aç (Soft Launch)</span>
+              </label>
+              <button
+                type="button"
+                className="sm"
+                onClick={() => setShowAdvanced((v) => !v)}
+              >
+                {showAdvanced ? 'Gelişmiş Ayarları Gizle' : 'Gelişmiş (SKU / Barkod / KK)'}
+              </button>
+            </div>
+
+            {showAdvanced && (
+              <div className="sub-card" style={{ marginBottom: 12 }}>
+                <div className="row" style={{ marginBottom: 8 }}>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Pazaryeri SKU</label>
+                    <input value={externalSku} onChange={(e) => setExternalSku(e.target.value)} />
+                  </div>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Barkod</label>
+                    <input value={externalBarcode} onChange={(e) => setExternalBarcode(e.target.value)} />
+                  </div>
+                </div>
+                <div className="row" style={{ marginBottom: 8 }}>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Katalog Kodu (HB SKU / ASIN)</label>
+                    <input
+                      value={externalProductId}
+                      onChange={(e) => setExternalProductId(e.target.value)}
+                      placeholder="Opsiyonel"
+                    />
+                  </div>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>Güvenlik Stoğu (Tampon)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={safetyStock}
+                      onChange={(e) => setSafetyStock(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <span className="muted" style={{ fontSize: 12 }}>İzinli KK:</span>
+                  {ALL_GRADES.map((g) => (
+                    <button
+                      key={g}
+                      type="button"
+                      className={`sm ${allowedGrades.includes(g) ? 'primary' : ''}`}
+                      onClick={() => toggleGrade(g)}
+                    >
+                      {g}
+                    </button>
+                  ))}
+                </div>
+              </div>
             )}
-          </div>
+          </>
         )}
 
         <div className="modal-actions">
@@ -541,18 +773,18 @@ export function SendToMarketplaceModal({
           </button>
           <button
             type="button"
-            disabled={validateMut.isPending || publishMut.isPending || activeAccounts.length === 0}
-            onClick={() => validateMut.mutate()}
+            disabled={!accountId || saveDraftMut.isPending}
+            onClick={() => saveDraftMut.mutate()}
           >
-            {validateMut.isPending ? 'Kontrol Ediliyor…' : 'Ön Kontrol Yap'}
+            {saveDraftMut.isPending ? 'Kaydediliyor…' : 'Taslak Kaydet'}
           </button>
           <button
             type="button"
             className="primary"
-            disabled={validateMut.isPending || publishMut.isPending || activeAccounts.length === 0}
-            onClick={() => publishMut.mutate()}
+            disabled={!accountId || prepareQ.isLoading || quickPublishMut.isPending}
+            onClick={() => quickPublishMut.mutate()}
           >
-            {publishMut.isPending ? 'Yayınlanıyor…' : 'Pazaryerine Yayınla'}
+            {quickPublishMut.isPending ? 'Pazaryerine Gönderiliyor…' : 'Hemen Satışa Aç (Yayınla)'}
           </button>
         </div>
       </div>

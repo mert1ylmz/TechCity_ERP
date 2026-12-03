@@ -1,10 +1,18 @@
-import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import {
   BarcodeType,
+  LocationType,
   MarketplaceChannel,
   MarketplaceListingStatus,
   MarketplacePublishMode,
   MarketplaceSyncJobStatus,
+  QcGrade,
+  UnitStatus,
 } from '@prisma/client';
 import { AuditContext, AuditService } from '../../audit/audit.service';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -12,7 +20,10 @@ import { AdapterRegistryService } from '../core/adapter-registry.service';
 import { MarketplaceEventsService } from '../events/marketplace-events.service';
 import {
   BatchSubmissionResult,
+  ExternalAttributeDef,
+  ExternalBrand,
   ExternalCatalogMatch,
+  ExternalCategoryNode,
   NormalizedCatalogPayload,
   NormalizedOfferPayload,
 } from '../interfaces/marketplace.interfaces';
@@ -219,25 +230,55 @@ export class MarketplacePublishService {
     }
 
     const variantAttrs = (refVariant.attributes ?? {}) as Record<string, unknown>;
+    const rawOverrides =
+      custom.attributeOverrides && typeof custom.attributeOverrides === 'object'
+        ? (custom.attributeOverrides as Record<string, unknown>)
+        : {};
     const resolvedAttributes: Array<{ attributeId: string; valueId?: string; customValue?: string }> = [];
+    const handledAttrIds = new Set<string>();
 
     if (catMapping) {
       for (const attrMap of catMapping.attributeMappings) {
+        handledAttrIds.add(attrMap.externalAttributeId);
+        const overrideEntry = rawOverrides[attrMap.externalAttributeId];
+        const overrideObj =
+          overrideEntry && typeof overrideEntry === 'object'
+            ? (overrideEntry as { value?: unknown; valueId?: unknown })
+            : undefined;
+        const overrideVal =
+          typeof overrideEntry === 'string'
+            ? overrideEntry.trim()
+            : typeof overrideObj?.value === 'string'
+              ? overrideObj.value.trim()
+              : undefined;
+        const overrideValId =
+          overrideObj?.valueId != null && String(overrideObj.valueId).trim()
+            ? String(overrideObj.valueId).trim()
+            : undefined;
+
         const rawVal = attrMap.erpAttributeKey ? variantAttrs[attrMap.erpAttributeKey] : undefined;
         const valueMap = (attrMap.valueMapJson ?? {}) as Record<string, string>;
         const rawStr = rawVal != null && String(rawVal).trim() ? String(rawVal).trim() : undefined;
-        const valueFromMap = rawStr ? valueMap[rawStr] : undefined;
-        const mappedVal = valueFromMap || rawStr || attrMap.defaultValue || undefined;
+        const mappedVal = overrideVal || rawStr || attrMap.defaultValue || undefined;
 
-        if (attrMap.isRequired && !mappedVal) {
+        if (attrMap.isRequired && !mappedVal && !overrideValId) {
           blockers.push(`Zorunlu kategori özelliği eksik: ${attrMap.externalAttributeName}`);
+        } else if (overrideValId && /^\d+$/.test(overrideValId)) {
+          resolvedAttributes.push({
+            attributeId: attrMap.externalAttributeId,
+            valueId: overrideValId,
+          });
         } else if (mappedVal) {
+          const matchedMapKey = Object.keys(valueMap).find(
+            (k) => k.trim().toLocaleLowerCase('tr-TR') === mappedVal.trim().toLocaleLowerCase('tr-TR'),
+          );
+          const valueFromMap = valueMap[mappedVal] ?? (matchedMapKey ? valueMap[matchedMapKey] : undefined);
           const isNumericValueId = Boolean(valueFromMap && /^\d+$/.test(String(valueFromMap).trim()));
           resolvedAttributes.push(
             isNumericValueId
               ? {
                   attributeId: attrMap.externalAttributeId,
-                  valueId: String(mappedVal).trim(),
+                  valueId: String(valueFromMap).trim(),
                 }
               : {
                   attributeId: attrMap.externalAttributeId,
@@ -245,6 +286,18 @@ export class MarketplacePublishService {
                 },
           );
         }
+      }
+    }
+
+    for (const [extAttrId, entry] of Object.entries(rawOverrides)) {
+      if (handledAttrIds.has(extAttrId)) continue;
+      const obj = entry && typeof entry === 'object' ? (entry as { value?: unknown; valueId?: unknown }) : undefined;
+      const valStr = typeof entry === 'string' ? entry.trim() : typeof obj?.value === 'string' ? obj.value.trim() : '';
+      const valId = obj?.valueId != null ? String(obj.valueId).trim() : '';
+      if (valId && /^\d+$/.test(valId)) {
+        resolvedAttributes.push({ attributeId: extAttrId, valueId: valId });
+      } else if (valStr) {
+        resolvedAttributes.push({ attributeId: extAttrId, customValue: valStr });
       }
     }
 
@@ -692,5 +745,634 @@ export class MarketplacePublishService {
     }
 
     return { checked: submitted.length, completed, failed, inProgress };
+  }
+
+  async prepareQuickPublish(
+    accountId: string,
+    params: {
+      variantId?: string;
+      equivalenceGroupId?: string;
+      externalCategoryId?: string;
+      externalCategoryPath?: string;
+    },
+  ) {
+    const account = await this.prisma.marketplaceAccount.findUnique({ where: { id: accountId } });
+    if (!account) {
+      throw new NotFoundException(`Pazaryeri hesabı bulunamadı: ${accountId}`);
+    }
+    if (!params.variantId && !params.equivalenceGroupId) {
+      throw new BadRequestException('variantId veya equivalenceGroupId zorunludur.');
+    }
+
+    const eqGroup = params.equivalenceGroupId
+      ? await this.prisma.productEquivalenceGroup.findUnique({
+          where: { id: params.equivalenceGroupId },
+          include: {
+            variants: {
+              include: {
+                product: { include: { brand: true, category: true } },
+                barcodes: true,
+              },
+            },
+          },
+        })
+      : null;
+
+    const variant = params.variantId
+      ? await this.prisma.variant.findUnique({
+          where: { id: params.variantId },
+          include: {
+            product: { include: { brand: true, category: true } },
+            barcodes: true,
+          },
+        })
+      : eqGroup?.variants.find((v) => v.id === eqGroup.masterVariantId) ?? eqGroup?.variants[0] ?? null;
+
+    if (!variant) {
+      throw new NotFoundException('Ürün varyantı bulunamadı.');
+    }
+
+    const existingListing = await this.prisma.marketplaceListing.findFirst({
+      where: {
+        accountId,
+        ...(params.equivalenceGroupId
+          ? { equivalenceGroupId: params.equivalenceGroupId }
+          : { variantId: variant.id }),
+      },
+    });
+
+    const verifiedBarcode = variant.barcodes.find((b) => b.verified)?.code;
+    const effectiveBarcode =
+      existingListing?.externalBarcode ||
+      verifiedBarcode ||
+      variant.barcodes[0]?.code ||
+      '';
+    const effectiveSku = existingListing?.externalSku || eqGroup?.altCode || variant.sku;
+
+    const allowedGrades: QcGrade[] =
+      (existingListing?.allowedGrades?.length ?? 0) > 0
+        ? existingListing!.allowedGrades
+        : account.defaultAllowedGrades.length > 0
+          ? account.defaultAllowedGrades
+          : [QcGrade.A, QcGrade.B];
+
+    const physicalPoolQty = await this.prisma.unit.count({
+      where: {
+        status: UnitStatus.SELLABLE,
+        qcGrade: { in: allowedGrades },
+        location: { type: LocationType.SELLABLE_SHELF },
+        ...(params.equivalenceGroupId
+          ? { variant: { equivalenceGroupId: params.equivalenceGroupId } }
+          : { variantId: variant.id }),
+      },
+    });
+
+    let dummyQty = 0;
+    if (params.equivalenceGroupId) {
+      const agg = await this.prisma.variant.aggregate({
+        where: { equivalenceGroupId: params.equivalenceGroupId, dummyStockBalance: { lt: 0 } },
+        _sum: { dummyStockBalance: true },
+      });
+      dummyQty = Math.abs(agg._sum.dummyStockBalance ?? 0);
+    } else if (variant.dummyStockBalance < 0) {
+      dummyQty = Math.abs(variant.dummyStockBalance);
+    }
+    const availableStock = physicalPoolQty + dummyQty;
+
+    const adapter = this.registry.getAdapter(account.channel);
+    const supportsCatalogOfferMatch = Boolean(
+      adapter.attachOfferToCatalog || adapter.getCapabilities?.().supportsCatalogOfferMatch,
+    );
+
+    let catalogMatches: Array<ExternalCatalogMatch & { source: 'ERP_CACHE' | 'MARKETPLACE_API' }> = [];
+    if (supportsCatalogOfferMatch && effectiveBarcode) {
+      try {
+        const lookup = await this.lookupCatalogMatches(accountId, effectiveBarcode);
+        catalogMatches = lookup.matches;
+      } catch {
+        catalogMatches = [];
+      }
+    }
+
+    const recommendedMode =
+      supportsCatalogOfferMatch && catalogMatches.length > 0
+        ? MarketplacePublishMode.CATALOG_MATCH
+        : MarketplacePublishMode.NEW_CATALOG;
+
+    // 1. Marka Otomatik Çözümleme
+    const product = variant.product;
+    let brandResolution: {
+      status: 'RESOLVED' | 'NEEDS_SELECTION' | 'OPTIONAL';
+      brandId: string | null;
+      brandName: string;
+      externalBrandId?: string;
+      externalBrandName?: string;
+      autoMatched: boolean;
+      candidates: ExternalBrand[];
+    } = {
+      status: account.channel === MarketplaceChannel.TRENDYOL ? 'NEEDS_SELECTION' : 'OPTIONAL',
+      brandId: product.brandId,
+      brandName: product.brand?.name ?? '',
+      autoMatched: false,
+      candidates: [],
+    };
+
+    if (product.brandId) {
+      const existingBrandMap = await this.prisma.marketplaceBrandMapping.findUnique({
+        where: {
+          channel_brandId: {
+            channel: account.channel,
+            brandId: product.brandId,
+          },
+        },
+      });
+      if (existingBrandMap) {
+        brandResolution = {
+          status: 'RESOLVED',
+          brandId: product.brandId,
+          brandName: product.brand?.name ?? '',
+          externalBrandId: existingBrandMap.externalBrandId,
+          externalBrandName: existingBrandMap.externalBrandName ?? undefined,
+          autoMatched: false,
+          candidates: [],
+        };
+      } else if (product.brand?.name && adapter.getBrands) {
+        try {
+          const candidates = await adapter.getBrands(accountId, product.brand.name);
+          const targetName = product.brand.name.trim().toLocaleLowerCase('tr-TR');
+          const exact = candidates.find((c) => c.name.trim().toLocaleLowerCase('tr-TR') === targetName);
+          if (exact) {
+            await this.prisma.marketplaceBrandMapping.upsert({
+              where: {
+                channel_brandId: {
+                  channel: account.channel,
+                  brandId: product.brandId,
+                },
+              },
+              update: {
+                externalBrandId: exact.externalBrandId,
+                externalBrandName: exact.name,
+              },
+              create: {
+                channel: account.channel,
+                brandId: product.brandId,
+                externalBrandId: exact.externalBrandId,
+                externalBrandName: exact.name,
+              },
+            });
+            brandResolution = {
+              status: 'RESOLVED',
+              brandId: product.brandId,
+              brandName: product.brand.name,
+              externalBrandId: exact.externalBrandId,
+              externalBrandName: exact.name,
+              autoMatched: true,
+              candidates: candidates.slice(0, 8),
+            };
+          } else {
+            brandResolution = {
+              status: account.channel === MarketplaceChannel.TRENDYOL ? 'NEEDS_SELECTION' : 'OPTIONAL',
+              brandId: product.brandId,
+              brandName: product.brand.name,
+              autoMatched: false,
+              candidates: candidates.slice(0, 8),
+            };
+          }
+        } catch {
+          // API hata verirse seçim moduna düşer
+        }
+      }
+    }
+
+    // 2. Kategori Çözümleme & Öneri
+    const existingCatMap = await this.prisma.marketplaceCategoryMapping.findUnique({
+      where: {
+        channel_categoryId: {
+          channel: account.channel,
+          categoryId: product.categoryId,
+        },
+      },
+      include: { attributeMappings: true },
+    });
+
+    const overrideExtCatId = params.externalCategoryId?.trim() || undefined;
+    let categoryResolution: {
+      status: 'RESOLVED' | 'NEEDS_SELECTION';
+      erpCategoryId: string;
+      erpCategoryName: string;
+      externalCategoryId?: string;
+      externalCategoryPath?: string;
+      suggestions: Array<{ externalCategoryId: string; name: string; path: string; isLeaf: boolean }>;
+    } = {
+      status: 'NEEDS_SELECTION',
+      erpCategoryId: product.categoryId,
+      erpCategoryName: product.category.name,
+      suggestions: [],
+    };
+
+    if (overrideExtCatId) {
+      categoryResolution = {
+        status: 'RESOLVED',
+        erpCategoryId: product.categoryId,
+        erpCategoryName: product.category.name,
+        externalCategoryId: overrideExtCatId,
+        externalCategoryPath: params.externalCategoryPath?.trim() || overrideExtCatId,
+        suggestions: [],
+      };
+    } else if (existingCatMap) {
+      categoryResolution = {
+        status: 'RESOLVED',
+        erpCategoryId: product.categoryId,
+        erpCategoryName: product.category.name,
+        externalCategoryId: existingCatMap.externalCategoryId,
+        externalCategoryPath: existingCatMap.externalCategoryPath,
+        suggestions: [],
+      };
+    } else if (adapter.getCategories) {
+      try {
+        const tree = await adapter.getCategories(accountId);
+        const flat: Array<{ externalCategoryId: string; name: string; path: string; isLeaf: boolean; score: number }> = [];
+        const targetCat = product.category.name.trim().toLocaleLowerCase('tr-TR');
+        const tokens = targetCat.split(/[\s/&,-]+/).filter((t) => t.length >= 2);
+
+        const walk = (nodes: ExternalCategoryNode[], prefix: string) => {
+          for (const node of nodes) {
+            const path = prefix ? `${prefix} > ${node.name}` : node.name;
+            const hasChildren = Boolean(node.children && node.children.length > 0);
+            const isLeaf = !hasChildren;
+            const nodeNameLow = node.name.toLocaleLowerCase('tr-TR');
+            const pathLow = path.toLocaleLowerCase('tr-TR');
+
+            let score = 0;
+            if (nodeNameLow === targetCat) score += 100;
+            else if (nodeNameLow.includes(targetCat)) score += 60;
+            else if (pathLow.includes(targetCat)) score += 40;
+            else {
+              for (const tok of tokens) {
+                if (nodeNameLow.includes(tok)) score += 20;
+                else if (pathLow.includes(tok)) score += 10;
+              }
+            }
+            if (score > 0 && isLeaf) score += 25;
+
+            if (score > 0) {
+              flat.push({ externalCategoryId: node.externalCategoryId, name: node.name, path, isLeaf, score });
+            }
+            if (hasChildren && node.children) {
+              walk(node.children, path);
+            }
+          }
+        };
+        walk(tree, '');
+        flat.sort((a, b) => b.score - a.score || a.path.length - b.path.length);
+        categoryResolution.suggestions = flat.slice(0, 8).map(({ score: _s, ...rest }) => rest);
+      } catch {
+        // Kategori ağacı çekilemezse boş öneri ile döner
+      }
+    }
+
+    // 3. Özellik Çözümleme (3 Katman + Akıllı Başlık Çıkarımı)
+    const targetExtCatId = categoryResolution.externalCategoryId;
+    const requiredAttributes: Array<{
+      externalAttributeId: string;
+      name: string;
+      isRequired: boolean;
+      currentValue?: string;
+      currentValueId?: string;
+      source: 'LISTING_OVERRIDE' | 'VARIANT' | 'TITLE_INFERENCE' | 'CATEGORY_DEFAULT' | 'MISSING';
+      allowCustomValue: boolean;
+      values: Array<{ id: string; name: string }>;
+    }> = [];
+
+    if (targetExtCatId && adapter.getCategoryAttributes) {
+      try {
+        const extAttrs: ExternalAttributeDef[] = await adapter.getCategoryAttributes(accountId, targetExtCatId);
+        const existingCustom =
+          (existingListing?.customPayloadJson as Record<string, unknown> | null) ?? {};
+        const existingOverrides =
+          existingCustom.attributeOverrides && typeof existingCustom.attributeOverrides === 'object'
+            ? (existingCustom.attributeOverrides as Record<string, unknown>)
+            : {};
+        const variantAttrs = (variant.attributes ?? {}) as Record<string, unknown>;
+        const titleLower = `${product.name} ${variant.name ?? ''}`.toLocaleLowerCase('tr-TR');
+        const mapByAttrId = new Map(
+          (existingCatMap?.attributeMappings ?? []).map((m) => [m.externalAttributeId, m]),
+        );
+
+        for (const attr of extAttrs) {
+          if (!attr.isRequired && !mapByAttrId.has(attr.externalAttributeId)) continue;
+
+          const savedMap = mapByAttrId.get(attr.externalAttributeId);
+          const ovRaw = existingOverrides[attr.externalAttributeId];
+          const ovObj =
+            ovRaw && typeof ovRaw === 'object'
+              ? (ovRaw as { value?: unknown; valueId?: unknown })
+              : undefined;
+          const ovVal =
+            typeof ovRaw === 'string'
+              ? ovRaw.trim()
+              : typeof ovObj?.value === 'string'
+                ? ovObj.value.trim()
+                : undefined;
+          const ovValId =
+            ovObj?.valueId != null && String(ovObj.valueId).trim()
+              ? String(ovObj.valueId).trim()
+              : undefined;
+
+          let currentValue: string | undefined = ovVal;
+          let currentValueId: string | undefined = ovValId;
+          let source: 'LISTING_OVERRIDE' | 'VARIANT' | 'TITLE_INFERENCE' | 'CATEGORY_DEFAULT' | 'MISSING' =
+            ovVal || ovValId ? 'LISTING_OVERRIDE' : 'MISSING';
+
+          if (source === 'MISSING') {
+            const erpValRaw =
+              (savedMap?.erpAttributeKey ? variantAttrs[savedMap.erpAttributeKey] : undefined) ??
+              variantAttrs[attr.name] ??
+              variantAttrs[attr.name.toLocaleLowerCase('tr-TR')];
+            const erpVal = erpValRaw != null && String(erpValRaw).trim() ? String(erpValRaw).trim() : undefined;
+            if (erpVal) {
+              currentValue = erpVal;
+              source = 'VARIANT';
+            }
+          }
+
+          if (source === 'MISSING' && attr.values && attr.values.length > 0) {
+            const ignoredGeneric = new Set(['var', 'yok', 'standart', 'diğer', 'diger', 'belirtilmemiş', 'tek ebat']);
+            const sortedVals = [...attr.values]
+              .filter((v) => v.name.trim().length >= 3 && !ignoredGeneric.has(v.name.trim().toLocaleLowerCase('tr-TR')))
+              .sort((a, b) => b.name.length - a.name.length);
+            const inferred = sortedVals.find((v) => {
+              const needle = v.name.trim().toLocaleLowerCase('tr-TR');
+              const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              return new RegExp(`(^|[^a-zçğıöşü0-9])${escaped}([^a-zçğıöşü0-9]|$)`, 'i').test(titleLower);
+            });
+            if (inferred) {
+              currentValue = inferred.name;
+              currentValueId = inferred.id;
+              source = 'TITLE_INFERENCE';
+            }
+          }
+
+          if (source === 'MISSING' && savedMap?.defaultValue) {
+            currentValue = savedMap.defaultValue;
+            source = 'CATEGORY_DEFAULT';
+          }
+
+          if (currentValue && !currentValueId && attr.values && attr.values.length > 0) {
+            const matchedVal = attr.values.find(
+              (v) => v.name.trim().toLocaleLowerCase('tr-TR') === currentValue!.trim().toLocaleLowerCase('tr-TR'),
+            );
+            if (matchedVal) {
+              currentValueId = matchedVal.id;
+            }
+          }
+
+          requiredAttributes.push({
+            externalAttributeId: attr.externalAttributeId,
+            name: attr.name,
+            isRequired: attr.isRequired,
+            currentValue,
+            currentValueId,
+            source,
+            allowCustomValue: Boolean(attr.allowCustomValue),
+            values: (attr.values ?? []).slice(0, 150),
+          });
+        }
+      } catch {
+        // Özellikler alınamazsa boş döner
+      }
+    }
+
+    const rawImages = [product.imageUrl, ...(product.images ?? [])]
+      .filter((u): u is string => Boolean(u?.trim()))
+      .filter((u, idx, arr) => arr.indexOf(u) === idx);
+    const httpsImageCount = rawImages.filter((u) => /^https:\/\//i.test(u)).length;
+
+    const existingPriceRule = (existingListing?.priceRuleJson ?? {}) as Record<string, unknown>;
+    const suggestedSalePrice =
+      typeof existingPriceRule.fixedPrice === 'number' && existingPriceRule.fixedPrice > 0
+        ? existingPriceRule.fixedPrice
+        : eqGroup?.unifiedSalePrice != null && Number(eqGroup.unifiedSalePrice) > 0
+          ? Number(eqGroup.unifiedSalePrice)
+          : variant.salePrice != null && Number(variant.salePrice) > 0
+            ? Number(variant.salePrice)
+            : 0;
+    const suggestedListPrice =
+      typeof existingPriceRule.listPrice === 'number' && existingPriceRule.listPrice > 0
+        ? existingPriceRule.listPrice
+        : undefined;
+
+    return {
+      account: {
+        id: account.id,
+        channel: account.channel,
+        storeName: account.storeName,
+      },
+      variantId: variant.id,
+      equivalenceGroupId: params.equivalenceGroupId ?? null,
+      productName: product.name,
+      effectiveSku,
+      effectiveBarcode,
+      availableStock,
+      httpsImageCount,
+      supportsCatalogOfferMatch,
+      recommendedMode,
+      catalogMatches,
+      existingListingId: existingListing?.id ?? null,
+      brand: brandResolution,
+      category: categoryResolution,
+      requiredAttributes,
+      suggestedSalePrice,
+      suggestedListPrice,
+    };
+  }
+
+  async quickPublish(
+    accountId: string,
+    dto: {
+      variantId?: string;
+      equivalenceGroupId?: string;
+      publishMode: MarketplacePublishMode;
+      salePrice: number;
+      listPrice?: number;
+      externalProductId?: string;
+      externalSku?: string;
+      externalBarcode?: string;
+      allowedGrades?: QcGrade[];
+      safetyStock?: number;
+      softLaunchZeroStock?: boolean;
+      externalBrandId?: string;
+      externalBrandName?: string;
+      externalCategoryId?: string;
+      externalCategoryPath?: string;
+      shipmentTemplate?: string;
+      preparingDay?: number;
+      attributeOverrides?: Record<string, { value?: string; valueId?: string }>;
+    },
+    auditCtx: AuditContext,
+  ) {
+    const account = await this.prisma.marketplaceAccount.findUnique({ where: { id: accountId } });
+    if (!account) {
+      throw new NotFoundException(`Pazaryeri hesabı bulunamadı: ${accountId}`);
+    }
+    if (!dto.variantId && !dto.equivalenceGroupId) {
+      throw new BadRequestException('variantId veya equivalenceGroupId zorunludur.');
+    }
+
+    const eqGroup = dto.equivalenceGroupId
+      ? await this.prisma.productEquivalenceGroup.findUnique({
+          where: { id: dto.equivalenceGroupId },
+          include: { variants: { include: { product: true, barcodes: true } } },
+        })
+      : null;
+
+    const variant = dto.variantId
+      ? await this.prisma.variant.findUnique({
+          where: { id: dto.variantId },
+          include: { product: true, barcodes: true },
+        })
+      : eqGroup?.variants.find((v) => v.id === eqGroup.masterVariantId) ?? eqGroup?.variants[0] ?? null;
+
+    if (!variant) {
+      throw new NotFoundException('Ürün varyantı bulunamadı.');
+    }
+
+    if (dto.externalBrandId?.trim() && variant.product.brandId) {
+      await this.prisma.marketplaceBrandMapping.upsert({
+        where: {
+          channel_brandId: {
+            channel: account.channel,
+            brandId: variant.product.brandId,
+          },
+        },
+        update: {
+          externalBrandId: dto.externalBrandId.trim(),
+          externalBrandName: dto.externalBrandName?.trim() || null,
+        },
+        create: {
+          channel: account.channel,
+          brandId: variant.product.brandId,
+          externalBrandId: dto.externalBrandId.trim(),
+          externalBrandName: dto.externalBrandName?.trim() || null,
+        },
+      });
+    }
+
+    if (dto.externalCategoryId?.trim() && dto.externalCategoryPath?.trim()) {
+      await this.prisma.marketplaceCategoryMapping.upsert({
+        where: {
+          channel_categoryId: {
+            channel: account.channel,
+            categoryId: variant.product.categoryId,
+          },
+        },
+        update: {
+          externalCategoryId: dto.externalCategoryId.trim(),
+          externalCategoryPath: dto.externalCategoryPath.trim(),
+          ...(dto.shipmentTemplate?.trim() ? { shipmentTemplate: dto.shipmentTemplate.trim() } : {}),
+          ...(dto.preparingDay ? { preparingDay: dto.preparingDay } : {}),
+        },
+        create: {
+          channel: account.channel,
+          categoryId: variant.product.categoryId,
+          externalCategoryId: dto.externalCategoryId.trim(),
+          externalCategoryPath: dto.externalCategoryPath.trim(),
+          shipmentTemplate: dto.shipmentTemplate?.trim() || null,
+          preparingDay: dto.preparingDay ?? 3,
+        },
+      });
+    }
+
+    const existingListing = await this.prisma.marketplaceListing.findFirst({
+      where: {
+        accountId,
+        ...(dto.equivalenceGroupId
+          ? { equivalenceGroupId: dto.equivalenceGroupId }
+          : { variantId: variant.id }),
+      },
+    });
+
+    const verifiedBarcode = variant.barcodes.find((b) => b.verified)?.code;
+    const effectiveBarcode =
+      dto.externalBarcode?.trim() ||
+      existingListing?.externalBarcode ||
+      verifiedBarcode ||
+      variant.barcodes[0]?.code ||
+      undefined;
+    const effectiveSku =
+      dto.externalSku?.trim() || existingListing?.externalSku || eqGroup?.altCode || variant.sku;
+
+    const prevCustom = ((existingListing?.customPayloadJson ?? {}) as Record<string, unknown>) || {};
+    const prevOverrides =
+      prevCustom.attributeOverrides && typeof prevCustom.attributeOverrides === 'object'
+        ? (prevCustom.attributeOverrides as Record<string, unknown>)
+        : {};
+    const mergedCustom = {
+      ...prevCustom,
+      ...(dto.attributeOverrides
+        ? {
+            attributeOverrides: {
+              ...prevOverrides,
+              ...dto.attributeOverrides,
+            },
+          }
+        : {}),
+    };
+
+    const priceRuleJson = {
+      mode: 'FIXED',
+      fixedPrice: Number(dto.salePrice),
+      ...(dto.listPrice && Number(dto.listPrice) > 0 ? { listPrice: Number(dto.listPrice) } : {}),
+    };
+
+    const listing = existingListing
+      ? await this.prisma.marketplaceListing.update({
+          where: { id: existingListing.id },
+          data: {
+            publishMode: dto.publishMode,
+            externalProductId: dto.externalProductId?.trim() || existingListing.externalProductId,
+            externalSku: effectiveSku,
+            externalBarcode: effectiveBarcode,
+            allowedGrades:
+              dto.allowedGrades && dto.allowedGrades.length > 0
+                ? dto.allowedGrades
+                : existingListing.allowedGrades,
+            safetyStock: dto.safetyStock ?? existingListing.safetyStock,
+            priceRuleJson,
+            customPayloadJson: mergedCustom as never,
+            isEnabled: true,
+          },
+        })
+      : await this.prisma.marketplaceListing.create({
+          data: {
+            accountId,
+            variantId: dto.equivalenceGroupId ? null : variant.id,
+            equivalenceGroupId: dto.equivalenceGroupId ?? null,
+            publishMode: dto.publishMode,
+            externalProductId: dto.externalProductId?.trim() || null,
+            externalSku: effectiveSku,
+            externalBarcode: effectiveBarcode ?? null,
+            allowedGrades:
+              dto.allowedGrades && dto.allowedGrades.length > 0
+                ? dto.allowedGrades
+                : account.defaultAllowedGrades.length > 0
+                  ? account.defaultAllowedGrades
+                  : [QcGrade.A, QcGrade.B],
+            safetyStock: dto.safetyStock ?? account.defaultSafetyStock,
+            priceRuleJson,
+            customPayloadJson: mergedCustom as never,
+            isEnabled: true,
+            listingStatus: MarketplaceListingStatus.DRAFT,
+          },
+        });
+
+    const publishResult = await this.publishListing(listing.id, auditCtx, {
+      softLaunchZeroStock: Boolean(dto.softLaunchZeroStock),
+    });
+
+    return {
+      ...publishResult,
+      listingId: listing.id,
+    };
   }
 }
