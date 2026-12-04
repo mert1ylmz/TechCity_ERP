@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import type {
   CheckpointTemplate,
+  CustomerReturnRow,
   MyPerformance,
   QcConsumableItem,
   QcMaterialRequestRow,
@@ -23,6 +24,7 @@ export const QC_QUERY_KEYS = {
   checkpoints: ['qc-checkpoints'] as const,
   requests: ['qc-requests'] as const,
   consumables: ['qc-consumables'] as const,
+  customerReturns: ['qc-customer-returns'] as const,
 };
 
 export function useQcTransfers(enabled: boolean) {
@@ -49,6 +51,15 @@ export function useQcReleases(enabled: boolean) {
     queryFn: () => api<ReleaseRow[]>('/qc/releases'),
     enabled,
     staleTime: 20_000,
+  });
+}
+
+export function useQcCustomerReturns(enabled: boolean) {
+  return useQuery<CustomerReturnRow[]>({
+    queryKey: QC_QUERY_KEYS.customerReturns,
+    queryFn: () => api<CustomerReturnRow[]>('/qc/my-customer-returns'),
+    enabled,
+    refetchInterval: 60_000,
   });
 }
 
@@ -119,7 +130,7 @@ export function useInvalidateQcWorkflow() {
   const qc = useQueryClient();
 
   return useCallback(
-    async (scope: 'all' | 'handover' | 'inspect' | 'release' | 'eod_return' | 'requests' = 'all') => {
+    async (scope: 'all' | 'handover' | 'inspect' | 'release' | 'eod_return' | 'requests' | 'customer_returns' = 'all') => {
       const targets: Array<readonly string[]> = [];
       if (scope === 'all' || scope === 'handover') {
         targets.push(QC_QUERY_KEYS.transfers, QC_QUERY_KEYS.queue);
@@ -132,6 +143,9 @@ export function useInvalidateQcWorkflow() {
       }
       if (scope === 'all' || scope === 'eod_return') {
         targets.push(QC_QUERY_KEYS.queue, QC_QUERY_KEYS.returns);
+      }
+      if (scope === 'all' || scope === 'customer_returns') {
+        targets.push(QC_QUERY_KEYS.customerReturns);
       }
       if (scope === 'all' || scope === 'requests') {
         targets.push(QC_QUERY_KEYS.requests, QC_QUERY_KEYS.consumables);

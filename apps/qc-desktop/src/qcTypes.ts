@@ -164,7 +164,36 @@ export interface MyPerformance {
   rules: { minOtherStaff: number; minOtherProducts: number; minSample: number; reliableSample: number };
 }
 
-export type TabKey = 'inspect' | 'inventory';
+export type TabKey = 'inspect' | 'inventory' | 'customerReturns';
+
+export interface CustomerReturnImage {
+  id: string;
+  url: string;
+  createdAt: string;
+}
+
+/** Personelin muayene ettiği cihazlardan müşteri iadesi gelenler */
+export interface CustomerReturnRow {
+  id: string;
+  returnId: string;
+  productName: string;
+  barcode: string | null;
+  erpSerial: string | null;
+  sku: string | null;
+  unitStatus: string | null;
+  qcGrade: string | null;
+  claimId: string;
+  orderNo: string | null;
+  channel: string | null;
+  reasonCode: string | null;
+  reasonText: string | null;
+  decisionNote: string | null;
+  returnStatus: string;
+  decision: string;
+  receivedAt: string | null;
+  createdAt: string;
+  images: CustomerReturnImage[];
+}
 
 export interface QcMaterialRequestRow {
   id: string;

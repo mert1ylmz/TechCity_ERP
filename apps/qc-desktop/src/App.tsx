@@ -9,6 +9,7 @@ import { QcCardModal } from './components/QcCardModal';
 import { ReassignVariantModal } from './components/ReassignVariantModal';
 import { ShiftReminder } from './components/ShiftReminder';
 import { InspectTab } from './components/tabs/InspectTab';
+import { CustomerReturnsTab } from './components/tabs/CustomerReturnsTab';
 import { InventoryTab } from './components/tabs/InventoryTab';
 import { useUiFeedback } from './context/UiFeedbackContext';
 import {
@@ -16,6 +17,7 @@ import {
   useMyPerformance,
   useQcCheckpoints,
   useQcConsumables,
+  useQcCustomerReturns,
   useQcMyRequests,
   useQcQueue,
   useQcReleases,
@@ -66,6 +68,7 @@ export function App() {
 
   // Scan field refs per tab for F2 / Ctrl+K focus shortcut
   const handoverScanRef = useRef<HTMLInputElement>(null);
+  const customerReturnsFocusRef = useRef<HTMLInputElement>(null);
   const inspectScanRef = useRef<HTMLInputElement>(null);
   const releaseScanRef = useRef<HTMLInputElement>(null);
   const eodScanRef = useRef<HTMLInputElement>(null);
@@ -121,6 +124,7 @@ export function App() {
   const checkpointsQ = useQcCheckpoints(enabled);
   const requestsQ = useQcMyRequests(enabled);
   const consumablesQ = useQcConsumables(enabled);
+  const customerReturnsQ = useQcCustomerReturns(enabled);
 
   useEffect(() => {
     if (!enabled) {
@@ -185,6 +189,7 @@ export function App() {
     const refMap: Record<TabKey, React.RefObject<HTMLInputElement>> = {
       inspect: inspectScanRef,
       inventory: handoverScanRef,
+      customerReturns: customerReturnsFocusRef,
     };
     setTimeout(() => {
       refMap[targetTab].current?.focus();
@@ -214,6 +219,7 @@ export function App() {
       } else if (e.altKey && !e.ctrlKey && !e.metaKey) {
         if (e.key === '1') void handleTabChange('inspect');
         else if (e.key === '2') void handleTabChange('inventory');
+        else if (e.key === '3') void handleTabChange('customerReturns');
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -272,7 +278,8 @@ export function App() {
     queueQ.isFetching ||
     releasesQ.isFetching ||
     returnsQ.isFetching ||
-    requestsQ.isFetching;
+    requestsQ.isFetching ||
+    customerReturnsQ.isFetching;
 
   const inventoryBadgeCount =
     myPendingTransfers.length + myInspectQueue.length + myReleaseQueue.length;
@@ -285,6 +292,7 @@ export function App() {
       counts={{
         inspect: myInspectQueue.length,
         inventory: inventoryBadgeCount,
+        customerReturns: customerReturnsQ.data?.length ?? 0,
       }}
       compactMode={compactMode}
       onToggleCompact={() => setCompactMode((v) => !v)}
@@ -351,6 +359,17 @@ export function App() {
           }}
           onOpenCard={(serial) => setSelectedCardSerial(serial)}
           onWorkflowChanged={(scope) => invalidateWorkflow(scope ?? 'all')}
+        />
+      )}
+
+      {tab === 'customerReturns' && (
+        <CustomerReturnsTab
+          rows={customerReturnsQ.data ?? []}
+          loading={customerReturnsQ.isLoading}
+          error={customerReturnsQ.isError ? (customerReturnsQ.error as Error).message : null}
+          searchRef={customerReturnsFocusRef}
+          onOpenCard={(serial) => setSelectedCardSerial(serial)}
+          onChanged={() => invalidateWorkflow('customer_returns')}
         />
       )}
 

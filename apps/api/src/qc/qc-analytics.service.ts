@@ -157,12 +157,76 @@ const REWORK_REASON_LABEL: Record<QcReworkReason, string> = {
   OTHER: 'Diğer',
 };
 
+/** Mesai bitiminden kaç dk önce depo görevlilerine toplama bildirimi gösterilir */
+export const EOD_PICKUP_LEAD_MIN = 10;
+/** Mesai bittikten sonra, hâlâ elde ürün varsa bildirimin açık kalacağı süre (dk) */
+export const EOD_PICKUP_GRACE_MIN = 120;
+
+export interface EodPickupStaff {
+  userId: string;
+  fullName: string;
+  units: Array<{ erpSerial: string; productName: string }>;
+}
+
 @Injectable()
 export class QcAnalyticsService {
   constructor(
     private prisma: PrismaService,
     private audit: AuditService,
   ) {}
+
+  // ───────────────────────── Gün sonu toplama bildirimi ─────────────────────────
+
+  /**
+   * Depo görevlileri için: mesai bitimine EOD_PICKUP_LEAD_MIN dk kala (ve mesai bittikten sonra
+   * EOD_PICKUP_GRACE_MIN dk boyunca) KK personelinin elinde kalan ürünleri personel bazında döner.
+   * Elde ürün kalmadıkça veya pencere dışında `active: false` döner; böylece bildirim kendiliğinden kapanır.
+   */
+  async getEodPickupAlert(nowMs = Date.now()) {
+    const calendar = new QcShiftCalendar(await this.loadShiftVersions());
+    const dayKey = localDayKey(nowMs);
+    const day = calendar.day(dayKey);
+    const inactive = { active: false as const, dayKey, shiftEnd: null as string | null, minutesLeft: null as number | null, staff: [] as EodPickupStaff[] };
+    if (!day) return inactive;
+    const shiftEnd = day.shiftEnd;
+    if (nowMs < shiftEnd - EOD_PICKUP_LEAD_MIN * 60_000 || nowMs >= shiftEnd + EOD_PICKUP_GRACE_MIN * 60_000) {
+      return { ...inactive, shiftEnd: new Date(shiftEnd).toISOString() };
+    }
+
+    const units = await this.prisma.unit.findMany({
+      where: { status: 'QC_IN_PROGRESS' },
+      select: {
+        erpSerial: true,
+        qcStartedById: true,
+        variant: { select: { product: { select: { name: true } } } },
+        inspections: {
+          where: { completedAt: null, cancelledAt: null, isCorrection: false },
+          orderBy: { startedAt: 'desc' },
+          take: 1,
+          select: { inspectorId: true },
+        },
+      },
+    });
+
+    const byStaff = new Map<string, EodPickupStaff>();
+    const holderOf = (u: (typeof units)[number]) => u.inspections[0]?.inspectorId ?? u.qcStartedById ?? null;
+    const names = await this.userNames(units.map(holderOf));
+    for (const u of units) {
+      const holderId = holderOf(u);
+      if (!holderId) continue;
+      const entry = byStaff.get(holderId) ?? { userId: holderId, fullName: names.get(holderId) ?? 'Bilinmeyen personel', units: [] };
+      entry.units.push({ erpSerial: u.erpSerial, productName: u.variant.product.name });
+      byStaff.set(holderId, entry);
+    }
+    const staff = [...byStaff.values()].sort((a, b) => b.units.length - a.units.length || a.fullName.localeCompare(b.fullName, 'tr'));
+    return {
+      active: staff.length > 0,
+      dayKey,
+      shiftEnd: new Date(shiftEnd).toISOString(),
+      minutesLeft: Math.max(0, Math.ceil((shiftEnd - nowMs) / 60_000)),
+      staff,
+    };
+  }
 
   // ───────────────────────── Mesai takvimi ─────────────────────────
 

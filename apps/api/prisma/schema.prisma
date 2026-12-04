@@ -1513,9 +1513,22 @@ model MarketplaceReturnItem {
   updatedAt           DateTime          @updatedAt
   return              MarketplaceReturn @relation(fields: [returnId], references: [id], onDelete: Cascade)
   unit                Unit?             @relation(fields: [unitId], references: [id], onDelete: SetNull)
+  images              MarketplaceReturnImage[]
 
   @@index([returnId])
   @@index([unitId])
+}
+
+/// İade kalemine sonradan iliştirilen görseller (KK masaüstü / ERP)
+model MarketplaceReturnImage {
+  id           String                @id @default(uuid())
+  returnItemId String
+  url          String
+  uploadedById String?
+  createdAt    DateTime              @default(now())
+  returnItem   MarketplaceReturnItem @relation(fields: [returnItemId], references: [id], onDelete: Cascade)
+
+  @@index([returnItemId])
 }
 
 

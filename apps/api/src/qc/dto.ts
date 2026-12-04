@@ -41,6 +41,16 @@ export class CreateQcTransferDto {
   note?: string;
 }
 
+export class AddCustomerReturnImageDto {
+  @IsString()
+  @MinLength(16)
+  imageBase64: string;
+
+  @IsOptional()
+  @IsString()
+  mimeType?: string;
+}
+
 export class ScanQcUnitDto {
   @IsString()
   @MinLength(3)

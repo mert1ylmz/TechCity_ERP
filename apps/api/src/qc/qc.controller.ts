@@ -4,6 +4,7 @@ import { AuditContext } from '../audit/audit.service';
 import { AuditCtx, AuthUser, CurrentUser, RequirePermissions } from '../auth/decorators';
 import {
   AcceptQcReleaseDto,
+  AddCustomerReturnImageDto,
   CompleteQcDto,
   CorrectQcDto,
   CreateAuthorizedVendorDto,
@@ -33,6 +34,7 @@ import {
 import { MergePartIdsDto, SplitPartIdMergeDto } from './spare-part-ids.dto';
 import { SparePartIdsService } from './spare-part-ids.service';
 import { QcAnalyticsService } from './qc-analytics.service';
+import { QcCustomerReturnsService } from './qc-customer-returns.service';
 import { QcService } from './qc.service';
 
 @Controller('qc')
@@ -41,7 +43,25 @@ export class QcController {
     private svc: QcService,
     private analytics: QcAnalyticsService,
     private partIds: SparePartIdsService,
+    private customerReturns: QcCustomerReturnsService,
   ) {}
+
+  /** Personelin muayene ettiği cihazlardan müşteri iadesi gelenler */
+  @RequirePermissions('qc.read')
+  @Get('my-customer-returns')
+  listMyCustomerReturns(@CurrentUser() user: AuthUser) {
+    return this.customerReturns.listMine(user);
+  }
+
+  @RequirePermissions('qc.write')
+  @Post('customer-returns/:itemId/images')
+  addCustomerReturnImage(
+    @CurrentUser() user: AuthUser,
+    @Param('itemId', ParseUUIDPipe) itemId: string,
+    @Body() body: AddCustomerReturnImageDto,
+  ) {
+    return this.customerReturns.addImage(user, itemId, body.imageBase64, body.mimeType ?? 'image/png');
+  }
 
   @RequirePermissions('qc.read')
   @Get('warehouses')
@@ -447,6 +467,13 @@ export class QcController {
     @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.svc.acceptReturnToWarehouse(user, ctx, id);
+  }
+
+  /** Depo görevlileri: mesai bitimine 10 dk kala KK personelinin elinde kalan ürünler */
+  @RequirePermissions('warehouse.handover')
+  @Get('eod-pickup-alert')
+  getEodPickupAlert() {
+    return this.analytics.getEodPickupAlert();
   }
 
   /** KK masaüstü "Performansım": yalnızca oturum sahibinin verisi + anonim kategori ortalamaları. */

@@ -5,6 +5,7 @@ import {
   IconLayers,
   IconLogout,
   IconPrinter,
+  IconReturn,
   IconRefresh,
   IconScan,
 } from './Icons';
@@ -35,6 +36,10 @@ const SECTION_META: Record<TabKey, { title: string; subtitle: string }> = {
     title: 'Envanterim',
     subtitle: 'Depodan teslim alınacaklar, elimdeki cihazlar, bitenler, depoya çıkış ve sarf/eksik malzeme talepleri.',
   },
+  customerReturns: {
+    title: 'İadeler',
+    subtitle: 'Muayene ettiğiniz ürünlerden müşteri iadesi gelenler; iade açıklaması ve görselleri.',
+  },
 };
 
 export function AppShell({
@@ -56,6 +61,7 @@ export function AppShell({
   const navItems: Array<{ key: TabKey; label: string; shortcut: string; icon: React.ReactNode }> = [
     { key: 'inspect', label: '1. KK Muayene', shortcut: 'Alt+1', icon: <IconScan size={16} /> },
     { key: 'inventory', label: '2. Envanterim', shortcut: 'Alt+2', icon: <IconLayers size={16} /> },
+    { key: 'customerReturns', label: '3. İadeler', shortcut: 'Alt+3', icon: <IconReturn size={16} /> },
   ];
 
   return (
@@ -93,7 +99,7 @@ export function AppShell({
           </div>
           <div className="shortcut-row">
             <span>Sekme geçişi</span>
-            <span className="kbd">Alt+1..2</span>
+            <span className="kbd">Alt+1..3</span>
           </div>
         </div>
 

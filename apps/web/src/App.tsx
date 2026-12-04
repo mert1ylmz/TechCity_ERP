@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, tokens } from './api';
+import { EodPickupAlert } from './components/EodPickupAlert';
 import { KeepAliveWorkspace } from './components/KeepAliveWorkspace';
 import { TabBar } from './components/TabBar';
 import { UniversalScanModal } from './components/UniversalScanModal';
@@ -487,6 +488,8 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
 
         {/* Çoklu Görev ve Sekmeli Çalışma Alanı Çubuğu */}
         {!isStoreOnlyUser && <TabBar />}
+
+        {has('warehouse.handover') && !isStoreOnlyUser && <EodPickupAlert />}
 
         <main className="main">
           {isStoreOnlyUser ? <PhysicalStore me={me} /> : <KeepAliveWorkspace me={me} />}

@@ -3019,3 +3019,30 @@ button:disabled {
   height: 100%;
   background: var(--ok);
 }
+
+/* ── Depo görevlisi: mesai bitimi KK ürün toplama bildirimi ── */
+.eod-pickup-alert {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  color: var(--warn);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius);
+  margin: 10px 16px 0;
+  font-size: 13.5px;
+}
+
+.eod-pickup-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.eod-pickup-serials {
+  font-size: 12px;
+  word-break: break-word;
+}
