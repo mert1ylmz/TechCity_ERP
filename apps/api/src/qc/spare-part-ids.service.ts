@@ -39,6 +39,11 @@ export class SparePartIdsService {
     if (!hasAny(user, READ_PERMS)) throw new ForbiddenException('Sarf malzeme stoğunu görüntüleme yetkiniz yok');
 
     const stocks = await this.prisma.sparePartInventory.findMany({
+      // Dış kasa açıları sarf değildir; eski şema versiyonlarının boş satırları listeyi kirletmesin
+      where: {
+        schemaPart: { partType: { not: 'CHASSIS_ANGLE' } },
+        OR: [{ quantityAvailable: { gt: 0 } }, { quantityReserved: { gt: 0 } }, { schemaPart: { schema: { isActive: true } } }],
+      },
       include: {
         schemaPart: {
           select: {

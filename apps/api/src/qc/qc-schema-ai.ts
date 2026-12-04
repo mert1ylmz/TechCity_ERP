@@ -13,11 +13,14 @@ export interface NormalizedSchemaCell {
   partCode: string;
   partName: string;
   partType: SchemaPartType;
+  viewLabel: string | null;
   consumableSubType: ConsumableSubType | null;
   allowMissing: boolean;
   isSalvageable: boolean;
   coordX: number;
   coordY: number;
+  targetX: number | null;
+  targetY: number | null;
   bboxYmin: number;
   bboxXmin: number;
   bboxYmax: number;
@@ -36,10 +39,16 @@ GÖREVİN:
    - İki hücrenin bounding box'ı gereksiz yere örtüşmemelidir.
 3. Her hücreye benzersiz artan sıra numarası (sequenceOrder: 1, 2, 3...) ve kısa kod (partCode: "C01", "C02" veya görselde basılı kod varsa "A1", "1" vb.) ata.
 4. Parçayı 3 kategoriden birine kesin olarak sınıflandır:
-   - "CHASSIS_ANGLE": Ürün ana gövdesinin dış kasa açısı (Örn: Ön Görünüm, Arka Panel, Ekran Yüzeyi, Alt Kapak). Bu hücrelerde "Kutudan Çıkmadı (Yok)" seçeneği kapalı olacaktır.
+   - "CHASSIS_ANGLE": Ürün ana gövdesinin bir açıdan çekilmiş dış kasa görüntüsü (sağ/sol/ön/arka/üst/alt/perspektif görünüm).
    - "ACCESSORY_CONSUMABLE": Kutudan çıkması gereken aksesuar veya sarf malzeme (Örn: Güç Kablosu, Şarj İstasyonu, Mop Bezi, HEPA Filtre, Kullanım Kılavuzu).
    - "SPARE_PART": Ürünün sökülebilir/değiştirilebilir modüler yedek parçası (Örn: Su Haznesi, Toz Haznesi, Ana Fırça, Batarya Kapağı).
-5. Parça adını net, kısa ve Türkçe yaz (maksimum 60 karakter). Boş dekoratif başlık alanlarını hücre olarak ekleme.`;
+5. Parça adını net, kısa ve Türkçe yaz (maksimum 60 karakter). Boş dekoratif başlık alanlarını hücre olarak ekleme.
+6. CHASSIS_ANGLE hücreleri için KRİTİK KURAL — açı adı parça adı DEĞİLDİR:
+   - "viewLabel" alanına kamera açısını yaz (Örn: "Sol Görünüm", "Üst Görünüm"). Açıyı hücre etiketinden değil, görselde gerçekte görünen yönden belirle.
+   - "inspectionTargets" alanına bu açıda görünen ve personelin çizik/çatlak/kırık kontrolü yapacağı 1-3 fiziksel yüzey/parçayı yaz (Örn: "Sol Yan Panel", "Sol Tekerlek", "Üst Kapak ve Taşıma Kolu", "Alt Taban", "Arka Panel ve Kablo Girişi").
+     Her hedef için o yüzeyin görsel üzerindeki merkez noktasını 0-1000 aralığında "point": { "x", "y" } olarak ver (nokta mutlaka hücrenin bounding box'ı içinde olmalı).
+   - "partName" alanına ilk (ana) hedefin adını yaz. "Sağ Görünüm", "Sol Görünüm", "Dış Kasa (Ön Görünüm)" gibi açı isimlerini ASLA partName veya hedef adı olarak kullanma.
+7. Aynı fotoğrafın veya aynı açının birden fazla hücrede tekrar kullanıldığını fark edersen (Örn: "Sağ Görünüm" ve "Sol Görünüm" etiketli iki hücre aynı yönü gösteriyorsa), sonraki hücrenin "duplicateOfSequence" alanına ilk hücrenin sequenceOrder değerini yaz. Tekrar yoksa bu alanı boş bırak.`;
 
 export const GEMINI_SCHEMA_RESPONSE_SCHEMA = {
   type: 'OBJECT',
@@ -88,6 +97,26 @@ export const GEMINI_SCHEMA_RESPONSE_SCHEMA = {
               'NONE',
             ],
           },
+          viewLabel: { type: 'STRING', nullable: true },
+          inspectionTargets: {
+            type: 'ARRAY',
+            items: {
+              type: 'OBJECT',
+              required: ['partName', 'point'],
+              properties: {
+                partName: { type: 'STRING' },
+                point: {
+                  type: 'OBJECT',
+                  required: ['x', 'y'],
+                  properties: {
+                    x: { type: 'INTEGER' },
+                    y: { type: 'INTEGER' },
+                  },
+                },
+              },
+            },
+          },
+          duplicateOfSequence: { type: 'INTEGER', nullable: true },
           isSalvageable: { type: 'BOOLEAN' },
           allowMissingSelection: { type: 'BOOLEAN' },
           box2d: {
@@ -136,6 +165,62 @@ function normalizeSubType(raw: unknown): ConsumableSubType | null {
   return null;
 }
 
+// JS \b Türkçe harflerde (ü, ğ, ö) çalışmadığı için Unicode harf sınırı kullanılır
+const word = (w: string) => new RegExp(`(^|[^\\p{L}])${w}($|[^\\p{L}])`, 'u');
+
+const VIEW_KEYWORDS: Array<{ re: RegExp; view: string; target: string }> = [
+  { re: word('sol'), view: 'Sol Görünüm', target: 'Sol Yan Panel' },
+  { re: word('sağ'), view: 'Sağ Görünüm', target: 'Sağ Yan Panel' },
+  { re: word('ön'), view: 'Ön Görünüm', target: 'Ön Panel' },
+  { re: word('arka'), view: 'Arka Görünüm', target: 'Arka Panel' },
+  { re: word('üst'), view: 'Üst Görünüm', target: 'Üst Kapak' },
+  { re: word('alt'), view: 'Alt Görünüm', target: 'Alt Taban' },
+  { re: /perspektif|izometrik|genel/u, view: 'Perspektif Görünüm', target: 'Genel Gövde Yüzeyi' },
+];
+
+const VIEW_NAME_RE = /görünüm|görünüş|(^|[^\p{L}])(view|açısı|açı)($|[^\p{L}])/u;
+
+/** "Dış Kasa (Sol Görünüm)" gibi parça adı yerine yazılmış kamera açısı isimlerini yakalar */
+export function isViewOnlyName(name: string): boolean {
+  return VIEW_NAME_RE.test(name.toLocaleLowerCase('tr-TR'));
+}
+
+/** Serbest metinden standart açı etiketini ("Sol Görünüm") çıkarır */
+export function extractViewLabel(text: string): string | null {
+  const lower = text.toLocaleLowerCase('tr-TR');
+  for (const k of VIEW_KEYWORDS) {
+    if (k.re.test(lower)) return k.view;
+  }
+  return isViewOnlyName(text) ? text.replace(/^.*\(([^)]+)\).*$/, '$1').trim().slice(0, 60) : null;
+}
+
+/** Açı etiketinden, o açıda kontrol edilecek varsayılan yüzey adını türetir */
+export function defaultTargetNameForView(viewLabel: string | null): string {
+  const lower = (viewLabel ?? '').toLocaleLowerCase('tr-TR');
+  for (const k of VIEW_KEYWORDS) {
+    if (k.re.test(lower)) return k.target;
+  }
+  return 'Dış Kasa Yüzeyi';
+}
+
+/** Gemini'nin "aynı görsel tekrar kullanılmış" işaretlerini (duplicateOfSequence) okunabilir uyarıya çevirir */
+export function extractDuplicateCellWarnings(parsed: unknown): Array<{ sequenceOrder: number; duplicateOfSequence: number }> {
+  if (!parsed || typeof parsed !== 'object') return [];
+  const list = (parsed as Record<string, unknown>).cells;
+  if (!Array.isArray(list)) return [];
+  const out: Array<{ sequenceOrder: number; duplicateOfSequence: number }> = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const p = item as Record<string, unknown>;
+    const seq = Number(p.sequenceOrder);
+    const dup = Number(p.duplicateOfSequence);
+    if (Number.isFinite(seq) && Number.isFinite(dup) && dup > 0 && dup !== seq) {
+      out.push({ sequenceOrder: Math.round(seq), duplicateOfSequence: Math.round(dup) });
+    }
+  }
+  return out;
+}
+
 /**
  * Gemini Structured Output yanıtını (veya legacy `parts` dizisini) doğrular,
  * 0..1000 bounding box sınırlarını clamp eder ve CHASSIS_ANGLE iş kuralını uygular.
@@ -165,13 +250,18 @@ export function normalizeGeminiSchemaCells(parsed: unknown, maxCells = 60): Norm
       .trim()
       .toUpperCase()
       .slice(0, 10);
-    let code = rawCode || `C${String(idx + 1).padStart(2, '0')}`;
-    if (seenCodes.has(code)) {
-      code = `${code.slice(0, 7)}_${idx + 1}`;
-    }
-    seenCodes.add(code);
+    const code = rawCode || `C${String(idx + 1).padStart(2, '0')}`;
+    const claimCode = (candidate: string): string => {
+      let c = candidate;
+      if (seenCodes.has(c)) c = `${c.slice(0, 7)}_${idx + 1}`;
+      seenCodes.add(c);
+      return c;
+    };
 
-    const partType = normalizePartType(p.partType);
+    const rawName = String(p.partName || '').trim();
+    // Eski/yanlış sınıflanmış yanıtlarda "Dış Kasa (Sol Görünüm)" yedek parça olarak gelebiliyor
+    const partType: SchemaPartType =
+      rawName && isViewOnlyName(rawName) ? 'CHASSIS_ANGLE' : normalizePartType(p.partType);
     const consumableSubType = normalizeSubType(p.consumableSubType);
     const isChassis = partType === 'CHASSIS_ANGLE';
 
@@ -227,13 +317,12 @@ export function normalizeGeminiSchemaCells(parsed: unknown, maxCells = 60): Norm
         ? Number(confRaw.toFixed(3))
         : null;
 
-    out.push({
+    const base = {
       sequenceOrder,
-      partCode: code,
-      partName: String(p.partName || `Parça ${code}`).trim().slice(0, 140),
       partType,
-      consumableSubType: isChassis ? 'NONE' : consumableSubType,
-      allowMissing: isChassis ? false : p.allowMissingSelection !== false,
+      consumableSubType: isChassis ? ('NONE' as const) : consumableSubType,
+      // KK personeli her hücreyi (dış kasa yüzeyleri dahil) "Yok" olarak işaretleyebilir
+      allowMissing: true,
       isSalvageable: isChassis ? false : p.isSalvageable !== false,
       coordX: Math.min(98, Math.max(2, coordX)),
       coordY: Math.min(98, Math.max(2, coordY)),
@@ -242,8 +331,160 @@ export function normalizeGeminiSchemaCells(parsed: unknown, maxCells = 60): Norm
       bboxYmax: ymax,
       bboxXmax: xmax,
       aiConfidence,
+    };
+
+    if (!isChassis) {
+      out.push({
+        ...base,
+        partCode: claimCode(code),
+        partName: (rawName || `Parça ${code}`).slice(0, 140),
+        viewLabel: null,
+        targetX: null,
+        targetY: null,
+      });
+      continue;
+    }
+
+    // Dış kasa hücresi: açı etiketi ayrı tutulur, kontrol edilecek her yüzey kendi hedef noktasıyla ayrı satır olur
+    const rawView = typeof p.viewLabel === 'string' ? p.viewLabel.trim() : '';
+    const viewLabel = (rawView ? extractViewLabel(rawView) ?? rawView.slice(0, 60) : null) ?? extractViewLabel(rawName);
+    const targets: Array<{ name: string; x: number; y: number }> = [];
+    if (Array.isArray(p.inspectionTargets)) {
+      for (const t of p.inspectionTargets.slice(0, 3)) {
+        if (!t || typeof t !== 'object') continue;
+        const tr = t as Record<string, unknown>;
+        const name = String(tr.partName || '').trim().slice(0, 140);
+        if (!name || isViewOnlyName(name)) continue;
+        const pt = tr.point && typeof tr.point === 'object' ? (tr.point as Record<string, unknown>) : {};
+        const px = Number(pt.x);
+        const py = Number(pt.y);
+        targets.push({
+          name,
+          x: Number.isFinite(px) ? clampInt(px, xmin, xmax) : (xmin + xmax) / 2,
+          y: Number.isFinite(py) ? clampInt(py, ymin, ymax) : (ymin + ymax) / 2,
+        });
+      }
+    }
+    if (targets.length === 0) {
+      const name = rawName && !isViewOnlyName(rawName) ? rawName.slice(0, 140) : defaultTargetNameForView(viewLabel);
+      targets.push({ name, x: (xmin + xmax) / 2, y: (ymin + ymax) / 2 });
+    }
+
+    targets.forEach((t, tIdx) => {
+      out.push({
+        ...base,
+        partCode: claimCode(targets.length > 1 ? `${code.slice(0, 8)}${String.fromCharCode(65 + tIdx)}` : code),
+        partName: t.name,
+        viewLabel,
+        targetX: Number((t.x / 10).toFixed(2)),
+        targetY: Number((t.y / 10).toFixed(2)),
+      });
     });
   }
 
   return out.sort((a, b) => a.sequenceOrder - b.sequenceOrder);
+}
+
+// gemini-2.5-flash yeni kullanıcılara kapatıldı (404); sıra = önce en hızlı/güncel model
+export const GEMINI_SCHEMA_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3-flash-preview'];
+
+export class GeminiSchemaVisionError extends Error {
+  constructor(
+    message: string,
+    readonly attempts: string[],
+    readonly overloaded: boolean,
+  ) {
+    super(message);
+  }
+}
+
+interface GeminiSchemaVisionOptions {
+  apiKey: string;
+  mimeType: string;
+  imageBase64: string;
+  userPrompt: string;
+  models?: string[];
+  /** Tek istek zaman aşımı (15+ hücreli görsellerde yapılandırılmış çıktı 20 sn'yi aşabiliyor) */
+  requestTimeoutMs?: number;
+  /** Yoğunluk (503/429) durumunda turlar arası bekleme süreleri */
+  retryDelaysMs?: number[];
+  /** Tüm denemeler için üst süre sınırı */
+  totalBudgetMs?: number;
+  fetchImpl?: typeof fetch;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Şema görselini Gemini Vision'a gönderir. Kalıcı hatalarda (404/400) modeli listeden çıkarır,
+ * geçici hatalarda (503/429/zaman aşımı) bekleyip tekrar dener. Hiçbir model yanıt vermezse
+ * nedenleri toplayan GeminiSchemaVisionError fırlatır — çağıran taraf sahte şema üretmemelidir.
+ */
+export async function requestGeminiSchemaVision(opts: GeminiSchemaVisionOptions): Promise<{ parsed: unknown; model: string }> {
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const requestTimeoutMs = opts.requestTimeoutMs ?? 75000;
+  const retryDelays = opts.retryDelaysMs ?? [5000, 12000];
+  const deadline = Date.now() + (opts.totalBudgetMs ?? 170000);
+  let models = [...(opts.models ?? GEMINI_SCHEMA_MODELS)];
+  const attempts: string[] = [];
+  let overloaded = false;
+
+  const body = JSON.stringify({
+    systemInstruction: { parts: [{ text: GEMINI_SCHEMA_SYSTEM_PROMPT }] },
+    contents: [{ parts: [{ inlineData: { mimeType: opts.mimeType, data: opts.imageBase64 } }, { text: opts.userPrompt }] }],
+    generationConfig: {
+      temperature: 0.1,
+      responseMimeType: 'application/json',
+      responseSchema: GEMINI_SCHEMA_RESPONSE_SCHEMA,
+    },
+  });
+
+  for (let round = 0; round <= retryDelays.length && models.length > 0; round++) {
+    if (round > 0) {
+      const wait = retryDelays[round - 1];
+      if (Date.now() + wait >= deadline) break;
+      await sleep(wait);
+    }
+    for (const model of [...models]) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 1000) break;
+      try {
+        const res = await fetchFn(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(opts.apiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body,
+            signal: AbortSignal.timeout(Math.min(requestTimeoutMs, remaining)),
+          },
+        );
+        if (!res.ok) {
+          attempts.push(`${model}: HTTP ${res.status}`);
+          if (res.status === 503 || res.status === 429) overloaded = true;
+          else if (res.status === 404 || res.status === 400 || res.status === 403) models = models.filter((m) => m !== model);
+          continue;
+        }
+        const json: any = await res.json();
+        const txt = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!txt) {
+          attempts.push(`${model}: boş yanıt`);
+          continue;
+        }
+        return { parsed: JSON.parse(txt), model };
+      } catch (err) {
+        const e = err as Error;
+        const timedOut = e.name === 'TimeoutError' || e.name === 'AbortError';
+        if (timedOut) overloaded = true;
+        attempts.push(`${model}: ${timedOut ? 'zaman aşımı' : e.message}`);
+      }
+    }
+  }
+
+  throw new GeminiSchemaVisionError(
+    overloaded
+      ? 'Gemini şu an yoğunluk nedeniyle yanıt vermiyor; şema tanınamadı. Mevcut şema korunuyor, birkaç dakika sonra tekrar yükleyin.'
+      : 'Gemini şema görselini analiz edemedi; şema tanınamadı. Mevcut şema korunuyor.',
+    attempts,
+    overloaded,
+  );
 }

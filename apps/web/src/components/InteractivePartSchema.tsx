@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import { useUiFeedback } from '../context/UiFeedbackContext';
+import { findDuplicateSchemaCells } from '../utils/schemaCellSimilarity';
 import {
   CellInspectionStepper,
   DerivedCellFindings,
@@ -15,6 +16,7 @@ interface SchemaPart {
   partCode: string;
   partName: string;
   partType?: SchemaPartType;
+  viewLabel?: string | null;
   consumableSubType?: string | null;
   allowMissing?: boolean;
   coordX: number | string;
@@ -39,6 +41,7 @@ interface ProductSchemaData {
   status: string;
   gridCols?: number;
   gridRows?: number;
+  aiMetadata?: { duplicateCells?: Array<{ sequenceOrder: number; duplicateOfSequence: number }> } | null;
   parts: SchemaPart[];
 }
 
@@ -100,12 +103,17 @@ export function InteractivePartSchema({
   const [cellForm, setCellForm] = useState<{
     partName: string;
     partType: SchemaPartType;
-    allowMissing: boolean;
+    viewLabel: string;
+    targetX: number | null;
+    targetY: number | null;
     bboxYmin: number;
     bboxXmin: number;
     bboxYmax: number;
     bboxXmax: number;
   } | null>(null);
+  const [pickingTarget, setPickingTarget] = useState(false);
+  const editFormRef = useRef<HTMLFormElement | null>(null);
+  const [schemaImgEl, setSchemaImgEl] = useState<HTMLImageElement | null>(null);
   const [busy, setBusy] = useState(false);
   const [generatingAi, setGeneratingAi] = useState(false);
   const [linkGroupId, setLinkGroupId] = useState('');
@@ -165,6 +173,23 @@ export function InteractivePartSchema({
   });
 
   const schema = schemaQ.data;
+
+  // Aynı fotoğrafın birden fazla hücrede kullanılması: tarayıcıda piksel karşılaştırması + AI işaretleri
+  const duplicateCellWarnings = useMemo(() => {
+    if (!schema || !canManage) return [] as string[];
+    const msgs = new Set<string>();
+    if (schemaImgEl) {
+      for (const pair of findDuplicateSchemaCells(schemaImgEl, schema.parts)) {
+        msgs.add(`#${pair.a.partCode} ve #${pair.b.partCode}`);
+      }
+    }
+    for (const d of schema.aiMetadata?.duplicateCells ?? []) {
+      const a = schema.parts.find((pt) => pt.sequenceOrder === d.duplicateOfSequence);
+      const b = schema.parts.find((pt) => pt.sequenceOrder === d.sequenceOrder);
+      if (a && b) msgs.add(`#${a.partCode} ve #${b.partCode}`);
+    }
+    return [...msgs];
+  }, [schema, schemaImgEl, canManage]);
   const resolvedImgUrl = schema?.baseImageUrl || '';
   const isInspectorMode = Boolean(unitId) && !canManage;
 
@@ -242,6 +267,75 @@ export function InteractivePartSchema({
       }
     };
     reader.readAsDataURL(file);
+  };
+
+  const openCellEditor = (pt: SchemaPart) => {
+    const pType = pt.partType ?? 'SPARE_PART';
+    setEditingCellId(pt.id);
+    setSelectedIds([pt.id]);
+    setPickingTarget(false);
+    setCellForm({
+      partName: pt.partName,
+      partType: pType,
+      viewLabel: pt.viewLabel ?? '',
+      targetX: pt.targetX != null ? Number(pt.targetX) : null,
+      targetY: pt.targetY != null ? Number(pt.targetY) : null,
+      bboxYmin: pt.bboxYmin ?? 0,
+      bboxXmin: pt.bboxXmin ?? 0,
+      bboxYmax: pt.bboxYmax ?? 1000,
+      bboxXmax: pt.bboxXmax ?? 1000,
+    });
+  };
+
+  // Aynı açı hücresine ikinci bir kontrol yüzeyi ekler (Örn: Sol Görünüm → Sol Yan Panel + Sol Tekerlek)
+  const addSurfaceToCell = async (source: SchemaPart) => {
+    if (!schema) return;
+    const baseCode = source.partCode.replace(/[A-Z]$/, '');
+    const used = new Set(schema.parts.map((pt) => pt.partCode));
+    let nextCode = '';
+    for (let i = 0; i < 26 && !nextCode; i++) {
+      const candidate = `${baseCode}${String.fromCharCode(65 + i)}`;
+      if (!used.has(candidate)) nextCode = candidate;
+    }
+    if (!nextCode) return;
+    setBusy(true);
+    try {
+      if (!/[A-Z]$/.test(source.partCode)) {
+        // İlk satır da harf alsın ki aynı hücredeki yüzeyler 9A, 9B diye okunsun
+        const firstCode = `${baseCode}A`;
+        if (!used.has(firstCode)) {
+          await api(`/qc/schema-parts/${source.id}`, { method: 'PATCH', body: JSON.stringify({ partCode: firstCode }) });
+          used.add(firstCode);
+          if (nextCode === firstCode) nextCode = `${baseCode}B`;
+        }
+      }
+      const created = await api<SchemaPart>(`/qc/schemas/${schema.id}/parts`, {
+        method: 'POST',
+        body: JSON.stringify({
+          partCode: nextCode,
+          partName: 'Yeni Kontrol Yüzeyi',
+          partType: 'CHASSIS_ANGLE',
+          viewLabel: source.viewLabel ?? null,
+          sequenceOrder: source.sequenceOrder ?? 0,
+          coordX: Number(source.coordX),
+          coordY: Number(source.coordY),
+          targetX: Number(source.coordX),
+          targetY: Number(source.coordY),
+          bboxYmin: source.bboxYmin ?? null,
+          bboxXmin: source.bboxXmin ?? null,
+          bboxYmax: source.bboxYmax ?? null,
+          bboxXmax: source.bboxXmax ?? null,
+        }),
+      });
+      await qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
+      openCellEditor({ ...created, stocks: [] });
+      setPickingTarget(true);
+      notifySuccess(`✓ #${nextCode} eklendi. Adını yazın ve görsel üzerinde kontrol noktasına tıklayın.`);
+    } catch (err) {
+      notifyError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const togglePart = (id: string) => {
@@ -327,7 +421,7 @@ export function InteractivePartSchema({
                 background: '#fff',
               }}
             >
-              {generatingAi ? '⏳ Yükleniyor & Analiz Ediliyor…' : '📤 Şema Görseli Yükle'}
+              {generatingAi ? '⏳ Gemini analiz ediyor (1-3 dk)…' : '📤 Şema Görseli Yükle'}
               <input
                 type="file"
                 accept="image/*"
@@ -518,7 +612,7 @@ export function InteractivePartSchema({
                 fontSize: 12,
               }}
             >
-              {generatingAi ? '⏳ Yükleniyor…' : '📤 Şema Yükle'}
+              {generatingAi ? '⏳ Analiz ediliyor (1-3 dk)…' : '📤 Şema Yükle'}
               <input
                 type="file"
                 accept="image/*"
@@ -654,6 +748,13 @@ export function InteractivePartSchema({
         </div>
       )}
 
+      {canManage && duplicateCellWarnings.length > 0 && (
+        <div className="error" role="alert" style={{ marginBottom: 12, fontSize: 13 }}>
+          ⚠️ Şemada aynı görseli kullanan hücreler var: <strong>{duplicateCellWarnings.join(', ')}</strong>. Bu hücrelerde personel farklı
+          yüzeyleri göremez (Örn: sağ ve sol görünüm aynı fotoğraf). Şema görselini her açı için farklı fotoğrafla yeniden hazırlayıp yükleyin.
+        </div>
+      )}
+
       <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: 16, alignItems: 'stretch' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxWidth: canManage ? 980 : '100%', width: '100%' }}>
           <div
@@ -696,6 +797,11 @@ export function InteractivePartSchema({
             const rect = e.currentTarget.getBoundingClientRect();
             const x = Number((((e.clientX - rect.left) / rect.width) * 100).toFixed(2));
             const y = Number((((e.clientY - rect.top) / rect.height) * 100).toFixed(2));
+            if (pickingTarget && cellForm) {
+              setCellForm({ ...cellForm, targetX: x, targetY: y });
+              setPickingTarget(false);
+              return;
+            }
             if (movingPinId) {
               setBusy(true);
               try {
@@ -722,9 +828,50 @@ export function InteractivePartSchema({
             setPendingTarget(null);
           }}
         >
-          <img src={schema.baseImageUrl} alt="Parça Şeması" draggable={false} style={{ width: '100%', display: 'block', pointerEvents: 'none' }} />
+          <img
+            src={schema.baseImageUrl}
+            alt="Parça Şeması"
+            draggable={false}
+            onLoad={(e) => setSchemaImgEl(e.currentTarget)}
+            style={{ width: '100%', display: 'block', pointerEvents: 'none' }}
+          />
           {canManage && schema.parts.some((pt) => pt.bboxYmin != null && pt.bboxXmin != null && pt.bboxYmax != null && pt.bboxXmax != null) && (
             <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 3 }}>
+              {/* Dış kasa açılarında kontrol edilecek yüzey noktaları (aynı hücreyi paylaşan satırları ayrı seçebilmek için) */}
+              {schema.parts.map((pt) => {
+                if (pt.partType !== 'CHASSIS_ANGLE' || pt.targetX == null || pt.targetY == null) return null;
+                const isEditing = editingCellId === pt.id;
+                const tx = isEditing && cellForm?.targetX != null ? cellForm.targetX : Number(pt.targetX);
+                const ty = isEditing && cellForm?.targetY != null ? cellForm.targetY : Number(pt.targetY);
+                return (
+                  <button
+                    key={`target-${pt.id}`}
+                    type="button"
+                    title={`#${pt.partCode} ${pt.partName}${pt.viewLabel ? ` (${pt.viewLabel})` : ''}`}
+                    aria-label={`#${pt.partCode} ${pt.partName} kontrol noktası`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      openCellEditor(pt);
+                    }}
+                    style={{
+                      position: 'absolute',
+                      left: `${tx}%`,
+                      top: `${ty}%`,
+                      width: 16,
+                      height: 16,
+                      margin: '-8px 0 0 -8px',
+                      borderRadius: '50%',
+                      border: '2px solid #fff',
+                      background: isEditing ? '#dc2626' : '#e5484d',
+                      boxShadow: '0 1px 4px rgba(0,0,0,0.45)',
+                      padding: 0,
+                      zIndex: 4,
+                      pointerEvents: pickingTarget ? 'none' : 'auto',
+                      cursor: 'pointer',
+                    }}
+                  />
+                );
+              })}
               {schema.parts.map((pt) => {
                 if (pt.bboxYmin == null || pt.bboxXmin == null || pt.bboxYmax == null || pt.bboxXmax == null) return null;
                 const isEditing = editingCellId === pt.id;
@@ -738,17 +885,7 @@ export function InteractivePartSchema({
                     title={`#${pt.partCode} ${pt.partName} (${pType})`}
                     onClick={(ev) => {
                       ev.stopPropagation();
-                      setEditingCellId(pt.id);
-                      setSelectedIds([pt.id]);
-                      setCellForm({
-                        partName: pt.partName,
-                        partType: pType,
-                        allowMissing: pType === 'CHASSIS_ANGLE' ? false : pt.allowMissing !== false,
-                        bboxYmin: pt.bboxYmin ?? 0,
-                        bboxXmin: pt.bboxXmin ?? 0,
-                        bboxYmax: pt.bboxYmax ?? 1000,
-                        bboxXmax: pt.bboxXmax ?? 1000,
-                      });
+                      openCellEditor(pt);
                     }}
                     style={{
                       position: 'absolute',
@@ -759,7 +896,7 @@ export function InteractivePartSchema({
                       border: `${isEditing ? '2.5px' : '1.5px'} dashed ${strokeColor}`,
                       background: isEditing ? 'rgba(29, 78, 216, 0.14)' : 'rgba(255, 255, 255, 0.06)',
                       borderRadius: 4,
-                      pointerEvents: 'auto',
+                      pointerEvents: pickingTarget ? 'none' : 'auto',
                       cursor: 'pointer',
                       padding: 0,
                       display: 'flex',
@@ -1004,6 +1141,7 @@ export function InteractivePartSchema({
         <div>
           {canManage && editingCellId && cellForm && (
             <form
+              ref={editFormRef}
               onSubmit={async (e) => {
                 e.preventDefault();
                 setBusy(true);
@@ -1014,7 +1152,8 @@ export function InteractivePartSchema({
                     body: JSON.stringify({
                       partName: cellForm.partName,
                       partType: cellForm.partType,
-                      allowMissing: isChassis ? false : cellForm.allowMissing,
+                      viewLabel: isChassis ? cellForm.viewLabel.trim() || null : null,
+                      ...(isChassis ? { targetX: cellForm.targetX, targetY: cellForm.targetY } : {}),
                       bboxYmin: cellForm.bboxYmin,
                       bboxXmin: cellForm.bboxXmin,
                       bboxYmax: cellForm.bboxYmax,
@@ -1026,6 +1165,7 @@ export function InteractivePartSchema({
                   notifySuccess('✓ Hücre koordinatı ve parça tipi güncellendi.');
                   setEditingCellId(null);
                   setCellForm(null);
+                  setPickingTarget(false);
                   qc.invalidateQueries({ queryKey: ['qc-product-schema', productId] });
                 } catch (err) {
                   notifyError((err as Error).message);
@@ -1051,6 +1191,7 @@ export function InteractivePartSchema({
                   onClick={() => {
                     setEditingCellId(null);
                     setCellForm(null);
+                    setPickingTarget(false);
                   }}
                 >
                   Kapat
@@ -1058,7 +1199,7 @@ export function InteractivePartSchema({
               </div>
               <div className="row" style={{ gap: 8 }}>
                 <div className="field" style={{ marginBottom: 0 }}>
-                  <label>Parça Adı</label>
+                  <label>{cellForm.partType === 'CHASSIS_ANGLE' ? 'Kontrol Edilecek Yüzey / Parça' : 'Parça Adı'}</label>
                   <input
                     required
                     value={cellForm.partName}
@@ -1071,19 +1212,47 @@ export function InteractivePartSchema({
                     value={cellForm.partType}
                     onChange={(e) => {
                       const nextType = e.target.value as SchemaPartType;
-                      setCellForm({
-                        ...cellForm,
-                        partType: nextType,
-                        allowMissing: nextType === 'CHASSIS_ANGLE' ? false : cellForm.allowMissing,
-                      });
+                      setCellForm({ ...cellForm, partType: nextType });
                     }}
                   >
                     <option value="SPARE_PART">Yedek Parça (Sarf Stok)</option>
                     <option value="ACCESSORY_CONSUMABLE">Aksesuar / Sarf Malzeme</option>
-                    <option value="CHASSIS_ANGLE">Dış Kasa Açısı (Yok Kapalı)</option>
+                    <option value="CHASSIS_ANGLE">Dış Kasa Açısı / Yüzeyi</option>
                   </select>
                 </div>
               </div>
+              {cellForm.partType === 'CHASSIS_ANGLE' && (
+                <div style={{ display: 'grid', gap: 6, padding: '8px 10px', borderRadius: 6, background: 'var(--surface-subtle)', border: '1px solid var(--border)' }}>
+                  <div className="row" style={{ gap: 8, alignItems: 'flex-end' }}>
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label>Görünüm (Kamera Açısı)</label>
+                      <input
+                        placeholder="Sol Görünüm"
+                        value={cellForm.viewLabel}
+                        onChange={(e) => setCellForm({ ...cellForm, viewLabel: e.target.value })}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className={`sm ${pickingTarget ? 'primary' : 'secondary'}`}
+                      onClick={() => setPickingTarget((v) => !v)}
+                    >
+                      {pickingTarget ? 'Görselde noktaya tıklayın…' : cellForm.targetX != null ? '📍 Kontrol Noktasını Değiştir' : '📍 Kontrol Noktası Seç'}
+                    </button>
+                  </div>
+                  <span className="muted" style={{ fontSize: 11 }}>
+                    Personel bu hücrede yalnızca kırmızı noktayla işaretlenen yüzeyi değerlendirir. Aynı açıda başka bir yüzey de kontrol edilecekse yeni yüzey ekleyin.
+                  </span>
+                  {(() => {
+                    const editingPart = schema.parts.find((pt) => pt.id === editingCellId);
+                    return editingPart ? (
+                      <button type="button" className="sm" disabled={busy} onClick={() => addSurfaceToCell(editingPart)} style={{ justifySelf: 'start' }}>
+                        + Bu Açıya Kontrol Yüzeyi Ekle
+                      </button>
+                    ) : null;
+                  })()}
+                </div>
+              )}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 6 }}>
                 <div>
                   <label style={{ fontSize: 11 }}>Ymin (0-1000)</label>
@@ -1126,21 +1295,73 @@ export function InteractivePartSchema({
                   />
                 </div>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                <label className="check-inline" style={{ fontSize: 12 }}>
-                  <input
-                    type="checkbox"
-                    disabled={cellForm.partType === 'CHASSIS_ANGLE'}
-                    checked={cellForm.partType === 'CHASSIS_ANGLE' ? false : cellForm.allowMissing}
-                    onChange={(e) => setCellForm({ ...cellForm, allowMissing: e.target.checked })}
-                  />
-                  <span>KK personeli &quot;Kutudan Çıkmadı (Yok)&quot; seçebilsin</span>
-                </label>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                 <button type="submit" className="sm primary" disabled={busy}>
                   Hücreyi Kaydet
                 </button>
               </div>
             </form>
+          )}
+          {canManage && schema.parts.length > 0 && (
+            <div style={{ marginBottom: 12, padding: '10px 12px', borderRadius: 8, background: '#fff', border: '1px solid var(--border)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
+                <strong style={{ fontSize: 13 }}>Hücreler &amp; Kontrol Noktaları ({schema.parts.length})</strong>
+                <span className="muted" style={{ fontSize: 11 }}>
+                  Adı, görünümü, türü ve kontrol noktasını düzenlemek için satırdaki Düzenle&apos;ye ya da görseldeki kırmızı noktaya tıklayın.
+                </span>
+              </div>
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Kontrol Edilecek Parça / Yüzey</th>
+                      <th>Görünüm</th>
+                      <th>Tür</th>
+                      <th>Nokta</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[...schema.parts]
+                      .sort(
+                        (a, b) =>
+                          (a.sequenceOrder ?? 0) - (b.sequenceOrder ?? 0) ||
+                          a.partCode.localeCompare(b.partCode, undefined, { numeric: true, sensitivity: 'base' }),
+                      )
+                      .map((pt) => {
+                        const pType = pt.partType ?? 'SPARE_PART';
+                        const isEditing = editingCellId === pt.id;
+                        return (
+                          <tr key={`row-${pt.id}`} style={isEditing ? { background: 'rgba(29, 78, 216, 0.08)' } : undefined}>
+                            <td><span className="code-pill">#{pt.partCode}</span></td>
+                            <td>{pt.partName}</td>
+                            <td className="muted">{pt.viewLabel || '—'}</td>
+                            <td className="muted">
+                              {pType === 'CHASSIS_ANGLE' ? 'Dış Kasa' : pType === 'ACCESSORY_CONSUMABLE' ? 'Aksesuar / Sarf' : 'Yedek Parça'}
+                            </td>
+                            <td>
+                              {pType === 'CHASSIS_ANGLE' ? (pt.targetX != null ? '📍' : <span style={{ color: 'var(--warn)' }}>Seçilmedi</span>) : '—'}
+                            </td>
+                            <td style={{ textAlign: 'right' }}>
+                              <button
+                                type="button"
+                                className={`sm ${isEditing ? 'primary' : 'secondary'}`}
+                                onClick={() => {
+                                  openCellEditor(pt);
+                                  requestAnimationFrame(() => editFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
+                                }}
+                              >
+                                Düzenle
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
           )}
           {pendingTarget && canManage && (
             <div style={{ marginBottom: 8, padding: '6px 10px', borderRadius: 6, background: '#fff7ed', border: '1px solid #fdba74', fontSize: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>

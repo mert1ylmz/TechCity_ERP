@@ -267,6 +267,7 @@ export class QcController {
       coordY: number;
       targetX?: number | null;
       targetY?: number | null;
+      viewLabel?: string | null;
       isSalvageable?: boolean;
       parentPartId?: string | null;
       sequenceOrder?: number;
@@ -288,11 +289,13 @@ export class QcController {
     @Param('partId', ParseUUIDPipe) partId: string,
     @Body()
     body: {
+      partCode?: string;
       partName?: string;
       coordX?: number;
       coordY?: number;
       targetX?: number | null;
       targetY?: number | null;
+      viewLabel?: string | null;
       isSalvageable?: boolean;
       sequenceOrder?: number;
       partType?: string;

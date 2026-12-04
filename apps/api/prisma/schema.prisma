@@ -1790,6 +1790,7 @@ model SchemaPart {
   currentPartNo      String?                   // Birleştirme sonrası geçerli ortak ID (null = kendi partNo)
   partName           String                    // Örn: Su Haznesi, Pil Kapağı
   partType           String                    @default("SPARE_PART") // CHASSIS_ANGLE | ACCESSORY_CONSUMABLE | SPARE_PART
+  viewLabel          String?                   // Dış kasa hücrelerinde kamera açısı (Örn: Sol Görünüm); partName kontrol edilen parçadır
   consumableSubType  String?
   allowMissing       Boolean                   @default(true)
   isSalvageable      Boolean                   @default(true)

@@ -1810,6 +1810,58 @@ button.sm:disabled {
   background: #ffffff;
 }
 
+/* Dış kasa açısında kontrol edilecek yüzeyi gösteren hedef işareti */
+.cell-target-hint {
+  margin-bottom: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle, #f6f7f9);
+  font-size: 13px;
+}
+
+.cell-target-pin {
+  position: absolute;
+  width: 26px;
+  height: 26px;
+  margin: -13px 0 0 -13px;
+  border-radius: 50%;
+  border: 3px solid #e5484d;
+  background: rgba(229, 72, 77, 0.18);
+  box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.85);
+  pointer-events: none;
+  z-index: 15;
+  animation: cell-target-pulse 1.6s ease-out infinite;
+}
+
+.cell-target-pin span {
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 8px);
+  transform: translateX(-50%);
+  white-space: nowrap;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #e5484d;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.cell-target-pin[data-flip] span {
+  top: auto;
+  bottom: calc(100% + 8px);
+}
+
+@keyframes cell-target-pulse {
+  0% { box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.85), 0 0 0 4px rgba(229, 72, 77, 0.45); }
+  100% { box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.85), 0 0 0 18px rgba(229, 72, 77, 0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cell-target-pin { animation: none; }
+}
+
 .cell-magnifier-lens {
   position: absolute;
   width: 196px;

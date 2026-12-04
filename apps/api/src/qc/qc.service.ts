@@ -6,6 +6,7 @@ import {
   Logger,
   NotFoundException,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { computeQcGradeLock, gradeLockMessage, isGradeAllowedByLock, QcStepFindings } from '@techcity/shared';
 import { normalizeBarcode } from '@techcity/shared';
@@ -28,10 +29,11 @@ import { MarketplaceStockService } from '../marketplace/sync/marketplace-stock.s
 import { PrismaService } from '../prisma/prisma.service';
 import { createQcRework } from './qc-analytics.service';
 import {
-  GEMINI_SCHEMA_RESPONSE_SCHEMA,
-  GEMINI_SCHEMA_SYSTEM_PROMPT,
+  extractDuplicateCellWarnings,
+  GeminiSchemaVisionError,
   normalizeGeminiSchemaCells,
   NormalizedSchemaCell,
+  requestGeminiSchemaVision,
 } from './qc-schema-ai';
 import {
   AcceptQcReleaseDto,
@@ -1355,8 +1357,6 @@ export class QcService {
           where: {
             id: { in: dto.missingSchemaPartIds },
             schema: { productId: unit.variant.product.id, isActive: true },
-            partType: { not: 'CHASSIS_ANGLE' },
-            allowMissing: true,
           },
           select: { id: true },
         });
@@ -3485,97 +3485,65 @@ Sadece geçerli JSON döndür. En fazla 6 temel parça yaz.`;
     const nextVersion = (latest?.version ?? 0) + 1;
 
     const cleanB64 = imageBase64.replace(/^data:[^;]+;base64,/, '');
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      throw new BadRequestException('GEMINI_API_KEY tanımlı değil; şema görseli otomatik tanınamaz.');
+    }
+
+    // Önce AI analizi: tanınamayan görsel için sahte (genel) parça listesiyle yeni versiyon oluşturulmaz
+    let parsed: any;
+    let aiModel: string;
+    try {
+      const res = await requestGeminiSchemaVision({
+        apiKey,
+        mimeType,
+        imageBase64: cleanB64,
+        userPrompt: `Ürün: "${product.name}" (Kategori: "${product.category?.name ?? 'Genel'}").
+Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 bounding box koordinatlarıyla tespit et, sıra numarası ver, sarf/yedek/dış kasa olarak sınıflandır ve bu ürün için 4-5 adet kısa fonksiyonel test sorusu öner.
+Dış kasa hücrelerinde açı adını (Sol Görünüm vb.) viewLabel'a, o açıda kontrol edilecek gerçek yüzey/parça adlarını ve noktalarını inspectionTargets'a yaz; aynı görselin tekrar kullanıldığı hücreleri duplicateOfSequence ile işaretle.`,
+      });
+      parsed = res.parsed;
+      aiModel = res.model;
+    } catch (err) {
+      if (err instanceof GeminiSchemaVisionError) {
+        this.logger.warn(`Şema görseli tanınamadı (${productId}): ${err.attempts.join(' | ')}`);
+        throw new ServiceUnavailableException(err.message);
+      }
+      throw err;
+    }
+
+    const parts: NormalizedSchemaCell[] = normalizeGeminiSchemaCells(parsed, 60);
+    if (parts.length === 0) {
+      throw new BadRequestException(
+        'Görselde parça hücresi bulunamadı. Her parçanın ayrı bir kutuda ve altında adıyla yer aldığı ızgara şeklinde bir şema yükleyin.',
+      );
+    }
+    const cpSource = Array.isArray(parsed?.suggestedFunctionalCheckpoints)
+      ? parsed.suggestedFunctionalCheckpoints
+      : Array.isArray(parsed?.checkpoints)
+        ? parsed.checkpoints
+        : [];
+    const aiCheckpoints: string[] = cpSource
+      .map((c: unknown) => String(c || '').trim())
+      .filter((c: string) => c.length >= 4)
+      .slice(0, 6);
+    const aiMeta = {
+      mode: 'MANUAL_UPLOAD_STRUCTURED_BBOX',
+      model: aiModel,
+      count: parts.length,
+      summary: parsed?.schemaSummary ?? null,
+      duplicateCells: extractDuplicateCellWarnings(parsed),
+    };
+
     const ext = mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : mimeType.includes('webp') ? 'webp' : 'png';
     const fsMod = await import('fs');
     const pathMod = await import('path');
     const schemasDir = pathMod.join(process.cwd(), 'uploads', 'schemas');
     fsMod.mkdirSync(schemasDir, { recursive: true });
-    const fileName = `${productId}-v${nextVersion}.${ext}`;
+    // Silinmiş bir versiyonun dosyası aynı adla kalmış olabilir; zaman damgası ile çakışma ve tarayıcı önbelleği önlenir
+    const fileName = `${productId}-v${nextVersion}-${Date.now()}.${ext}`;
     fsMod.writeFileSync(pathMod.join(schemasDir, fileName), Buffer.from(cleanB64, 'base64'));
     const baseImageUrl = `/api/uploads/schemas/${fileName}`;
-
-    let parts: NormalizedSchemaCell[] = [];
-    let aiCheckpoints: string[] = [];
-    let aiMeta: any = { mode: 'MANUAL_UPLOAD' };
-
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (apiKey) {
-      try {
-        const userPrompt = `Ürün: "${product.name}" (Kategori: "${product.category?.name ?? 'Genel'}").
-Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 bounding box koordinatlarıyla tespit et, sıra numarası ver, sarf/yedek/dış kasa olarak sınıflandır ve bu ürün için 4-5 adet kısa fonksiyonel test sorusu öner.`;
-        let visRes: Response | null = null;
-        for (const modelName of ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-3.8-flash']) {
-          try {
-            const candidateRes = await fetch(
-              `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  systemInstruction: {
-                    parts: [{ text: GEMINI_SCHEMA_SYSTEM_PROMPT }],
-                  },
-                  contents: [
-                    {
-                      parts: [
-                        { inlineData: { mimeType, data: cleanB64 } },
-                        { text: userPrompt },
-                      ],
-                    },
-                  ],
-                  generationConfig: {
-                    temperature: 0.1,
-                    responseMimeType: 'application/json',
-                    responseSchema: GEMINI_SCHEMA_RESPONSE_SCHEMA,
-                  },
-                }),
-                signal: AbortSignal.timeout(20000),
-              },
-            );
-            if (candidateRes.ok) {
-              visRes = candidateRes;
-              break;
-            }
-          } catch {
-            // Try next model
-          }
-        }
-        if (visRes && visRes.ok) {
-          const visJson: any = await visRes.json();
-          const visTxt = visJson?.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (visTxt) {
-            const parsed = JSON.parse(visTxt);
-            const normalized = normalizeGeminiSchemaCells(parsed, 60);
-            if (normalized.length > 0) {
-              parts = normalized;
-              aiMeta = {
-                mode: 'MANUAL_UPLOAD_STRUCTURED_BBOX',
-                count: parts.length,
-                summary: parsed.schemaSummary ?? null,
-              };
-            }
-            const cpSource = Array.isArray(parsed.suggestedFunctionalCheckpoints)
-              ? parsed.suggestedFunctionalCheckpoints
-              : Array.isArray(parsed.checkpoints)
-                ? parsed.checkpoints
-                : [];
-            if (cpSource.length > 0) {
-              aiCheckpoints = cpSource
-                .map((c: unknown) => String(c || '').trim())
-                .filter((c: string) => c.length >= 4)
-                .slice(0, 6);
-            }
-          }
-        }
-      } catch (err) {
-        aiMeta.visionError = (err as Error).message;
-      }
-    }
-
-    if (parts.length === 0) {
-      const fb = this.buildSmartFallbackParts(product.name, product.category?.name ?? '');
-      parts = normalizeGeminiSchemaCells({ parts: fb }, 60);
-    }
 
     return this.prisma.$transaction(async (tx) => {
       await tx.productSchema.updateMany({
@@ -3659,6 +3627,7 @@ Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 boun
       coordY: number;
       targetX?: number | null;
       targetY?: number | null;
+      viewLabel?: string | null;
       isSalvageable?: boolean;
       parentPartId?: string | null;
       sequenceOrder?: number;
@@ -3688,10 +3657,11 @@ Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 boun
         coordY: dto.coordY,
         targetX: dto.targetX ?? null,
         targetY: dto.targetY ?? null,
+        viewLabel: isChassis ? dto.viewLabel?.trim() || null : null,
         sequenceOrder: dto.sequenceOrder ?? 0,
         partType,
         consumableSubType: isChassis ? 'NONE' : dto.consumableSubType ?? null,
-        allowMissing: isChassis ? false : dto.allowMissing ?? true,
+        allowMissing: true,
         isSalvageable: isChassis ? false : dto.isSalvageable ?? true,
         parentPartId: dto.parentPartId || null,
         bboxYmin: dto.bboxYmin ?? null,
@@ -3705,11 +3675,13 @@ Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 boun
   async updateSchemaPart(
     partId: string,
     dto: {
+      partCode?: string;
       partName?: string;
       coordX?: number;
       coordY?: number;
       targetX?: number | null;
       targetY?: number | null;
+      viewLabel?: string | null;
       isSalvageable?: boolean;
       sequenceOrder?: number;
       partType?: string;
@@ -3729,20 +3701,21 @@ Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 boun
     return this.prisma.schemaPart.update({
       where: { id: partId },
       data: {
+        ...(dto.partCode?.trim() ? { partCode: dto.partCode.trim().toUpperCase().slice(0, 10) } : {}),
         ...(dto.partName !== undefined ? { partName: dto.partName.trim() } : {}),
         ...(dto.coordX !== undefined ? { coordX: dto.coordX } : {}),
         ...(dto.coordY !== undefined ? { coordY: dto.coordY } : {}),
         ...(dto.targetX !== undefined ? { targetX: dto.targetX } : {}),
         ...(dto.targetY !== undefined ? { targetY: dto.targetY } : {}),
+        ...(dto.viewLabel !== undefined ? { viewLabel: dto.viewLabel?.trim() || null } : {}),
         ...(dto.sequenceOrder !== undefined ? { sequenceOrder: dto.sequenceOrder } : {}),
         ...(validType !== undefined ? { partType: validType } : {}),
         ...(dto.consumableSubType !== undefined ? { consumableSubType: dto.consumableSubType } : {}),
         ...(isChassis
-          ? { allowMissing: false, isSalvageable: false }
-          : {
-              ...(dto.allowMissing !== undefined ? { allowMissing: dto.allowMissing } : {}),
-              ...(dto.isSalvageable !== undefined ? { isSalvageable: dto.isSalvageable } : {}),
-            }),
+          ? { isSalvageable: false }
+          : dto.isSalvageable !== undefined
+            ? { isSalvageable: dto.isSalvageable }
+            : {}),
         ...(dto.bboxYmin !== undefined ? { bboxYmin: dto.bboxYmin } : {}),
         ...(dto.bboxXmin !== undefined ? { bboxXmin: dto.bboxXmin } : {}),
         ...(dto.bboxYmax !== undefined ? { bboxYmax: dto.bboxYmax } : {}),
@@ -3856,6 +3829,11 @@ Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 boun
     }
     const [stocks, deficiencies, transactions] = await Promise.all([
       this.prisma.sparePartInventory.findMany({
+        // Dış kasa açıları sarf değildir; eski şema versiyonlarının boş satırları listeyi kirletmesin
+        where: {
+          schemaPart: { partType: { not: 'CHASSIS_ANGLE' } },
+          OR: [{ quantityAvailable: { gt: 0 } }, { quantityReserved: { gt: 0 } }, { schemaPart: { schema: { isActive: true } } }],
+        },
         orderBy: [{ quantityAvailable: 'desc' }, { updatedAt: 'desc' }],
         take: 100,
         include: {

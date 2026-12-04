@@ -38,6 +38,9 @@ export interface StepperSchemaPart {
   bboxXmin?: number | null;
   bboxYmax?: number | null;
   bboxXmax?: number | null;
+  viewLabel?: string | null;
+  targetX?: number | string | null;
+  targetY?: number | string | null;
   isSalvageable: boolean;
   stocks?: { id: string; warehouseLocation: string; quantityAvailable: number }[];
   compatibleStock?: number;
@@ -197,7 +200,8 @@ export function CellInspectionStepper({
   const activePart = orderedParts[currentIndex] ?? null;
   const activeDecision = activePart ? decisions[activePart.id] ?? null : null;
   const activePartType: SchemaPartType = activePart?.partType ?? 'SPARE_PART';
-  const allowMissing = activePart ? activePartType !== 'CHASSIS_ANGLE' && activePart.allowMissing !== false : false;
+  // "Eksik / Yok" her hücrede seçilebilir (dış kasa yüzeyleri dahil)
+  const allowMissing = Boolean(activePart);
 
   const triggerCellLock = useCallback(() => {
     setLockActive(true);
@@ -464,6 +468,17 @@ export function CellInspectionStepper({
     corsRestricted && imgLoaded && !imgError && imgElement
       ? computeCssSliceStyle(activeBox, imgElement.naturalWidth, imgElement.naturalHeight, wrapSize.width, wrapSize.height)
       : null;
+  // Dış kasa açılarında kontrol edilecek yüzeyin hücre içindeki göreli konumu (0..1)
+  const targetRel = (() => {
+    if (activePart.targetX == null || activePart.targetY == null) return null;
+    const tx = Number(activePart.targetX) * 10;
+    const ty = Number(activePart.targetY) * 10;
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) return null;
+    const rx = (tx - activeBox.xmin) / Math.max(1, activeBox.xmax - activeBox.xmin);
+    const ry = (ty - activeBox.ymin) / Math.max(1, activeBox.ymax - activeBox.ymin);
+    return rx >= 0 && rx <= 1 && ry >= 0 && ry <= 1 ? { rx, ry, tx, ty } : null;
+  })();
+  const targetPinLabel = activePart.partName;
   const subMeta = activeDecision && activeDecision.status !== 'INTACT' ? SUBQUESTION_META[activeDecision.status] : null;
   const awaitingSubAnswer = Boolean(subMeta && !activeComplete);
 
@@ -482,6 +497,7 @@ export function CellInspectionStepper({
           </span>
           <span className="code-pill">#{activePart.partCode}</span>
           <strong style={{ fontSize: 15 }}>{activePart.partName}</strong>
+          {activePart.viewLabel && <span className="muted" style={{ fontSize: 13 }}>· {activePart.viewLabel}</span>}
           <span className={typeMeta.badgeClass}>{typeMeta.label}</span>
         </div>
 
@@ -535,6 +551,14 @@ export function CellInspectionStepper({
             </button>
           </div>
 
+          {activePartType === 'CHASSIS_ANGLE' && (
+            <div className="cell-target-hint" role="note">
+              {activePart.viewLabel ? `${activePart.viewLabel} üzerinde ` : ''}
+              {targetRel ? 'işaretli ' : ''}
+              <strong>{activePart.partName}</strong> yüzeyini çizik / çatlak / kırık açısından kontrol edin.
+            </div>
+          )}
+
           <div
             ref={canvasWrapRef}
             className="cell-canvas-wrap"
@@ -575,6 +599,19 @@ export function CellInspectionStepper({
                     userSelect: 'none',
                   }}
                 />
+                {targetRel && (
+                  <div
+                    className="cell-target-pin"
+                    data-flip={targetRel.ry > 0.8 || undefined}
+                    aria-hidden="true"
+                    style={{
+                      left: cssSliceStyle.left + (targetRel.tx / 1000) * cssSliceStyle.width,
+                      top: cssSliceStyle.top + (targetRel.ty / 1000) * cssSliceStyle.height,
+                    }}
+                  >
+                    <span>{targetPinLabel}</span>
+                  </div>
+                )}
               </div>
             ) : (
               <canvas
@@ -582,6 +619,20 @@ export function CellInspectionStepper({
                 className="cell-focus-canvas"
                 aria-label={`#${activePart.partCode} ${activePart.partName} odak görseli`}
               />
+            )}
+
+            {!corsRestricted && imgLoaded && !imgError && targetRel && sliceRect && mainCanvasRef.current && (
+              <div
+                className="cell-target-pin"
+                data-flip={targetRel.ry > 0.8 || undefined}
+                aria-hidden="true"
+                style={{
+                  left: mainCanvasRef.current.offsetLeft + sliceRect.dstX + targetRel.rx * sliceRect.dstW,
+                  top: mainCanvasRef.current.offsetTop + sliceRect.dstY + targetRel.ry * sliceRect.dstH,
+                }}
+              >
+                <span>{targetPinLabel}</span>
+              </div>
             )}
 
             <canvas
@@ -645,13 +696,6 @@ export function CellInspectionStepper({
               </span>
             </div>
 
-            {!allowMissing && (
-              <div className="muted" style={{ fontSize: 12, marginTop: 6, display: 'flex', alignItems: 'center', gap: 5 }}>
-                <IconShield size={13} />
-                <span>Dış kasa açılarında &quot;Eksik&quot; seçeneği kapalıdır.</span>
-              </div>
-            )}
-
             <div className="decision-btn-grid-5" style={{ marginTop: 10 }}>
               <button
                 type="button"
@@ -695,7 +739,6 @@ export function CellInspectionStepper({
                 type="button"
                 disabled={lockActive || !allowMissing}
                 aria-pressed={activeDecision?.status === 'MISSING'}
-                title={!allowMissing ? 'Dış kasa açılarında Eksik seçilemez' : undefined}
                 className={`decision-btn ${activeDecision?.status === 'MISSING' ? 'active-missing' : ''}`}
                 onClick={() => selectStatus('MISSING')}
               >
