@@ -5,17 +5,61 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { CredentialCryptoService } from '../../core/credential-crypto.service';
 import {
   BatchSubmissionResult,
+  CancelLinesPayload,
   ExternalAttributeDef,
   ExternalCategoryNode,
+  ExternalProductStatus,
   ICatalogAdapter,
   IInventoryPriceAdapter,
   IMarketplaceCoreAdapter,
   IOrderAdapter,
+  IReturnAdapter,
   MarketplaceCapabilities,
   NormalizedCatalogPayload,
   NormalizedOrder,
+  NormalizedReturn,
+  PackageStatusPayload,
+  ProductStatusQuery,
   RemoteStoreProduct,
 } from '../../interfaces/marketplace.interfaces';
+
+type N11SoapService = 'returnService' | 'claimCancelService';
+
+/** n11 SOAP tarihleri "dd/MM/yyyy" (Türkiye saati) formatındadır. */
+function formatN11Date(d: Date): string {
+  const tr = new Date(d.getTime() + 3 * 60 * 60 * 1000).toISOString();
+  return `${tr.slice(8, 10)}/${tr.slice(5, 7)}/${tr.slice(0, 4)}`;
+}
+
+function xmlEscape(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function xmlUnescape(value: string): string {
+  return value
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/** Namespace önekinden bağımsız ilk etiket değeri (ör. <ns3:status> veya <status>). */
+function xmlValue(xml: string, tag: string): string | undefined {
+  const m = xml.match(new RegExp(`<(?:\\w+:)?${tag}>([\\s\\S]*?)</(?:\\w+:)?${tag}>`));
+  return m ? xmlUnescape(m[1].trim()) : undefined;
+}
+
+function xmlBlocks(xml: string, tag: string): string[] {
+  return Array.from(xml.matchAll(new RegExp(`<(?:\\w+:)?${tag}>([\\s\\S]*?)</(?:\\w+:)?${tag}>`, 'g'))).map(
+    (m) => m[1],
+  );
+}
 import { MarketplaceLogService } from '../../logging/marketplace-log.service';
 import { MarketplaceOutboxService } from '../../queues/marketplace-outbox.service';
 
@@ -27,7 +71,7 @@ export interface N11Credentials {
 
 @Injectable()
 export class N11Adapter
-  implements IMarketplaceCoreAdapter, IInventoryPriceAdapter, IOrderAdapter, ICatalogAdapter
+  implements IMarketplaceCoreAdapter, IInventoryPriceAdapter, IOrderAdapter, IReturnAdapter, ICatalogAdapter
 {
   readonly channel = MarketplaceChannel.N11;
   private readonly baseUrl = 'https://api.n11.com';
@@ -45,10 +89,280 @@ export class N11Adapter
       supportsBatchStockPrice: true,
       supportsInvoiceLink: false,
       supportsShippingLabel: false,
-      supportsReturnsApi: false,
+      supportsReturnsApi: true,
       supportsCatalogOfferMatch: false,
       supportsProductCreation: true,
     };
+  }
+
+  /**
+   * n11 UpdateOrder servisi şu an yalnızca Picking (sipariş kalemi onayı) destekler; yalnızca Created
+   * statüsündeki kalemler onaylanabilir. Fatura statüsü n11'de ayrı bir bildirim değildir.
+   */
+  async updatePackageStatus(accountId: string, payload: PackageStatusPayload): Promise<void> {
+    if (payload.status !== 'PICKING') return;
+    const res = await this.requestJson<Record<string, unknown>>(accountId, 'PUT', '/rest/order/v1/update', {
+      lines: payload.lines.map((l) => ({ lineId: Number(l.externalLineId) })),
+      status: 'Picking',
+    });
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'n11 sipariş kalemi onayı (Picking) gönderilemedi.');
+    }
+    const content = Array.isArray(res.data?.content) ? res.data.content : [];
+    const failed = content
+      .map((c) => (c ?? {}) as Record<string, unknown>)
+      .filter((c) => String(c.status ?? '').toUpperCase() !== 'SUCCESS');
+    if (failed.length > 0) {
+      throw new BadRequestException(
+        `n11 sipariş kalemi onayı kısmen başarısız: ${failed.map((f) => `${f.lineId}: ${f.reasons ?? f.status}`).join(' | ')}`,
+      );
+    }
+  }
+
+  /** ClaimCancelPartial: yalnızca Onaylandı / Geciken Kargolama statüsündeki kalemler, kalem ve adet bazında. */
+  async cancelOrderLines(accountId: string, payload: CancelLinesPayload): Promise<void> {
+    const reasonTypeId = await this.resolveCancelReasonId(accountId, payload.reasonCode);
+    const errors: string[] = [];
+    for (const line of payload.lines) {
+      const res = await this.soapRequest(
+        accountId,
+        'claimCancelService',
+        'ClaimCancelPartial',
+        `<orderItemId>${xmlEscape(line.externalLineId)}</orderItemId>` +
+          `<cancelQuantity>${Math.max(1, Math.floor(line.quantity))}</cancelQuantity>` +
+          `<cancelReasonTypeId>${reasonTypeId}</cancelReasonTypeId>` +
+          `<cancelReasonDescription>${xmlEscape(payload.note?.trim() || 'Tedarik edilemedi')}</cancelReasonDescription>`,
+      );
+      if (!res.ok) errors.push(`${line.externalLineId}: ${res.errorMessage}`);
+    }
+    if (errors.length > 0) {
+      throw new BadRequestException(`n11 parçalı iptal başarısız: ${errors.join(' | ')}`);
+    }
+  }
+
+  async fetchReturns(
+    accountId: string,
+    params: { updatedAfter: Date; cursor?: string },
+  ): Promise<{ returns: NormalizedReturn[]; nextCursor?: string }> {
+    const currentPage = Math.max(0, Number(params.cursor) || 0);
+    const res = await this.soapRequest(
+      accountId,
+      'returnService',
+      'ClaimReturnList',
+      '<searchData><status>ALL</status>' +
+        `<period><startDate>${formatN11Date(params.updatedAfter)}</startDate>` +
+        `<endDate>${formatN11Date(new Date())}</endDate></period></searchData>` +
+        `<pagingData><currentPage>${currentPage}</currentPage></pagingData>`,
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'n11 iade talepleri alınamadı.');
+    }
+
+    // n11 iade talebi tek kalemlidir; onay/ret claimReturnId ile yapılır.
+    const returns: NormalizedReturn[] = xmlBlocks(res.xml, 'claimReturn').map((block) => {
+      const reasonType = xmlValue(block, 'returnReasonType');
+      const reasonDesc = xmlValue(block, 'returnReasonDescription');
+      return {
+        externalClaimId: xmlValue(block, 'claimReturnId') ?? '',
+        externalOrderId: xmlValue(block, 'orderNumber'),
+        status: xmlValue(block, 'status') ?? 'REQUESTED',
+        reason: [reasonType, reasonDesc].filter(Boolean).join(' — ') || undefined,
+        items: [
+          {
+            externalClaimItemId: xmlValue(block, 'claimReturnId'),
+            productName: xmlValue(block, 'productName'),
+            quantity: Number(xmlValue(block, 'quantity')) || 1,
+          },
+        ],
+        raw: { xml: block },
+      };
+    });
+
+    const pageCount = Number(xmlValue(xmlBlocks(res.xml, 'pagingData')[0] ?? '', 'pageCount')) || 1;
+    return { returns, nextCursor: currentPage + 1 < pageCount ? String(currentPage + 1) : undefined };
+  }
+
+  async approveReturn(accountId: string, externalClaimId: string): Promise<void> {
+    // Doküman örneğinde <claimCancelId> geçiyor; WSDL (ClaimReturnApproveRequest) claimReturnId bekliyor.
+    const res = await this.soapRequest(
+      accountId,
+      'returnService',
+      'ClaimReturnApprove',
+      `<claimReturnId>${xmlEscape(externalClaimId)}</claimReturnId>`,
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'n11 iade onayı gönderilemedi.');
+    }
+  }
+
+  async rejectReturn(
+    accountId: string,
+    externalClaimId: string,
+    _itemIds: string[],
+    reasonCode: string,
+    note?: string,
+  ): Promise<void> {
+    const denyReasonId = Number(reasonCode);
+    if (!Number.isInteger(denyReasonId)) {
+      throw new BadRequestException('n11 iade reddi için sayısal ret sebebi ID’si (ClaimReturnDenyReasonTypes) zorunludur.');
+    }
+    if (!note?.trim()) {
+      throw new BadRequestException('n11 iade reddi için ret açıklaması (not) zorunludur.');
+    }
+    const res = await this.soapRequest(
+      accountId,
+      'returnService',
+      'ClaimReturnDeny',
+      `<claimReturnId>${xmlEscape(externalClaimId)}</claimReturnId>` +
+        `<denyReasonId>${denyReasonId}</denyReasonId>` +
+        `<denyReasonNote>${xmlEscape(note.trim())}</denyReasonNote>`,
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'n11 iade reddi gönderilemedi.');
+    }
+  }
+
+  /** product-query stockCode başına tek değer alır; ürün onay ve satış durumunu döner. */
+  async getProductStatus(accountId: string, items: ProductStatusQuery[]): Promise<ExternalProductStatus[]> {
+    const results: ExternalProductStatus[] = [];
+    for (const item of items) {
+      const stockCode = item.externalSku?.trim();
+      if (!stockCode) {
+        results.push({ barcode: item.barcode, status: 'UNKNOWN', reason: 'n11 durum sorgusu için satıcı stok kodu yok' });
+        continue;
+      }
+      const res = await this.requestJson<Record<string, unknown>>(
+        accountId,
+        'GET',
+        `/ms/product-query?stockCode=${encodeURIComponent(stockCode)}`,
+      );
+      if (!res.ok) {
+        results.push({ barcode: item.barcode, status: 'UNKNOWN', reason: res.errorMessage || 'n11 durum sorgusu başarısız' });
+        continue;
+      }
+      const content = Array.isArray(res.data?.content) ? res.data.content : [];
+      const product = (content[0] ?? null) as Record<string, unknown> | null;
+      if (!product) {
+        results.push({ barcode: item.barcode, status: 'UNKNOWN', reason: 'n11 satıcı ürünlerinde henüz görünmüyor' });
+        continue;
+      }
+      const productStatus = String(product.status ?? product.productStatus ?? '');
+      const saleStatus = String(product.saleStatus ?? '');
+      if (productStatus === 'Active') {
+        results.push(
+          saleStatus === 'On_Sale'
+            ? { barcode: item.barcode, status: 'APPROVED' }
+            : { barcode: item.barcode, status: 'PAUSED', reason: 'Onaylı — Stokta Yok' },
+        );
+      } else if (productStatus === 'CatalogRejected' || productStatus === 'Prohibited') {
+        const rejectInfo = product.rejectInfo;
+        results.push({
+          barcode: item.barcode,
+          status: 'REJECTED',
+          reason:
+            (typeof rejectInfo === 'string' && rejectInfo) ||
+            (rejectInfo ? JSON.stringify(rejectInfo) : productStatus === 'Prohibited' ? 'Yasaklı ürün' : 'Katalogdan reddedildi'),
+        });
+      } else if (productStatus === 'Unlisted') {
+        results.push({ barcode: item.barcode, status: 'PAUSED', reason: 'Limit dışı (Unlisted)' });
+      } else {
+        results.push({ barcode: item.barcode, status: 'PENDING', reason: `n11 onay sürecinde (${productStatus || 'bilinmiyor'})` });
+      }
+    }
+    return results;
+  }
+
+  private async resolveCancelReasonId(accountId: string, reasonCode?: string): Promise<number> {
+    if (reasonCode) {
+      const id = Number(reasonCode);
+      if (!Number.isInteger(id)) {
+        throw new BadRequestException('n11 iptal sebebi sayısal olmalıdır (ClaimCancelPartialReasonType).');
+      }
+      return id;
+    }
+    const res = await this.soapRequest(accountId, 'claimCancelService', 'ClaimCancelPartialReasonType', '');
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'n11 iptal sebepleri alınamadı.');
+    }
+    const reasons = xmlBlocks(res.xml, 'cancelReasonTypeData').map((b) => ({
+      id: Number(xmlValue(b, 'id')),
+      value: xmlValue(b, 'value') ?? '',
+    }));
+    const stockReason = reasons.find((r) => /stok/i.test(r.value) && Number.isInteger(r.id));
+    if (!stockReason) {
+      throw new BadRequestException(
+        `n11 iptal sebebi seçilmeli. Mevcut sebepler: ${reasons.map((r) => `${r.id}=${r.value}`).join(', ') || 'yok'}`,
+      );
+    }
+    return stockReason.id;
+  }
+
+  /** n11 iade/iptal servisleri SOAP'tır; auth bilgisi istek gövdesinde gönderilir ve loglarda maskelenir. */
+  private async soapRequest(
+    accountId: string,
+    service: N11SoapService,
+    operation: string,
+    innerXml: string,
+  ): Promise<{ ok: boolean; status?: number; xml: string; errorMessage?: string }> {
+    const creds = await this.loadCredentials(accountId);
+    const correlationId = crypto.randomUUID();
+    const buildEnvelope = (key: string, secret: string) =>
+      '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:sch="http://www.n11.com/ws/schemas">' +
+      `<soapenv:Header/><soapenv:Body><sch:${operation}Request>` +
+      `<auth><appKey>${xmlEscape(key)}</appKey><appSecret>${xmlEscape(secret)}</appSecret></auth>` +
+      `${innerXml}</sch:${operation}Request></soapenv:Body></soapenv:Envelope>`;
+    const endpoint = `/ws/${service}/`;
+    const headers = { 'Content-Type': 'text/xml; charset=utf-8', SOAPAction: '""', Accept: 'text/xml' };
+    const startedAt = Date.now();
+    let httpStatus: number | undefined;
+
+    try {
+      const response = await fetch(`${this.baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers,
+        body: buildEnvelope(creds.appKey, creds.appSecret),
+        signal: AbortSignal.timeout(15_000),
+      });
+      httpStatus = response.status;
+      const xml = await response.text();
+      const resultBlock = xmlBlocks(xml, 'result')[0] ?? '';
+      const resultStatus = xmlValue(resultBlock, 'status');
+      const ok = response.ok && resultStatus === 'success';
+      const errorMessage = ok
+        ? undefined
+        : xmlValue(resultBlock, 'errorMessage') || xmlValue(xml, 'faultstring') || `HTTP ${httpStatus}`;
+
+      await this.safeLog({
+        accountId,
+        correlationId,
+        channel: MarketplaceChannel.N11,
+        method: 'POST',
+        endpoint: `${endpoint}${operation}`,
+        httpStatus,
+        requestHeaders: headers,
+        requestBody: buildEnvelope('***', '***'),
+        responseBody: { xml: xml.slice(0, 4000) },
+        latencyMs: Date.now() - startedAt,
+        errorCategory: ok ? undefined : httpStatus && httpStatus >= 500 ? 'UPSTREAM_5XX' : 'VALIDATION_4XX',
+      });
+      return { ok, status: httpStatus, xml, errorMessage };
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : 'n11 SOAP ağ hatası';
+      await this.safeLog({
+        accountId,
+        correlationId,
+        channel: MarketplaceChannel.N11,
+        method: 'POST',
+        endpoint: `${endpoint}${operation}`,
+        httpStatus,
+        requestHeaders: headers,
+        requestBody: buildEnvelope('***', '***'),
+        responseBody: { error: errorMessage },
+        latencyMs: Date.now() - startedAt,
+        errorCategory: 'NETWORK',
+      });
+      return { ok: false, status: httpStatus, xml: '', errorMessage };
+    }
   }
 
   async validateConnection(accountId: string): Promise<{ ok: boolean; message?: string }> {
@@ -517,7 +831,7 @@ export class N11Adapter
 
   private async requestJson<T>(
     accountId: string,
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'PUT',
     path: string,
     body?: unknown,
     syncJobId?: string,

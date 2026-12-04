@@ -71,6 +71,17 @@ export class UpdateMarketplaceAccountDto {
   @IsArray()
   @IsEnum(QcGrade, { each: true })
   defaultAllowedGrades?: QcGrade[];
+
+  /** Pazaryerinin bize gönderdiği webhook'lar için Basic Auth kullanıcı adı (Hepsiburada). */
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  webhookUsername?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  webhookPassword?: string;
 }
 
 export class ToggleKillSwitchDto {
@@ -251,12 +262,35 @@ export class ShipPackageDto {
   @IsOptional()
   @IsString()
   trackingNumber?: string;
+
+  /** Kendi kargo anlaşmasıyla gönderimde pazaryerine bildirilecek takip linki (ör. idefix). */
+  @IsOptional()
+  @IsString()
+  trackingUrl?: string;
 }
 
 export class CancelMarketplaceOrderDto {
   @IsOptional()
   @IsString()
   itemId?: string;
+
+  /** Pazaryerinin tedarik edememe / iptal sebep kodu (ör. Trendyol 500 = Stok tükendi). */
+  @IsOptional()
+  @IsString()
+  reasonCode?: string;
+
+  @IsOptional()
+  @IsString()
+  note?: string;
+}
+
+export class PushPackageStatusDto {
+  @IsIn(['PICKING', 'INVOICED'])
+  status!: 'PICKING' | 'INVOICED';
+
+  @IsOptional()
+  @IsString()
+  invoiceNumber?: string;
 }
 
 

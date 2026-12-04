@@ -1552,10 +1552,12 @@ model MarketplaceShipment {
   carrierCode     String?
   carrierName     String?
   trackingNumber  String?
+  trackingUrl     String? // Satıcının kendi kargo anlaşmasında pazaryerine bildirilen takip linki
   labelStorageKey String?
   labelFormat     String?
   notifiedAt      DateTime?
-  status          String             @default("CREATED")
+  notifyError     String? // Pazaryerine kargo bildirimi başarısızsa son hata mesajı
+  status          String             @default("CREATED") // CREATED | SHIPPED | NOTIFIED | NOTIFY_FAILED | IN_TRANSIT | DELIVERED | UNDELIVERED
   createdAt       DateTime           @default(now())
   updatedAt       DateTime           @updatedAt
   package         MarketplacePackage @relation(fields: [packageId], references: [id], onDelete: Cascade)

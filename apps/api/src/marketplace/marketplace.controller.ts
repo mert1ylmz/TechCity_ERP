@@ -21,6 +21,7 @@ import {
   ReceiveReturnedUnitDto,
   ReconcileDriftDto,
   RemotePreviewQueryDto,
+  PushPackageStatusDto,
   ShipPackageDto,
   SyncPriceDto,
   ToggleKillSwitchDto,
@@ -344,6 +345,24 @@ export class MarketplaceController {
     return this.orders.shipPackage(id, dto, ctx);
   }
 
+  /** Başarısız "kargoya verildi" bildirimini yeniden dener (MarketplaceShipment.status = NOTIFY_FAILED). */
+  @RequirePermissions('marketplace.fulfill')
+  @Post('packages/:id/notify-shipment')
+  retryShipmentNotification(@Param('id', ParseUUIDPipe) id: string, @AuditCtx() ctx: AuditContext) {
+    return this.orders.notifyPlatformShipment(id, new Date(), ctx);
+  }
+
+  /** Paket statüsünü (Picking / Invoiced) pazaryerine elle yeniden bildirir. */
+  @RequirePermissions('marketplace.fulfill')
+  @Post('orders/:id/push-status')
+  pushOrderPackageStatus(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: PushPackageStatusDto,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.orders.pushPackageStatus(id, dto.status, ctx, dto.invoiceNumber);
+  }
+
   @RequirePermissions('marketplace.manage')
   @Post('orders/:id/cancel')
   cancelOrder(
@@ -351,7 +370,11 @@ export class MarketplaceController {
     @Body() dto: CancelMarketplaceOrderDto,
     @AuditCtx() ctx: AuditContext,
   ) {
-    return this.orders.cancelOrder(id, ctx, dto.itemId);
+    return this.orders.cancelOrder(id, ctx, dto.itemId, {
+      notifyPlatform: true,
+      reasonCode: dto.reasonCode,
+      note: dto.note,
+    });
   }
 
   // ── İade ve Hak Talepleri (Faz 3) ──
@@ -472,6 +495,7 @@ export class MarketplaceController {
     @Query('view') view?: string,
     @Query('status') status?: string,
     @Query('search') search?: string,
+    @Query('grade') grade?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
   ) {
@@ -479,9 +503,20 @@ export class MarketplaceController {
       view,
       status,
       search,
+      grade,
       page: page ? Number(page) : undefined,
       limit: limit ? Number(limit) : undefined,
     });
+  }
+
+  @RequirePermissions('marketplace.read')
+  @Get('catalog/stock-units')
+  getCatalogStockUnits(
+    @Query('variantId') variantId?: string,
+    @Query('listingId') listingId?: string,
+    @Query('grade') grade?: string,
+  ) {
+    return this.listings.getCatalogStockUnits({ variantId, listingId, grade });
   }
 
   @RequirePermissions('marketplace.manage')

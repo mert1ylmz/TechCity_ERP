@@ -5,6 +5,7 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { CredentialCryptoService } from '../../core/credential-crypto.service';
 import {
   BatchSubmissionResult,
+  CancelLinesPayload,
   ExternalAttributeDef,
   ExternalBrand,
   ExternalCategoryNode,
@@ -19,8 +20,17 @@ import {
   NormalizedCatalogPayload,
   NormalizedOrder,
   NormalizedReturn,
+  NormalizedReturnItem,
+  PackageStatusPayload,
+  ProductStatusQuery,
   RemoteStoreProduct,
 } from '../../interfaces/marketplace.interfaces';
+
+/** Trendyol tedarik edememe sebepleri (updatePackage/unsupplied): 500 = Stok tükendi. */
+const TRENDYOL_DEFAULT_UNSUPPLIED_REASON = 500;
+/** Trendyol limit: aynı endpoint'e 10 saniyede en fazla 50 istek. */
+const TRENDYOL_REQUESTS_PER_WINDOW = 45;
+const TRENDYOL_WINDOW_MS = 10_000;
 import { MarketplaceLogService } from '../../logging/marketplace-log.service';
 import { MarketplaceOutboxService } from '../../queues/marketplace-outbox.service';
 
@@ -358,20 +368,89 @@ export class TrendyolAdapter
     const rawList = Array.isArray(res.data?.content) ? res.data.content : [];
     const returns: NormalizedReturn[] = rawList.map((entry) => {
       const c = (entry ?? {}) as Record<string, unknown>;
-      const items = Array.isArray(c.items) ? c.items : [];
-      const firstItem = (items[0] ?? {}) as Record<string, unknown>;
-      const claimItemStatus = (firstItem.claimItemStatus ?? {}) as Record<string, unknown>;
-      const customerReason = (firstItem.customerClaimItemReason ?? {}) as Record<string, unknown>;
+      // getClaims: items[] = { orderLine: {...}, claimItems: [{ id (claimLineItemId), claimItemStatus, customerClaimItemReason }] }
+      const groups = Array.isArray(c.items) ? c.items : [];
+      const items: NormalizedReturnItem[] = [];
+      let status: string | undefined;
+      let reason: string | undefined;
+      for (const g of groups) {
+        const group = (g ?? {}) as Record<string, unknown>;
+        const orderLine = (group.orderLine ?? {}) as Record<string, unknown>;
+        const claimItems = Array.isArray(group.claimItems) ? group.claimItems : [];
+        for (const ci of claimItems) {
+          const claimItem = (ci ?? {}) as Record<string, unknown>;
+          const itemStatus = (claimItem.claimItemStatus ?? {}) as Record<string, unknown>;
+          const customerReason = (claimItem.customerClaimItemReason ?? {}) as Record<string, unknown>;
+          status ??= typeof itemStatus.name === 'string' ? itemStatus.name : undefined;
+          reason ??= typeof customerReason.name === 'string' ? customerReason.name : undefined;
+          items.push({
+            externalClaimItemId: claimItem.id != null ? String(claimItem.id) : undefined,
+            externalLineId: orderLine.id != null ? String(orderLine.id) : undefined,
+            externalSku: typeof orderLine.merchantSku === 'string' ? orderLine.merchantSku : undefined,
+            barcode: typeof orderLine.barcode === 'string' ? orderLine.barcode : undefined,
+            productName: typeof orderLine.productName === 'string' ? orderLine.productName : undefined,
+            quantity: 1,
+          });
+        }
+      }
       return {
-        externalClaimId: String(c.id ?? ''),
+        externalClaimId: String(c.claimId ?? c.id ?? ''),
         externalOrderId: c.orderNumber != null ? String(c.orderNumber) : undefined,
-        status: String(claimItemStatus.name ?? c.claimStatus ?? 'CREATED'),
-        reason: typeof customerReason.name === 'string' ? customerReason.name : undefined,
+        status: status ?? String(c.claimStatus ?? 'Created'),
+        reason,
+        items,
         raw: c,
       };
     });
 
     return { returns };
+  }
+
+  /** updatePackage: önce Picking, sonra (fatura numarası ile) Invoiced beslenir. Diğer statüleri Trendyol yönetir. */
+  async updatePackageStatus(accountId: string, payload: PackageStatusPayload): Promise<void> {
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+    if (payload.status === 'INVOICED' && !payload.invoiceNumber?.trim()) {
+      throw new BadRequestException('Trendyol Invoiced statüsü için fatura numarası zorunludur.');
+    }
+    const res = await this.requestJson(
+      accountId,
+      'PUT',
+      `/integration/order/sellers/${sid}/shipment-packages/${encodeURIComponent(payload.externalPackageId)}`,
+      {
+        lines: payload.lines.map((l) => ({ lineId: Number(l.externalLineId), quantity: l.quantity })),
+        params: payload.status === 'INVOICED' ? { invoiceNumber: payload.invoiceNumber?.trim() } : {},
+        status: payload.status === 'PICKING' ? 'Picking' : 'Invoiced',
+      },
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || `Trendyol paket statüsü (${payload.status}) bildirilemedi.`);
+    }
+  }
+
+  /** Tedarik edememe bildirimi: paket bozulur, aynı orderNumber altında yeni paket oluşur. */
+  async cancelOrderLines(accountId: string, payload: CancelLinesPayload): Promise<void> {
+    if (!payload.externalPackageId) {
+      throw new BadRequestException('Trendyol iptali için paket (shipmentPackageId) bilgisi zorunludur.');
+    }
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+    const reasonId = payload.reasonCode ? Number(payload.reasonCode) : TRENDYOL_DEFAULT_UNSUPPLIED_REASON;
+    if (!Number.isInteger(reasonId)) {
+      throw new BadRequestException('Trendyol tedarik edememe sebebi sayısal olmalıdır (500–506).');
+    }
+    const res = await this.requestJson(
+      accountId,
+      'PUT',
+      `/integration/order/sellers/${sid}/shipment-packages/${encodeURIComponent(payload.externalPackageId)}/items/unsupplied`,
+      {
+        lines: payload.lines.map((l) => ({ lineId: Number(l.externalLineId), quantity: l.quantity })),
+        reasonId,
+      },
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Trendyol tedarik edememe bildirimi gönderilemedi.');
+    }
   }
 
   async approveReturn(accountId: string, externalClaimId: string, itemIds: string[]): Promise<void> {
@@ -598,14 +677,23 @@ export class TrendyolAdapter
 
   async getProductStatus(
     accountId: string,
-    externalBarcodes: string[],
+    items: ProductStatusQuery[],
   ): Promise<ExternalProductStatus[]> {
     const creds = await this.loadCredentials(accountId);
     const sid = encodeURIComponent(creds.supplierId);
-    const unique = Array.from(new Set(externalBarcodes.map((b) => b.trim()).filter(Boolean))).slice(0, 40);
+    const unique = Array.from(new Set(items.map((i) => i.barcode.trim()).filter(Boolean)));
     const results: ExternalProductStatus[] = [];
+    let windowStart = Date.now();
+    let windowCount = 0;
 
     for (const barcode of unique) {
+      if (windowCount >= TRENDYOL_REQUESTS_PER_WINDOW) {
+        const waitMs = TRENDYOL_WINDOW_MS - (Date.now() - windowStart);
+        if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+        windowStart = Date.now();
+        windowCount = 0;
+      }
+      windowCount += 1;
       const res = await this.requestJson<Record<string, unknown>>(
         accountId,
         'GET',

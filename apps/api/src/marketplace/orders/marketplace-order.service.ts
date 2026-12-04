@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException, Optional } from '@n
 import { marketplaceSellableGrades } from '../core/grade-policy';
 import {
   LocationType,
+  MarketplaceAccount,
   MarketplaceOrderStatus,
   MarketplacePackageStatus,
   MovementType,
@@ -13,7 +14,18 @@ import { AuditContext, AuditService } from '../../audit/audit.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterRegistryService } from '../core/adapter-registry.service';
 import { MarketplaceEventsService } from '../events/marketplace-events.service';
+import { NormalizedOrder } from '../interfaces/marketplace.interfaces';
 import { MarketplaceStockService } from '../sync/marketplace-stock.service';
+
+const ORDER_SYNC_PAGE_SIZE = 50;
+const ORDER_SYNC_MAX_PAGES = 20;
+
+/** Platform paket kimliği gelmediğinde oluşturulan yer tutucu; platforma gönderilmez. */
+const placeholderPackageId = (externalOrderId: string) => `${externalOrderId}-PKG-1`;
+const isPlaceholderPackageId = (packageId: string, externalOrderId: string) =>
+  packageId === placeholderPackageId(externalOrderId);
+
+const errorMessage = (err: unknown, fallback: string) => (err instanceof Error ? err.message : fallback);
 
 @Injectable()
 export class MarketplaceOrderService {
@@ -71,109 +83,187 @@ export class MarketplaceOrderService {
       throw new BadRequestException(`${account.channel} adapter'ı sipariş çekmeyi desteklemiyor.`);
     }
 
-    const remote = await adapter.fetchOrders(account.id, { page: 0, size: 50 });
+    let fetched = 0;
     let createdCount = 0;
     let allocatedCount = 0;
+    let previousFirstId: string | undefined;
 
-    for (const o of remote.orders) {
-      if (!o.externalOrderId) continue;
+    for (let page = 0; page < ORDER_SYNC_MAX_PAGES; page += 1) {
+      const remote = await adapter.fetchOrders(account.id, { page, size: ORDER_SYNC_PAGE_SIZE });
+      // Sayfa parametresini yok sayan bir adapter aynı sayfayı tekrar döndürürse döngü durur.
+      const firstId = remote.orders[0]?.externalOrderId;
+      if (page > 0 && firstId && firstId === previousFirstId) break;
+      previousFirstId = firstId;
 
-      const existing = await this.prisma.marketplaceOrder.findUnique({
-        where: { accountId_externalOrderId: { accountId: account.id, externalOrderId: o.externalOrderId } },
-      });
-      if (existing) {
-        continue;
+      fetched += remote.orders.length;
+      for (const o of remote.orders) {
+        const res = await this.ingestRemoteOrder(account, o, auditCtx);
+        if (res.created) createdCount += 1;
+        if (res.allocated) allocatedCount += 1;
       }
-
-      const order = await this.prisma.marketplaceOrder.create({
-        data: {
-          accountId: account.id,
-          externalOrderId: o.externalOrderId,
-          externalOrderNumber: o.externalOrderNumber ?? o.externalOrderId,
-          status: MarketplaceOrderStatus.NEW,
-          totalAmount: o.totalAmount ?? null,
-          orderedAt: o.orderedAt ?? new Date(),
-          cargoDeadlineAt: o.cargoDeadlineAt ?? null,
-          rawPayloadJson: (o.raw as Prisma.InputJsonValue) ?? Prisma.JsonNull,
-        },
-      });
-      createdCount += 1;
-
-      const pkg = await this.prisma.marketplacePackage.create({
-        data: {
-          orderId: order.id,
-          externalPackageId: o.externalPackageId || `${o.externalOrderId}-PKG-1`,
-          status: MarketplacePackageStatus.CREATED,
-          cargoDeadlineAt: o.cargoDeadlineAt ?? null,
-        },
-      });
-
-      for (const line of o.items) {
-        const codes = [line.stockCode, line.barcode].filter((c): c is string => Boolean(c?.trim()));
-        const listing =
-          codes.length > 0
-            ? await this.prisma.marketplaceListing.findFirst({
-                where: {
-                  accountId: account.id,
-                  OR: [{ externalSku: { in: codes } }, { externalBarcode: { in: codes } }],
-                },
-              })
-            : null;
-
-        let variantId = listing?.variantId ?? null;
-        if (!variantId && codes.length > 0) {
-          const foundVar = await this.prisma.variant.findFirst({
-            where: {
-              OR: [
-                { sku: { in: codes } },
-                { barcodes: { some: { code: { in: codes } } } },
-              ],
-            },
-            select: { id: true },
-          });
-          variantId = foundVar?.id ?? null;
-        }
-
-        await this.prisma.marketplaceOrderItem.create({
-          data: {
-            orderId: order.id,
-            packageId: pkg.id,
-            listingId: listing?.id ?? null,
-            variantId,
-            externalLineId: line.externalLineId ?? null,
-            externalSku: line.stockCode ?? null,
-            externalBarcode: line.barcode ?? null,
-            productName: line.productName ?? null,
-            quantity: Math.max(1, line.quantity),
-            unitPrice: line.unitPrice ?? null,
-          },
-        });
-      }
-
-      const allocRes = await this.allocateUnitsForOrder(order.id, auditCtx);
-      if (allocRes.status === MarketplaceOrderStatus.RESERVED) {
-        allocatedCount += 1;
-      }
-
-      const firstItem = o.items[0];
-      this.events?.emit({
-        type: 'ORDER_CREATED',
-        channel: account.channel,
-        accountId: account.id,
-        storeName: account.storeName,
-        orderId: order.id,
-        title: `Yeni Sipariş (${account.channel})`,
-        message: `${order.externalOrderNumber || order.externalOrderId} · ${firstItem?.productName || firstItem?.stockCode || 'Ürün'} (${o.items.reduce((s, x) => s + Math.max(1, x.quantity), 0)} adet satıldı)`,
-      });
+      if (remote.orders.length < ORDER_SYNC_PAGE_SIZE) break;
     }
 
     await this.audit.log(auditCtx, 'MARKETPLACE_ORDERS_SYNC', 'MarketplaceAccount', account.id, undefined, {
-      fetched: remote.orders.length,
+      fetched,
       createdCount,
       allocatedCount,
     });
 
-    return { fetched: remote.orders.length, createdCount, allocatedCount };
+    return { fetched, createdCount, allocatedCount };
+  }
+
+  /** Polling veya webhook ile gelen tek bir siparişi idempotent olarak içe aktarır ve stok tahsis eder. */
+  async ingestRemoteOrder(account: MarketplaceAccount, o: NormalizedOrder, auditCtx: AuditContext) {
+    if (!o.externalOrderId) {
+      return { created: false, allocated: false, orderId: null as string | null };
+    }
+
+    const existing = await this.prisma.marketplaceOrder.findUnique({
+      where: { accountId_externalOrderId: { accountId: account.id, externalOrderId: o.externalOrderId } },
+    });
+    if (existing) {
+      return { created: false, allocated: false, orderId: existing.id };
+    }
+
+    const order = await this.prisma.marketplaceOrder.create({
+      data: {
+        accountId: account.id,
+        externalOrderId: o.externalOrderId,
+        externalOrderNumber: o.externalOrderNumber ?? o.externalOrderId,
+        status: MarketplaceOrderStatus.NEW,
+        totalAmount: o.totalAmount ?? null,
+        orderedAt: o.orderedAt ?? new Date(),
+        cargoDeadlineAt: o.cargoDeadlineAt ?? null,
+        rawPayloadJson: (o.raw as Prisma.InputJsonValue) ?? Prisma.JsonNull,
+      },
+    });
+    const pkg = await this.prisma.marketplacePackage.create({
+      data: {
+        orderId: order.id,
+        externalPackageId: o.externalPackageId || placeholderPackageId(o.externalOrderId),
+        status: MarketplacePackageStatus.CREATED,
+        cargoDeadlineAt: o.cargoDeadlineAt ?? null,
+      },
+    });
+
+    for (const line of o.items) {
+      const codes = [line.stockCode, line.barcode].filter((c): c is string => Boolean(c?.trim()));
+      const listing =
+        codes.length > 0
+          ? await this.prisma.marketplaceListing.findFirst({
+              where: {
+                accountId: account.id,
+                OR: [{ externalSku: { in: codes } }, { externalBarcode: { in: codes } }],
+              },
+            })
+          : null;
+
+      let variantId = listing?.variantId ?? null;
+      if (!variantId && codes.length > 0) {
+        const foundVar = await this.prisma.variant.findFirst({
+          where: {
+            OR: [
+              { sku: { in: codes } },
+              { barcodes: { some: { code: { in: codes } } } },
+            ],
+          },
+          select: { id: true },
+        });
+        variantId = foundVar?.id ?? null;
+      }
+
+      await this.prisma.marketplaceOrderItem.create({
+        data: {
+          orderId: order.id,
+          packageId: pkg.id,
+          listingId: listing?.id ?? null,
+          variantId,
+          externalLineId: line.externalLineId ?? null,
+          externalSku: line.stockCode ?? null,
+          externalBarcode: line.barcode ?? null,
+          productName: line.productName ?? null,
+          quantity: Math.max(1, line.quantity),
+          unitPrice: line.unitPrice ?? null,
+        },
+      });
+    }
+
+    const allocRes = await this.allocateUnitsForOrder(order.id, auditCtx);
+
+    const firstItem = o.items[0];
+    this.events?.emit({
+      type: 'ORDER_CREATED',
+      channel: account.channel,
+      accountId: account.id,
+      storeName: account.storeName,
+      orderId: order.id,
+      title: `Yeni Sipariş (${account.channel})`,
+      message: `${order.externalOrderNumber || order.externalOrderId} · ${firstItem?.productName || firstItem?.stockCode || 'Ürün'} (${o.items.reduce((s, x) => s + Math.max(1, x.quantity), 0)} adet satıldı)`,
+    });
+
+    return {
+      created: true,
+      allocated: allocRes.status === MarketplaceOrderStatus.RESERVED,
+      orderId: order.id as string | null,
+    };
+  }
+
+  /**
+   * Paket statüsünü pazaryerine bildirir (Trendyol updatePackage, idefix update-shipment-status, n11 onay).
+   * Depo akışını durdurmaz: hata olursa sonuç ve denetim kaydı ile döner.
+   */
+  async pushPackageStatus(
+    orderId: string,
+    status: 'PICKING' | 'INVOICED',
+    auditCtx: AuditContext,
+    invoiceNumber?: string,
+  ): Promise<{ pushed: boolean; message?: string }> {
+    const order = await this.prisma.marketplaceOrder.findUnique({
+      where: { id: orderId },
+      include: { account: true, packages: { include: { items: true } } },
+    });
+    if (!order) {
+      throw new NotFoundException(`Sipariş bulunamadı: ${orderId}`);
+    }
+    const adapter = this.registry.getAdapter(order.account.channel);
+    if (!adapter.updatePackageStatus) {
+      return { pushed: false, message: `${order.account.channel} için paket statüsü bildirimi gerekmiyor/desteklenmiyor.` };
+    }
+
+    const errors: string[] = [];
+    let pushedCount = 0;
+    for (const pkg of order.packages) {
+      if (pkg.status === MarketplacePackageStatus.CANCELLED || isPlaceholderPackageId(pkg.externalPackageId, order.externalOrderId)) continue;
+      const lines = pkg.items
+        .filter((i) => i.externalLineId && i.quantity - i.cancelledQty > 0)
+        .map((i) => ({ externalLineId: i.externalLineId as string, quantity: i.quantity - i.cancelledQty }));
+      if (lines.length === 0) continue;
+      try {
+        await adapter.updatePackageStatus(order.accountId, {
+          externalPackageId: pkg.externalPackageId,
+          status,
+          lines,
+          invoiceNumber,
+        });
+        pushedCount += 1;
+      } catch (err) {
+        errors.push(`${pkg.externalPackageId}: ${errorMessage(err, 'bildirim hatası')}`);
+      }
+    }
+
+    await this.audit.log(auditCtx, 'MARKETPLACE_PACKAGE_STATUS_PUSH', 'MarketplaceOrder', order.id, undefined, {
+      status,
+      pushedCount,
+      errors,
+    });
+
+    if (errors.length > 0) {
+      return { pushed: false, message: errors.join(' | ') };
+    }
+    return pushedCount > 0
+      ? { pushed: true }
+      : { pushed: false, message: 'Bildirilecek platform paketi/kalemi bulunamadı.' };
   }
 
   /**
@@ -446,7 +536,8 @@ export class MarketplaceOrderService {
             data: { status: MarketplaceOrderStatus.PICKING },
           }),
         ]);
-        return { mode: 'DIRECT_PICK', erpSerial: cleanSerial, unitId: scannedUnit.id };
+        const platformSync = await this.pushPickingOnFirstPick(order.id, order.status, auditCtx);
+        return { mode: 'DIRECT_PICK', erpSerial: cleanSerial, unitId: scannedUnit.id, platformSync };
       }
     }
 
@@ -526,12 +617,28 @@ export class MarketplaceOrderService {
       );
     });
 
+    const platformSync = await this.pushPickingOnFirstPick(order.id, order.status, auditCtx);
     return {
       mode: 'PICKER_SWAP',
       swappedFromSerial: allocToSwap.unit.erpSerial,
       erpSerial: cleanSerial,
       unitId: scannedUnit.id,
+      platformSync,
     };
+  }
+
+  /** İlk okutmada (sipariş PICKING'e geçerken) pazaryerine "toplanmaya başlandı" bildirilir. */
+  private async pushPickingOnFirstPick(
+    orderId: string,
+    previousStatus: MarketplaceOrderStatus,
+    auditCtx: AuditContext,
+  ): Promise<{ pushed: boolean; message?: string } | undefined> {
+    if (previousStatus === MarketplaceOrderStatus.PICKING) return undefined;
+    try {
+      return await this.pushPackageStatus(orderId, 'PICKING', auditCtx);
+    } catch (err) {
+      return { pushed: false, message: errorMessage(err, 'Picking bildirimi yapılamadı') };
+    }
   }
 
   /**
@@ -604,12 +711,14 @@ export class MarketplaceOrderService {
 
   async shipPackage(
     packageId: string,
-    dto: { carrierCode?: string; trackingNumber?: string },
+    dto: { carrierCode?: string; trackingNumber?: string; trackingUrl?: string },
     auditCtx: AuditContext,
+    options?: { notifyPlatform?: boolean },
   ) {
     const pkg = await this.prisma.marketplacePackage.findUnique({
       where: { id: packageId },
       include: {
+        order: { include: { account: true } },
         items: {
           include: {
             allocations: {
@@ -666,6 +775,7 @@ export class MarketplaceOrderService {
         update: {
           carrierCode: dto.carrierCode?.trim() || pkg.carrierCode,
           trackingNumber: dto.trackingNumber?.trim() || pkg.trackingNumber,
+          trackingUrl: dto.trackingUrl?.trim() || undefined,
           status: 'SHIPPED',
         },
         create: {
@@ -673,6 +783,7 @@ export class MarketplaceOrderService {
           orderId: pkg.orderId,
           carrierCode: dto.carrierCode?.trim() || pkg.carrierCode,
           trackingNumber: dto.trackingNumber?.trim() || pkg.trackingNumber,
+          trackingUrl: dto.trackingUrl?.trim() || null,
           status: 'SHIPPED',
         },
       });
@@ -682,14 +793,226 @@ export class MarketplaceOrderService {
       });
     });
 
-    await this.audit.log(auditCtx, 'MARKETPLACE_PACKAGE_SHIPPED', 'MarketplacePackage', pkg.id, undefined, dto);
-    return { packageId: pkg.id, status: MarketplacePackageStatus.SHIPPED };
+    // Yerel sevkiyat kaydı tamamlandıktan sonra pazaryerine "kargoya verildi" bildirilir.
+    // Bildirim hatası sevkiyatı geri almaz; MarketplaceShipment.status üzerinden izlenir ve yeniden denenebilir.
+    const platform =
+      (options?.notifyPlatform ?? true)
+        ? await this.notifyPlatformShipment(pkg.id, now, auditCtx)
+        : { notified: false, message: 'Kargo bilgisi pazaryerinden geldi; geri bildirim yapılmadı.' };
+
+    await this.audit.log(auditCtx, 'MARKETPLACE_PACKAGE_SHIPPED', 'MarketplacePackage', pkg.id, undefined, {
+      ...dto,
+      platformNotified: platform.notified,
+      platformMessage: platform.message,
+    });
+    return {
+      packageId: pkg.id,
+      status: MarketplacePackageStatus.SHIPPED,
+      platformNotified: platform.notified,
+      platformMessage: platform.message,
+    };
+  }
+
+  /**
+   * Pazaryerinin oluşturduğu paketi (ör. Hepsiburada Create Packages) yerel kalemlere bağlar.
+   * Bir HB paketi birden fazla siparişin kalemini içerebilir; her sipariş için ayrı yerel paket tutulur.
+   */
+  async linkMarketplacePackage(
+    accountId: string,
+    input: { externalPackageId: string; externalLineIds: string[]; carrierCode?: string; trackingNumber?: string },
+  ): Promise<number> {
+    const items = await this.prisma.marketplaceOrderItem.findMany({
+      where: { externalLineId: { in: input.externalLineIds }, order: { accountId } },
+      select: { id: true, orderId: true, packageId: true },
+    });
+    const byOrder = new Map<string, typeof items>();
+    for (const item of items) {
+      byOrder.set(item.orderId, [...(byOrder.get(item.orderId) ?? []), item]);
+    }
+
+    for (const [orderId, orderItems] of byOrder) {
+      const existing = await this.prisma.marketplacePackage.findFirst({
+        where: { orderId, externalPackageId: input.externalPackageId },
+      });
+      const sourcePackageIds = Array.from(
+        new Set(orderItems.map((i) => i.packageId).filter((id): id is string => Boolean(id))),
+      );
+      const data = {
+        externalPackageId: input.externalPackageId,
+        carrierCode: input.carrierCode ?? undefined,
+        trackingNumber: input.trackingNumber ?? undefined,
+      };
+      let targetId: string;
+      if (existing) {
+        await this.prisma.marketplacePackage.update({ where: { id: existing.id }, data });
+        targetId = existing.id;
+      } else if (sourcePackageIds.length === 1) {
+        await this.prisma.marketplacePackage.update({ where: { id: sourcePackageIds[0] }, data });
+        targetId = sourcePackageIds[0];
+      } else {
+        const created = await this.prisma.marketplacePackage.create({
+          data: { orderId, ...data, status: MarketplacePackageStatus.CREATED },
+        });
+        targetId = created.id;
+      }
+      await this.prisma.marketplaceOrderItem.updateMany({
+        where: { id: { in: orderItems.map((i) => i.id) } },
+        data: { packageId: targetId },
+      });
+    }
+    return items.length;
+  }
+
+  /** Pazaryerinden gelen paket olayı (kargoda / teslim edildi / teslim edilemedi / paket bozuldu). */
+  async applyPackageEvent(
+    accountId: string,
+    externalPackageId: string,
+    event: 'IN_TRANSIT' | 'DELIVERED' | 'UNDELIVERED' | 'UNPACKED',
+    data: { trackingNumber?: string; trackingUrl?: string; note?: string },
+  ): Promise<number> {
+    const packages = await this.prisma.marketplacePackage.findMany({
+      where: { externalPackageId, order: { accountId } },
+      include: { order: { include: { account: true } } },
+    });
+    const systemCtx: AuditContext = { userId: undefined };
+
+    for (const pkg of packages) {
+      if (event === 'IN_TRANSIT') {
+        if (pkg.status === MarketplacePackageStatus.PACKED) {
+          await this.shipPackage(pkg.id, data, systemCtx, { notifyPlatform: false });
+        }
+        await this.prisma.marketplacePackage.update({
+          where: { id: pkg.id },
+          data: { trackingNumber: data.trackingNumber ?? undefined },
+        });
+        await this.prisma.marketplaceShipment.upsert({
+          where: { packageId: pkg.id },
+          update: {
+            trackingNumber: data.trackingNumber ?? undefined,
+            trackingUrl: data.trackingUrl ?? undefined,
+            status: 'IN_TRANSIT',
+          },
+          create: {
+            packageId: pkg.id,
+            orderId: pkg.orderId,
+            carrierCode: pkg.carrierCode,
+            trackingNumber: data.trackingNumber ?? pkg.trackingNumber,
+            trackingUrl: data.trackingUrl ?? null,
+            status: 'IN_TRANSIT',
+          },
+        });
+      } else if (event === 'DELIVERED') {
+        await this.prisma.$transaction(async (tx) => {
+          await tx.marketplacePackage.update({
+            where: { id: pkg.id },
+            data: { status: MarketplacePackageStatus.DELIVERED },
+          });
+          await tx.marketplaceShipment.updateMany({ where: { packageId: pkg.id }, data: { status: 'DELIVERED' } });
+          const openPackages = await tx.marketplacePackage.count({
+            where: {
+              orderId: pkg.orderId,
+              status: { notIn: [MarketplacePackageStatus.DELIVERED, MarketplacePackageStatus.CANCELLED] },
+            },
+          });
+          if (openPackages === 0) {
+            await tx.marketplaceOrder.update({
+              where: { id: pkg.orderId },
+              data: { status: MarketplaceOrderStatus.DELIVERED },
+            });
+          }
+        });
+      } else if (event === 'UNDELIVERED') {
+        await this.prisma.marketplaceShipment.updateMany({
+          where: { packageId: pkg.id },
+          data: { status: 'UNDELIVERED', notifyError: data.note ?? null },
+        });
+      }
+
+      await this.audit.log(systemCtx, 'MARKETPLACE_PACKAGE_EVENT', 'MarketplacePackage', pkg.id, undefined, {
+        event,
+        ...data,
+      });
+      const label: Record<typeof event, string> = {
+        IN_TRANSIT: 'Kargoya verildi',
+        DELIVERED: 'Teslim edildi',
+        UNDELIVERED: 'Teslim edilemedi',
+        UNPACKED: 'Paket pazaryerinde bozuldu',
+      };
+      this.events?.emit({
+        type: 'SHIPMENT_UPDATED',
+        channel: pkg.order.account.channel,
+        accountId,
+        storeName: pkg.order.account.storeName,
+        orderId: pkg.orderId,
+        title: `${label[event]} (${pkg.order.account.channel})`,
+        message: `${pkg.order.externalOrderNumber || pkg.order.externalOrderId} · Paket ${externalPackageId}${data.note ? ` · ${data.note}` : ''}`,
+      });
+    }
+    return packages.length;
+  }
+
+  /** Kargoya verildi bildirimini (yeniden) gönderir; sonucu MarketplaceShipment kaydına yazar. */
+  async notifyPlatformShipment(
+    packageId: string,
+    shippedAt: Date,
+    _auditCtx: AuditContext,
+  ): Promise<{ notified: boolean; message?: string }> {
+    const pkg = await this.prisma.marketplacePackage.findUnique({
+      where: { id: packageId },
+      include: { order: { include: { account: true } }, shipment: true },
+    });
+    if (!pkg) {
+      throw new NotFoundException(`Paket bulunamadı: ${packageId}`);
+    }
+    const adapter = this.registry.getAdapter(pkg.order.account.channel);
+    if (!adapter.notifyShipment || isPlaceholderPackageId(pkg.externalPackageId, pkg.order.externalOrderId)) {
+      return {
+        notified: false,
+        message: adapter.notifyShipment
+          ? 'Platform paket numarası henüz yok; kargo bildirimi yapılamadı.'
+          : `${pkg.order.account.channel} kargo takibini kendi kargo koduyla yürütür; ayrıca bildirim gerekmez.`,
+      };
+    }
+
+    try {
+      const result = await adapter.notifyShipment(pkg.order.accountId, {
+        externalPackageId: pkg.externalPackageId,
+        shippedAt,
+        carrierCode: pkg.carrierCode ?? undefined,
+        trackingNumber: pkg.trackingNumber ?? undefined,
+        trackingUrl: pkg.shipment?.trackingUrl ?? undefined,
+      });
+      if (result.notified) {
+        await this.prisma.marketplaceShipment.updateMany({
+          where: { packageId: pkg.id },
+          data: { status: 'NOTIFIED', notifiedAt: new Date(), notifyError: null },
+        });
+      }
+      return result;
+    } catch (err) {
+      const message = errorMessage(err, 'Kargo bildirimi gönderilemedi');
+      await this.prisma.marketplaceShipment.updateMany({
+        where: { packageId: pkg.id },
+        data: { status: 'NOTIFY_FAILED', notifyError: message },
+      });
+      return { notified: false, message };
+    }
   }
 
   /**
    * İptal / Kısmi İptal: Zombi rezervasyonları çözer ve stoğu tekrar satışa/kanallara açar.
    */
-  async cancelOrder(orderId: string, auditCtx: AuditContext, itemId?: string) {
+  async cancelOrder(
+    orderId: string,
+    auditCtx: AuditContext,
+    itemId?: string,
+    options?: {
+      /** false: iptal pazaryerinden geldi (webhook/sync), tekrar bildirilmez. */
+      notifyPlatform?: boolean;
+      reasonCode?: string;
+      note?: string;
+    },
+  ) {
     const order = await this.prisma.marketplaceOrder.findUnique({
       where: { id: orderId },
       include: {
@@ -697,6 +1020,7 @@ export class MarketplaceOrderService {
         items: {
           include: {
             listing: true,
+            package: { select: { externalPackageId: true } },
             allocations: { where: { releasedAt: null } },
           },
         },
@@ -709,6 +1033,45 @@ export class MarketplaceOrderService {
     const targetItems = itemId ? order.items.filter((i) => i.id === itemId) : order.items;
     if (targetItems.length === 0) {
       throw new NotFoundException('İptal edilecek sipariş kalemi bulunamadı.');
+    }
+
+    // Satıcı kaynaklı iptal önce pazaryerine iletilir; platform reddederse yerel iptal yapılmaz.
+    let platformNotified = false;
+    let platformMessage: string | undefined;
+    if (options?.notifyPlatform ?? true) {
+      const adapter = this.registry.getAdapter(order.account.channel);
+      const openItems = targetItems.filter((i) => i.quantity - i.cancelledQty > 0);
+      if (!adapter.cancelOrderLines) {
+        platformMessage = `${order.account.channel} için API üzerinden iptal bildirimi yok; iptali pazaryeri panelinden de yapın.`;
+      } else if (openItems.length > 0) {
+        const missingLineId = openItems.find((i) => !i.externalLineId);
+        if (missingLineId) {
+          throw new BadRequestException(
+            `Kalemin pazaryeri kalem kimliği yok (${missingLineId.productName || missingLineId.id}); iptal pazaryerine iletilemez.`,
+          );
+        }
+        const byPackage = new Map<string, typeof openItems>();
+        for (const item of openItems) {
+          const key = item.package?.externalPackageId ?? '';
+          byPackage.set(key, [...(byPackage.get(key) ?? []), item]);
+        }
+        for (const [externalPackageId, items] of byPackage) {
+          await adapter.cancelOrderLines(order.accountId, {
+            externalOrderId: order.externalOrderId,
+            externalPackageId:
+              externalPackageId && !isPlaceholderPackageId(externalPackageId, order.externalOrderId)
+                ? externalPackageId
+                : undefined,
+            lines: items.map((i) => ({
+              externalLineId: i.externalLineId as string,
+              quantity: i.quantity - i.cancelledQty,
+            })),
+            reasonCode: options?.reasonCode,
+            note: options?.note,
+          });
+        }
+        platformNotified = true;
+      }
     }
 
     const now = new Date();
@@ -762,6 +1125,9 @@ export class MarketplaceOrderService {
 
     await this.audit.log(auditCtx, 'MARKETPLACE_ORDER_CANCEL', 'MarketplaceOrder', order.id, undefined, {
       itemId: itemId ?? 'ALL',
+      source: options?.notifyPlatform === false ? 'MARKETPLACE' : 'ERP',
+      platformNotified,
+      platformMessage,
     });
 
     this.events?.emit({
@@ -774,6 +1140,6 @@ export class MarketplaceOrderService {
       message: `${order.externalOrderNumber || order.externalOrderId} siparişinde ${targetItems.length} kalem iptal edildi ve stok geri güncellendi.`,
     });
 
-    return { orderId: order.id, cancelledItemCount: targetItems.length };
+    return { orderId: order.id, cancelledItemCount: targetItems.length, platformNotified, platformMessage };
   }
 }

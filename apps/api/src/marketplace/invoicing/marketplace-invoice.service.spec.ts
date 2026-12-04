@@ -3,6 +3,7 @@ import { MarketplaceChannel, MarketplaceInvoiceStatus } from '@prisma/client';
 import { AuditService } from '../../audit/audit.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterRegistryService } from '../core/adapter-registry.service';
+import { MarketplaceOrderService } from '../orders/marketplace-order.service';
 import { MarketplaceInvoiceService } from './marketplace-invoice.service';
 
 describe('MarketplaceInvoiceService', () => {
@@ -11,6 +12,7 @@ describe('MarketplaceInvoiceService', () => {
     marketplaceInvoice: { create: jest.Mock; findUnique: jest.Mock; update: jest.Mock };
   };
   let registry: { getAdapter: jest.Mock };
+  let orderSvc: { pushPackageStatus: jest.Mock };
   let service: MarketplaceInvoiceService;
 
   beforeEach(() => {
@@ -23,10 +25,12 @@ describe('MarketplaceInvoiceService', () => {
       },
     };
     registry = { getAdapter: jest.fn() };
+    orderSvc = { pushPackageStatus: jest.fn().mockResolvedValue({ pushed: true }) };
     service = new MarketplaceInvoiceService(
       prisma as unknown as PrismaService,
       registry as unknown as AdapterRegistryService,
       { log: jest.fn() } as unknown as AuditService,
+      orderSvc as unknown as MarketplaceOrderService,
     );
   });
 
@@ -61,6 +65,32 @@ describe('MarketplaceInvoiceService', () => {
       }),
     );
     expect(res.status).toBe(MarketplaceInvoiceStatus.SENT);
+    expect(orderSvc.pushPackageStatus).toHaveBeenCalledWith(undefined, 'INVOICED', { userId: 'usr-1' }, 'EA202600001');
+    expect(res.packageStatus).toEqual({ pushed: true });
+  });
+
+  it('keeps invoice SENT when the Invoiced package status push fails', async () => {
+    registry.getAdapter.mockReturnValue({ sendInvoiceLink: jest.fn().mockResolvedValue(undefined) });
+    orderSvc.pushPackageStatus.mockRejectedValue(new Error('Sipariş bulunamadı'));
+    prisma.marketplaceInvoice.findUnique.mockResolvedValue({
+      id: 'inv-3',
+      orderId: 'ord-3',
+      packageId: null,
+      invoiceNumber: 'EA202600003',
+      publicUrl: 'https://cdn.techcity.local/invoices/ea202600003.pdf',
+      createdAt: new Date(),
+      order: {
+        accountId: 'acc-1',
+        externalOrderId: 'ORD-103',
+        account: { channel: MarketplaceChannel.TRENDYOL },
+        packages: [{ id: 'pkg-3', externalPackageId: 'PKG-903' }],
+      },
+    });
+    prisma.marketplaceInvoice.update.mockResolvedValue({ id: 'inv-3', status: MarketplaceInvoiceStatus.SENT });
+
+    const res = await service.sendInvoiceToMarketplace('inv-3', {});
+    expect(res.status).toBe(MarketplaceInvoiceStatus.SENT);
+    expect(res.packageStatus).toEqual({ pushed: false, message: 'Sipariş bulunamadı' });
   });
 
   it('records FAILED status when adapter sendInvoiceLink throws', async () => {

@@ -57,12 +57,54 @@ export interface NormalizedWebhookEvent {
   payload: unknown;
 }
 
+export interface NormalizedReturnItem {
+  /** Platformun iade kalemi kimliği (onay/ret çağrılarında kullanılır). */
+  externalClaimItemId?: string;
+  externalLineId?: string;
+  externalSku?: string;
+  barcode?: string;
+  productName?: string;
+  quantity: number;
+}
+
 export interface NormalizedReturn {
   externalClaimId: string;
   externalOrderId?: string;
   status: string;
   reason?: string;
+  items?: NormalizedReturnItem[];
   raw?: unknown;
+}
+
+/** Paket statüsü bildirimi (Trendyol updatePackage, idefix update-shipment-status, n11 sipariş onayı). */
+export interface PackageStatusPayload {
+  externalPackageId: string;
+  status: 'PICKING' | 'INVOICED';
+  lines: Array<{ externalLineId: string; quantity: number }>;
+  invoiceNumber?: string;
+}
+
+/** Kargoya verildi bildirimi (Hepsiburada intransit, idefix kendi kargo anlaşmasıyla takip kodu). */
+export interface ShipmentNotificationPayload {
+  externalPackageId: string;
+  shippedAt: Date;
+  carrierCode?: string;
+  trackingNumber?: string;
+  trackingUrl?: string;
+}
+
+/** Satıcı kaynaklı (tedarik edememe) kalem iptali. */
+export interface CancelLinesPayload {
+  externalOrderId: string;
+  externalPackageId?: string;
+  lines: Array<{ externalLineId: string; quantity: number }>;
+  reasonCode?: string;
+  note?: string;
+}
+
+export interface ProductStatusQuery {
+  barcode: string;
+  externalSku?: string;
 }
 
 export interface ExternalCategoryNode {
@@ -168,7 +210,8 @@ export interface IOrderAdapter {
   ): Promise<{ orders: NormalizedOrder[]; totalCount?: number; nextCursor?: string }>;
 
   acknowledgeOrder?(accountId: string, externalOrderId: string): Promise<void>;
-  cancelOrder?(accountId: string, externalOrderId: string, reasonCode: string): Promise<void>;
+  updatePackageStatus?(accountId: string, payload: PackageStatusPayload): Promise<void>;
+  cancelOrderLines?(accountId: string, payload: CancelLinesPayload): Promise<void>;
   parseWebhook?(headers: Record<string, string>, rawBody: Buffer): NormalizedWebhookEvent;
 }
 
@@ -178,10 +221,11 @@ export interface IShipmentAdapter {
     externalPackageId: string,
   ): Promise<{ format: 'PDF' | 'ZPL'; content: Buffer }>;
 
+  /** notified=false: bu gönderim modelinde bildirim gerekmiyor (ör. platform anlaşmalı kargo). */
   notifyShipment(
     accountId: string,
-    payload: { externalPackageId: string; carrierCode: string; trackingNumber: string },
-  ): Promise<void>;
+    payload: ShipmentNotificationPayload,
+  ): Promise<{ notified: boolean; message?: string }>;
 }
 
 export interface IInvoiceAdapter {
@@ -239,6 +283,6 @@ export interface ICatalogAdapter {
     products: NormalizedCatalogPayload[],
     idempotencyKey: string,
   ): Promise<BatchSubmissionResult>;
-  getProductStatus?(accountId: string, externalBarcodes: string[]): Promise<ExternalProductStatus[]>;
+  getProductStatus?(accountId: string, items: ProductStatusQuery[]): Promise<ExternalProductStatus[]>;
   unpublishProduct?(accountId: string, externalSku: string): Promise<void>;
 }

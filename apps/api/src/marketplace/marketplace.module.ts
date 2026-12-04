@@ -20,10 +20,11 @@ import { MarketplaceSchedulerService } from './queues/marketplace-scheduler.serv
 import { MarketplaceReturnService } from './returns/marketplace-return.service';
 import { MarketplacePricingService } from './sync/marketplace-pricing.service';
 import { MarketplaceStockService } from './sync/marketplace-stock.service';
+import { HepsiburadaWebhookController } from './webhooks/hepsiburada-webhook.controller';
 import { MarketplaceWebhookController } from './webhooks/marketplace-webhook.controller';
 
 @Module({
-  controllers: [MarketplaceController, MarketplaceWebhookController],
+  controllers: [MarketplaceController, MarketplaceWebhookController, HepsiburadaWebhookController],
   providers: [
     CredentialCryptoService,
     MarketplaceEventsService,

@@ -12,6 +12,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterRegistryService } from '../core/adapter-registry.service';
 import { CreateManualReturnDto, DecideReturnDto } from '../dto';
 import { MarketplaceEventsService } from '../events/marketplace-events.service';
+import { NormalizedReturn } from '../interfaces/marketplace.interfaces';
 import { MarketplaceStockService } from '../sync/marketplace-stock.service';
 
 @Injectable()
@@ -65,9 +66,16 @@ export class MarketplaceReturnService {
       throw new BadRequestException(`${account.channel} adapter'ı otomatik iade çekmeyi desteklemiyor.`);
     }
 
-    const remote = await adapter.fetchReturns(account.id, {
-      updatedAfter: new Date(Date.now() - 14 * 24 * 60 * 60 * 1000),
-    });
+    const updatedAfter = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+    const remoteReturns: NormalizedReturn[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 20; page += 1) {
+      const remotePage = await adapter.fetchReturns(account.id, { updatedAfter, cursor });
+      remoteReturns.push(...remotePage.returns);
+      if (!remotePage.nextCursor || remotePage.nextCursor === cursor) break;
+      cursor = remotePage.nextCursor;
+    }
+    const remote = { returns: remoteReturns };
 
     let createdCount = 0;
     for (const r of remote.returns) {
@@ -99,7 +107,16 @@ export class MarketplaceReturnService {
           reasonText: r.reason ?? null,
           rawPayloadJson: (r.raw as Prisma.InputJsonValue) ?? Prisma.JsonNull,
           items: {
-            create: [{ productName: r.reason || 'İade Kalemi', quantity: 1 }],
+            create:
+              r.items && r.items.length > 0
+                ? r.items.map((item) => ({
+                    externalClaimItemId: item.externalClaimItemId ?? null,
+                    externalSku: item.externalSku ?? null,
+                    externalBarcode: item.barcode ?? null,
+                    productName: item.productName ?? r.reason ?? 'İade Kalemi',
+                    quantity: Math.max(1, item.quantity),
+                  }))
+                : [{ productName: r.reason || 'İade Kalemi', quantity: 1 }],
           },
         },
       });
@@ -284,9 +301,10 @@ export class MarketplaceReturnService {
     }
 
     const adapter = this.registry.getAdapter(ret.account.channel);
+    // Yalnızca pazaryerinin iade kalem kimlikleri gönderilir (yerel kayıt ID'leri platformda geçersizdir).
     const claimItemIds = ret.items
-      .map((i) => i.externalClaimItemId || i.id)
-      .filter(Boolean);
+      .map((i) => i.externalClaimItemId)
+      .filter((id): id is string => Boolean(id));
 
     if (dto.decision === 'APPROVED' && adapter.approveReturn) {
       await adapter.approveReturn(ret.accountId, ret.externalClaimId, claimItemIds);

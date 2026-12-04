@@ -216,6 +216,17 @@ export class MarketplaceService {
       hint = this.cryptoSvc.buildCredentialHint(dto.credentials);
     }
 
+    let webhookEncrypted: string | undefined;
+    if (dto.webhookUsername !== undefined || dto.webhookPassword !== undefined) {
+      if (!dto.webhookUsername?.trim() || !dto.webhookPassword?.trim()) {
+        throw new BadRequestException('Webhook kullanıcı adı ve şifresi birlikte girilmelidir.');
+      }
+      webhookEncrypted = this.cryptoSvc.encrypt({
+        username: dto.webhookUsername.trim(),
+        password: dto.webhookPassword.trim(),
+      });
+    }
+
     const updated = await this.prisma.marketplaceAccount.update({
       where: { id },
       data: {
@@ -223,6 +234,7 @@ export class MarketplaceService {
         isActive: dto.isActive ?? undefined,
         credentialsEncrypted: encrypted ?? undefined,
         credentialsHint: hint ?? undefined,
+        webhookSecretEncrypted: webhookEncrypted ?? undefined,
         defaultSafetyStock: dto.defaultSafetyStock ?? undefined,
         defaultAllowedGrades: dto.defaultAllowedGrades ?? undefined,
       },

@@ -769,15 +769,19 @@ export class MarketplacePublishService {
           externalBarcode: { not: null },
         },
         orderBy: { updatedAt: 'desc' },
-        take: 40,
       });
 
-      const barcodes = Array.from(
-        new Set(listings.map((l) => l.externalBarcode?.trim()).filter((b): b is string => Boolean(b))),
-      );
+      // Tüm listelemeler sorgulanır; platform limitleri adapter içinde (ör. Trendyol 10 sn'de 45 istek) uygulanır.
+      const queries = new Map<string, { barcode: string; externalSku?: string }>();
+      for (const l of listings) {
+        const barcode = l.externalBarcode?.trim();
+        if (barcode && !queries.has(barcode)) {
+          queries.set(barcode, { barcode, externalSku: l.externalSku?.trim() || undefined });
+        }
+      }
 
-      if (barcodes.length > 0) {
-        const statuses = await adapter.getProductStatus(accountId, barcodes);
+      if (queries.size > 0) {
+        const statuses = await adapter.getProductStatus(accountId, Array.from(queries.values()));
         checkedCount = statuses.length;
         const statusByBarcode = new Map(statuses.map((s) => [s.barcode.trim(), s]));
 

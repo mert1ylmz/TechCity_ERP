@@ -5,18 +5,32 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { CredentialCryptoService } from '../../core/credential-crypto.service';
 import {
   BatchSubmissionResult,
+  CancelLinesPayload,
   ExternalAttributeDef,
   ExternalCategoryNode,
   ICatalogAdapter,
   IInventoryPriceAdapter,
   IMarketplaceCoreAdapter,
   IOrderAdapter,
+  IReturnAdapter,
   MarketplaceCapabilities,
   NormalizedCatalogPayload,
   NormalizedOfferPayload,
   NormalizedOrder,
+  NormalizedReturn,
+  PackageStatusPayload,
   RemoteStoreProduct,
+  ShipmentNotificationPayload,
 } from '../../interfaces/marketplace.interfaces';
+
+/** idefix tedarik edememe (noship) sebepleri: 500 = Stok tükendi. */
+const IDEFIX_DEFAULT_NOSHIP_REASON = 500;
+
+/** idefix tarih filtreleri "yyyy/MM/dd HH:mm:ss" (Türkiye saati) bekler. */
+function formatIdefixDate(d: Date): string {
+  const tr = new Date(d.getTime() + 3 * 60 * 60 * 1000).toISOString();
+  return `${tr.slice(0, 10).replace(/-/g, '/')} ${tr.slice(11, 19)}`;
+}
 import { MarketplaceLogService } from '../../logging/marketplace-log.service';
 import { MarketplaceOutboxService } from '../../queues/marketplace-outbox.service';
 
@@ -29,7 +43,7 @@ export interface IdefixCredentials {
 
 @Injectable()
 export class IdefixAdapter
-  implements IMarketplaceCoreAdapter, IInventoryPriceAdapter, IOrderAdapter, ICatalogAdapter
+  implements IMarketplaceCoreAdapter, IInventoryPriceAdapter, IOrderAdapter, IReturnAdapter, ICatalogAdapter
 {
   readonly channel = MarketplaceChannel.IDEFIX;
   private readonly defaultBaseUrl = 'https://merchantapi.idefix.com';
@@ -47,10 +61,178 @@ export class IdefixAdapter
       supportsBatchStockPrice: true,
       supportsInvoiceLink: false,
       supportsShippingLabel: false,
-      supportsReturnsApi: false,
+      supportsReturnsApi: true,
       supportsCatalogOfferMatch: true,
       supportsProductCreation: true,
     };
+  }
+
+  /** update-shipment-status: "picking" müşteri iptalini kapatır, "invoiced" fatura numarası ile beslenir. */
+  async updatePackageStatus(accountId: string, payload: PackageStatusPayload): Promise<void> {
+    const creds = await this.loadCredentials(accountId);
+    const vid = encodeURIComponent(creds.vendorId);
+    if (payload.status === 'INVOICED' && !payload.invoiceNumber?.trim()) {
+      throw new BadRequestException('idefix invoiced statüsü için fatura numarası zorunludur.');
+    }
+    const body: Record<string, unknown> = { status: payload.status === 'PICKING' ? 'picking' : 'invoiced' };
+    if (payload.invoiceNumber?.trim()) body.invoiceNumber = payload.invoiceNumber.trim();
+    const res = await this.requestJson(
+      accountId,
+      'POST',
+      `/oms/${vid}/${encodeURIComponent(payload.externalPackageId)}/update-shipment-status`,
+      body,
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || `idefix shipment statüsü (${payload.status}) bildirilemedi.`);
+    }
+  }
+
+  /**
+   * update-tracking-number yalnızca satıcının kendi kargo anlaşmasıyla gönderimde kullanılır
+   * (platform anlaşmasında takip kodu idefix tarafından oluşur). Takip URL'i kargo profiliyle uyumlu olmalıdır.
+   */
+  async notifyShipment(
+    accountId: string,
+    payload: ShipmentNotificationPayload,
+  ): Promise<{ notified: boolean; message?: string }> {
+    if (!payload.trackingNumber?.trim() || !payload.trackingUrl?.trim()) {
+      return {
+        notified: false,
+        message: 'Platform anlaşmalı kargo: takip kodu idefix tarafından oluşturulur, bildirim gerekmez.',
+      };
+    }
+    const creds = await this.loadCredentials(accountId);
+    const vid = encodeURIComponent(creds.vendorId);
+    const res = await this.requestJson(
+      accountId,
+      'POST',
+      `/oms/${vid}/${encodeURIComponent(payload.externalPackageId)}/update-tracking-number`,
+      { trackingUrl: payload.trackingUrl.trim(), trackingNumber: payload.trackingNumber.trim() },
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'idefix kargo kodu bildirimi gönderilemedi.');
+    }
+    return { notified: true };
+  }
+
+  /** unsupplied: kalemler iptal edilir, kalan ürünler aynı orderNumber altında yeni shipmentId ile oluşur. */
+  async cancelOrderLines(accountId: string, payload: CancelLinesPayload): Promise<void> {
+    if (!payload.externalPackageId) {
+      throw new BadRequestException('idefix iptali için shipment ID bilgisi zorunludur.');
+    }
+    const creds = await this.loadCredentials(accountId);
+    const vid = encodeURIComponent(creds.vendorId);
+    const reasonId = payload.reasonCode ? Number(payload.reasonCode) : IDEFIX_DEFAULT_NOSHIP_REASON;
+    if (!Number.isInteger(reasonId)) {
+      throw new BadRequestException('idefix tedarik edememe sebebi sayısal olmalıdır (reasons/noship).');
+    }
+    const res = await this.requestJson(
+      accountId,
+      'POST',
+      `/oms/${vid}/${encodeURIComponent(payload.externalPackageId)}/unsupplied`,
+      { items: payload.lines.map((l) => ({ id: Number(l.externalLineId), reasonId })) },
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'idefix tedarik edilemedi bildirimi gönderilemedi.');
+    }
+  }
+
+  async fetchReturns(
+    accountId: string,
+    params: { updatedAfter: Date; cursor?: string },
+  ): Promise<{ returns: NormalizedReturn[]; nextCursor?: string }> {
+    const creds = await this.loadCredentials(accountId);
+    const vid = encodeURIComponent(creds.vendorId);
+    const query = new URLSearchParams({ lastUpdatedAt: formatIdefixDate(params.updatedAfter) });
+    if (params.cursor) query.set('page', params.cursor);
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      `/oms/${vid}/claim-list?${query.toString()}`,
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'idefix iade listesi alınamadı.');
+    }
+
+    const rawList = Array.isArray(res.data?.items) ? res.data.items : [];
+    const returns: NormalizedReturn[] = rawList.map((entry) => {
+      const c = (entry ?? {}) as Record<string, unknown>;
+      const lines = Array.isArray(c.items) ? c.items : [];
+      const first = (lines[0] ?? {}) as Record<string, unknown>;
+      const str = (v: unknown) => (v != null && String(v).trim() ? String(v).trim() : undefined);
+      return {
+        externalClaimId: String(c.id ?? ''),
+        externalOrderId: str(c.orderNumber),
+        status: String(first.state ?? 'created'),
+        reason: str(first.customerReason) ?? str(first.platformReason) ?? str(first.vendorReason),
+        items: lines.map((line) => {
+          const l = (line ?? {}) as Record<string, unknown>;
+          return {
+            externalClaimItemId: str(l.id),
+            externalLineId: str(l.orderLineId),
+            barcode: str(l.barcode),
+            productName: str(l.productName),
+            quantity: 1,
+          };
+        }),
+        raw: c,
+      };
+    });
+
+    const currentPage = Number(res.data?.currentPage) || 1;
+    const pageCount = Number(res.data?.pageCount) || 1;
+    return { returns, nextCursor: currentPage < pageCount ? String(currentPage + 1) : undefined };
+  }
+
+  async approveReturn(accountId: string, externalClaimId: string, itemIds: string[]): Promise<void> {
+    if (itemIds.length === 0) {
+      throw new BadRequestException('idefix iade onayı için iade kalem ID’leri zorunludur.');
+    }
+    const creds = await this.loadCredentials(accountId);
+    const vid = encodeURIComponent(creds.vendorId);
+    const res = await this.requestJson(
+      accountId,
+      'POST',
+      `/oms/${vid}/${encodeURIComponent(externalClaimId)}/claim-approve`,
+      { claimLineIds: itemIds.map((id) => Number(id)) },
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'idefix iade onayı gönderilemedi.');
+    }
+  }
+
+  /** claim-decline-request: depoya ulaşan iade incelendikten sonra ret talebi açılır (sebep ID zorunlu). */
+  async rejectReturn(
+    accountId: string,
+    externalClaimId: string,
+    itemIds: string[],
+    reasonCode: string,
+    note?: string,
+  ): Promise<void> {
+    const reasonId = Number(reasonCode);
+    if (!Number.isInteger(reasonId)) {
+      throw new BadRequestException('idefix iade reddi için sayısal ret sebebi ID’si (claim-decline-reasons) zorunludur.');
+    }
+    if (itemIds.length === 0) {
+      throw new BadRequestException('idefix iade reddi için iade kalem ID’leri zorunludur.');
+    }
+    const creds = await this.loadCredentials(accountId);
+    const vid = encodeURIComponent(creds.vendorId);
+    const res = await this.requestJson(
+      accountId,
+      'POST',
+      `/oms/${vid}/${encodeURIComponent(externalClaimId)}/claim-decline-request`,
+      {
+        claimLines: itemIds.map((id) => ({
+          id: Number(id),
+          claimDeclineReasonId: reasonId,
+          ...(note?.trim() ? { description: note.trim() } : {}),
+        })),
+      },
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'idefix iade ret talebi gönderilemedi.');
+    }
   }
 
   async validateConnection(accountId: string): Promise<{ ok: boolean; message?: string }> {

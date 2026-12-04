@@ -10,12 +10,32 @@ import { AuditContext, AuditService } from '../../audit/audit.service';
 import { AuthUser } from '../../auth/decorators';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterRegistryService } from '../core/adapter-registry.service';
-import { assertMarketplaceGradeAuthorization, MARKETPLACE_BLOCKED_GRADES } from '../core/grade-policy';
+import { assertMarketplaceGradeAuthorization, MARKETPLACE_BLOCKED_GRADES, marketplaceSellableGrades } from '../core/grade-policy';
 import { CreateMarketplaceListingDto, UpdateMarketplaceListingDto } from '../dto';
 import { MarketplaceEventsService } from '../events/marketplace-events.service';
 import { MarketplacePricingService, PriceRuleConfig } from '../sync/marketplace-pricing.service';
 import { MarketplaceStockService } from '../sync/marketplace-stock.service';
 import { MarketplacePublishService } from './marketplace-publish.service';
+
+export type GradeQty = { grade: string; qty: number };
+
+/** Derece → adet haritasını, QC derece sırasına göre diziye çevirir. */
+function toGradeBreakdown(byGrade: Map<string, number> | undefined): GradeQty[] {
+  if (!byGrade) return [];
+  const order = Object.values(QcGrade) as string[];
+  return Array.from(byGrade.entries())
+    .filter(([, qty]) => qty > 0)
+    .sort(([a], [b]) => order.indexOf(a) - order.indexOf(b))
+    .map(([grade, qty]) => ({ grade, qty }));
+}
+
+/** Tüm ürünlerdeki derece dağılımlarından, sıralı ve tekil derece listesi üretir (filtre menüsü için). */
+function collectGrades(breakdowns: GradeQty[][]): string[] {
+  const seen = new Set<string>();
+  for (const list of breakdowns) for (const g of list) seen.add(g.grade);
+  const order = Object.values(QcGrade) as string[];
+  return Array.from(seen).sort((a, b) => order.indexOf(a) - order.indexOf(b));
+}
 
 @Injectable()
 export class MarketplaceListingService {
@@ -353,18 +373,20 @@ export class MarketplaceListingService {
     view?: string;
     status?: string;
     search?: string;
+    grade?: string;
     page?: number;
     limit?: number;
   }) {
     const view = (query.view || 'general').trim();
     const status = (query.status || 'all').trim();
     const search = (query.search || '').trim().toLowerCase();
+    const gradeFilter = query.grade?.trim().toUpperCase() || null;
     const page = Math.max(1, Number(query.page) || 1);
     const limit = Math.min(200, Math.max(10, Number(query.limit) || 50));
 
     if (view === 'general') {
       const groupedUnits = await this.prisma.unit.groupBy({
-        by: ['variantId'],
+        by: ['variantId', 'qcGrade'],
         where: {
           status: UnitStatus.SELLABLE,
           location: { type: LocationType.SELLABLE_SHELF },
@@ -374,10 +396,13 @@ export class MarketplaceListingService {
       });
 
       const qtyByVariant = new Map<string, number>();
+      const gradeQtyByVariant = new Map<string, Map<string, number>>();
       for (const g of groupedUnits) {
-        if (g.variantId && g._count._all > 0) {
-          qtyByVariant.set(g.variantId, g._count._all);
-        }
+        if (!g.variantId || g._count._all <= 0 || !g.qcGrade) continue;
+        qtyByVariant.set(g.variantId, (qtyByVariant.get(g.variantId) ?? 0) + g._count._all);
+        const byGrade = gradeQtyByVariant.get(g.variantId) ?? new Map<string, number>();
+        byGrade.set(g.qcGrade, g._count._all);
+        gradeQtyByVariant.set(g.variantId, byGrade);
       }
 
       const sellableVariantIds = Array.from(qtyByVariant.keys());
@@ -472,6 +497,7 @@ export class MarketplaceListingService {
             barcode: verifiedBarcode,
             sellableQty,
             physicalQty,
+            gradeBreakdown: toGradeBreakdown(gradeQtyByVariant.get(v.id)),
             dummyStockBalance: v.dummyStockBalance,
             listPrice: Number(v.listPrice ?? v.salePrice ?? 0),
             salePrice: Number(v.salePrice ?? v.listPrice ?? 0),
@@ -481,18 +507,24 @@ export class MarketplaceListingService {
         })
         .filter((it) => it.sellableQty > 0);
 
+      const availableGrades = collectGrades(items.map((it) => it.gradeBreakdown));
+      const filteredItems = gradeFilter
+        ? items.filter((it) => it.gradeBreakdown.some((g) => g.grade === gradeFilter))
+        : items;
+
       const start = (page - 1) * limit;
       return {
         view: 'general',
         account: null,
+        availableGrades,
         kpis: {
-          totalCatalog: items.length,
-          linkedCount: items.filter((i) => i.connectedChannelCount > 0).length,
-          unlinkedCount: items.filter((i) => i.connectedChannelCount === 0).length,
+          totalCatalog: filteredItems.length,
+          linkedCount: filteredItems.filter((i) => i.connectedChannelCount > 0).length,
+          unlinkedCount: filteredItems.filter((i) => i.connectedChannelCount === 0).length,
           closedOutOfStockCount: 0,
         },
-        items: items.slice(start, start + limit),
-        total: items.length,
+        items: filteredItems.slice(start, start + limit),
+        total: filteredItems.length,
       };
     }
 
@@ -539,6 +571,7 @@ export class MarketplaceListingService {
     const computedAll = await Promise.all(
       listings.map(async (row, idx) => {
         const stock = await this.stockSvc.computeListingStock(row.id);
+        const gradeBreakdown = await this.listingGradeBreakdown(row);
         const price = this.pricingSvc.computeListingPrice(row);
         const custom = (row.customPayloadJson ?? {}) as Record<string, unknown>;
         const product = row.variant?.product;
@@ -572,6 +605,7 @@ export class MarketplaceListingService {
           externalProductId: row.externalProductId,
           sellableQty: stock.publishableQty,
           poolQty: stock.poolQty,
+          gradeBreakdown,
           dummyStockBalance: row.variant?.dummyStockBalance ?? 0,
           listPrice: price.listPrice,
           salePrice: price.computedPrice,
@@ -595,6 +629,7 @@ export class MarketplaceListingService {
       closedOutOfStockCount: computedAll.filter((it) => it.isClosed).length,
     };
 
+    const availableGrades = collectGrades(computedAll.map((it) => it.gradeBreakdown));
     const filtered = computedAll.filter((it) => {
       if (status === 'closed') {
         if (!it.isClosed) return false;
@@ -604,6 +639,7 @@ export class MarketplaceListingService {
         if (status === 'linked' && !it.isLinked) return false;
         if (status === 'unlinked' && it.isLinked) return false;
       }
+      if (gradeFilter && !it.gradeBreakdown.some((g) => g.grade === gradeFilter)) return false;
       if (search) {
         const hay = `${it.productName} ${it.sku} ${it.barcode ?? ''} ${it.externalProductId ?? ''}`.toLowerCase();
         if (!hay.includes(search)) return false;
@@ -615,9 +651,104 @@ export class MarketplaceListingService {
     return {
       view: account.id,
       account,
+      availableGrades,
       kpis,
       items: filtered.slice(start, start + limit),
       total: filtered.length,
+    };
+  }
+
+  /** Bir platform listesinin, izin verilen derecelerdeki fiziksel stok dağılımı (derece → adet). */
+  private async listingGradeBreakdown(listing: {
+    variantId: string | null;
+    equivalenceGroupId: string | null;
+    allowedGrades?: QcGrade[];
+  }): Promise<GradeQty[]> {
+    const allowed = listing.allowedGrades ?? [];
+    const grades = marketplaceSellableGrades(allowed.length > 0 ? allowed : ['A', 'B']);
+    const rows = await this.prisma.unit.groupBy({
+      by: ['qcGrade'],
+      where: {
+        status: UnitStatus.SELLABLE,
+        qcGrade: { in: grades },
+        location: { type: LocationType.SELLABLE_SHELF },
+        ...(listing.equivalenceGroupId
+          ? { variant: { equivalenceGroupId: listing.equivalenceGroupId } }
+          : { variantId: listing.variantId ?? '__none__' }),
+      },
+      _count: { _all: true },
+    });
+    const byGrade = new Map<string, number>();
+    for (const r of rows) {
+      if (r.qcGrade) byGrade.set(r.qcGrade, r._count._all);
+    }
+    return toGradeBreakdown(byGrade);
+  }
+
+  /** Bir varyantın ya da platform listesinin, kalite derecesine göre seri numaralı stok kalemlerini döner. */
+  async getCatalogStockUnits(query: { variantId?: string; listingId?: string; grade?: string }) {
+    let scope: Prisma.UnitWhereInput;
+    let grades: QcGrade[];
+
+    if (query.listingId) {
+      const listing = await this.prisma.marketplaceListing.findUnique({
+        where: { id: query.listingId },
+        select: { variantId: true, equivalenceGroupId: true, allowedGrades: true },
+      });
+      if (!listing) {
+        throw new NotFoundException(`Listeleme bulunamadı: ${query.listingId}`);
+      }
+      grades = marketplaceSellableGrades(listing.allowedGrades.length > 0 ? listing.allowedGrades : ['A', 'B']);
+      scope = listing.equivalenceGroupId
+        ? { variant: { equivalenceGroupId: listing.equivalenceGroupId } }
+        : { variantId: listing.variantId ?? '__none__' };
+    } else if (query.variantId) {
+      grades = marketplaceSellableGrades(Object.values(QcGrade));
+      scope = { variantId: query.variantId };
+    } else {
+      throw new BadRequestException('variantId veya listingId zorunludur.');
+    }
+
+    const gradeFilter = query.grade?.trim().toUpperCase();
+    const where: Prisma.UnitWhereInput = {
+      ...scope,
+      status: UnitStatus.SELLABLE,
+      location: { type: LocationType.SELLABLE_SHELF },
+      qcGrade: { in: gradeFilter ? grades.filter((g) => g === gradeFilter) : grades },
+    };
+
+    const [total, units] = await Promise.all([
+      this.prisma.unit.count({ where }),
+      this.prisma.unit.findMany({
+        where,
+        take: 500,
+        orderBy: [{ qcGrade: 'asc' }, { erpSerial: 'asc' }],
+        select: {
+          id: true,
+          erpSerial: true,
+          barcodeCode: true,
+          qcGrade: true,
+          conditionTag: true,
+          qcCompletedAt: true,
+          location: { select: { code: true } },
+          variant: { select: { sku: true, name: true } },
+        },
+      }),
+    ]);
+
+    return {
+      total,
+      items: units.map((u) => ({
+        unitId: u.id,
+        erpSerial: u.erpSerial,
+        barcode: u.barcodeCode,
+        grade: u.qcGrade,
+        conditionTag: u.conditionTag,
+        locationCode: u.location?.code ?? null,
+        variantSku: u.variant?.sku ?? null,
+        variantName: u.variant?.name ?? null,
+        qcCompletedAt: u.qcCompletedAt,
+      })),
     };
   }
 

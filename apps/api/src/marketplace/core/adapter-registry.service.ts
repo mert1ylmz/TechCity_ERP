@@ -12,6 +12,7 @@ import {
   IMarketplaceCoreAdapter,
   IOrderAdapter,
   IReturnAdapter,
+  IShipmentAdapter,
 } from '../interfaces/marketplace.interfaces';
 
 export type RegisteredMarketplaceAdapter = IMarketplaceCoreAdapter &
@@ -19,6 +20,7 @@ export type RegisteredMarketplaceAdapter = IMarketplaceCoreAdapter &
   Partial<IOrderAdapter> &
   Partial<IInvoiceAdapter> &
   Partial<IReturnAdapter> &
+  Partial<IShipmentAdapter> &
   Partial<ICatalogAdapter>;
 
 @Injectable()

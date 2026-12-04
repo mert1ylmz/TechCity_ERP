@@ -12,6 +12,7 @@ describe('MarketplaceListingService', () => {
     marketplaceAccount: { findUnique: jest.Mock; findMany: jest.Mock };
     marketplaceListing: { findFirst: jest.Mock; findMany: jest.Mock; create: jest.Mock; update: jest.Mock };
     variant: { findUnique: jest.Mock; findFirst: jest.Mock; findMany: jest.Mock };
+    unit: { groupBy: jest.Mock; count: jest.Mock; findMany: jest.Mock };
   };
   let registry: { getAdapter: jest.Mock };
   let stockSvc: { computeListingStock: jest.Mock };
@@ -23,6 +24,7 @@ describe('MarketplaceListingService', () => {
       marketplaceAccount: { findUnique: jest.fn(), findMany: jest.fn() },
       marketplaceListing: { findFirst: jest.fn(), findMany: jest.fn(), create: jest.fn(), update: jest.fn() },
       variant: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn() },
+      unit: { groupBy: jest.fn().mockResolvedValue([]), count: jest.fn(), findMany: jest.fn() },
     };
     registry = { getAdapter: jest.fn() };
     stockSvc = { computeListingStock: jest.fn() };
@@ -179,5 +181,50 @@ describe('MarketplaceListingService', () => {
         }),
       }),
     );
+  });
+  it('shows per-grade stock breakdown and filters general catalog by grade', async () => {
+    const variant = (id: string, sku: string) => ({
+      id,
+      productId: `p-${id}`,
+      name: sku,
+      sku,
+      salePrice: 100,
+      listPrice: 120,
+      dummyStockBalance: 0,
+      product: { id: `p-${id}`, name: `Ürün ${sku}`, description: '', imageUrl: null, images: [], status: 'ACTIVE', isUrgentClearance: false, brand: null, category: null },
+      barcodes: [],
+      marketplaceListings: [],
+    });
+    prisma.unit.groupBy.mockResolvedValue([
+      { variantId: 'v1', qcGrade: 'A', _count: { _all: 2 } },
+      { variantId: 'v1', qcGrade: 'B', _count: { _all: 1 } },
+      { variantId: 'v2', qcGrade: 'B', _count: { _all: 3 } },
+    ]);
+    prisma.variant.findMany
+      .mockResolvedValueOnce([]) // dummy stok varyantları
+      .mockResolvedValue([variant('v1', 'SKU-1'), variant('v2', 'SKU-2')]);
+
+    const all = await service.getPixaCatalog({ view: 'general' });
+    expect(all.total).toBe(2);
+    expect(all.availableGrades).toEqual(['A', 'B']);
+    expect(all.items.find((i) => i.variantId === 'v1')?.gradeBreakdown).toEqual([
+      { grade: 'A', qty: 2 },
+      { grade: 'B', qty: 1 },
+    ]);
+    expect(all.items.find((i) => i.variantId === 'v1')?.sellableQty).toBe(3);
+
+    prisma.unit.groupBy.mockResolvedValue([
+      { variantId: 'v1', qcGrade: 'A', _count: { _all: 2 } },
+      { variantId: 'v1', qcGrade: 'B', _count: { _all: 1 } },
+      { variantId: 'v2', qcGrade: 'B', _count: { _all: 3 } },
+    ]);
+    prisma.variant.findMany.mockReset();
+    prisma.variant.findMany
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([variant('v1', 'SKU-1'), variant('v2', 'SKU-2')]);
+
+    const onlyA = await service.getPixaCatalog({ view: 'general', grade: 'a' });
+    expect(onlyA.total).toBe(1);
+    expect(onlyA.items.map((i) => i.variantId)).toEqual(['v1']);
   });
 });

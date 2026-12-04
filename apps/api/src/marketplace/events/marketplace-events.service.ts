@@ -9,7 +9,8 @@ export type MarketplaceLiveEventType =
   | 'RETURN_CREATED'
   | 'AUTO_CLOSED_OUT_OF_STOCK'
   | 'LISTING_PUBLISHED'
-  | 'LISTING_SYNCED';
+  | 'LISTING_SYNCED'
+  | 'SHIPMENT_UPDATED';
 
 export interface MarketplaceLiveEvent {
   id: string;

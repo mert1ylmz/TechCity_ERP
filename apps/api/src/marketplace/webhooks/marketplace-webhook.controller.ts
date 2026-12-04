@@ -43,7 +43,11 @@ export class MarketplaceWebhookController {
     }
 
     if (account.webhookSecretEncrypted) {
-      const { secret } = this.cryptoSvc.decrypt<{ secret: string }>(account.webhookSecretEncrypted);
+      const { secret } = this.cryptoSvc.decrypt<{ secret?: string }>(account.webhookSecretEncrypted);
+      if (typeof secret !== 'string' || !secret) {
+        // Basic Auth ile çalışan kanallar (Hepsiburada) kendi webhook uçlarını kullanır.
+        throw new UnauthorizedException('Bu mağaza için imzalı genel webhook tanımlı değil.');
+      }
       const provided =
         headers['x-webhook-secret'] ||
         headers['x-signature'] ||

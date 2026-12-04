@@ -8,6 +8,7 @@ import { AuditContext, AuditService } from '../../audit/audit.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterRegistryService } from '../core/adapter-registry.service';
 import { CreateMarketplaceInvoiceDto } from '../dto';
+import { MarketplaceOrderService } from '../orders/marketplace-order.service';
 
 @Injectable()
 export class MarketplaceInvoiceService {
@@ -15,6 +16,7 @@ export class MarketplaceInvoiceService {
     private readonly prisma: PrismaService,
     private readonly registry: AdapterRegistryService,
     private readonly audit: AuditService,
+    private readonly orderSvc: MarketplaceOrderService,
   ) {}
 
   listInvoices(status?: MarketplaceInvoiceStatus) {
@@ -131,11 +133,22 @@ export class MarketplaceInvoiceService {
         },
       });
 
+      // Fatura linki iletildikten sonra paket "Invoiced" (fatura kesildi) olarak bildirilir.
+      // Bu bildirim başarısız olsa da fatura gönderimi başarılı sayılır; sonuç yanıtta ve denetim kaydında döner.
+      const packageStatus = await this.orderSvc
+        .pushPackageStatus(invoice.orderId, 'INVOICED', auditCtx, invoice.invoiceNumber)
+        .catch((err: unknown) => ({
+          pushed: false,
+          message: err instanceof Error ? err.message : 'Invoiced bildirimi yapılamadı',
+        }));
+
       await this.audit.log(auditCtx, 'MARKETPLACE_INVOICE_SENT', 'MarketplaceInvoice', invoice.id, undefined, {
         channel: invoice.order.account.channel,
+        packageStatusPushed: packageStatus.pushed,
+        packageStatusMessage: packageStatus.message,
       });
 
-      return updated;
+      return { ...updated, packageStatus };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Fatura linki gönderim hatası';
       await this.prisma.marketplaceInvoice.update({

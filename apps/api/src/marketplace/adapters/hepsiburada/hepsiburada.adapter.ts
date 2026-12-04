@@ -5,6 +5,7 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { CredentialCryptoService } from '../../core/credential-crypto.service';
 import {
   BatchSubmissionResult,
+  CancelLinesPayload,
   ExternalAttributeDef,
   ExternalCategoryNode,
   ICatalogAdapter,
@@ -12,11 +13,23 @@ import {
   IInvoiceAdapter,
   IMarketplaceCoreAdapter,
   IOrderAdapter,
+  IReturnAdapter,
   MarketplaceCapabilities,
   NormalizedOfferPayload,
   NormalizedOrder,
+  NormalizedReturn,
   RemoteStoreProduct,
+  ShipmentNotificationPayload,
 } from '../../interfaces/marketplace.interfaces';
+
+/** HB cancelbymerchant: reasonId gönderilmezse veya geçersizse 83 kabul edilir. */
+const HB_DEFAULT_CANCEL_REASON = 83;
+
+/** HB talep servisleri tarihleri "yyyy-MM-dd HH:mm" (Türkiye saati) bekler. */
+function formatHbDate(d: Date): string {
+  const tr = new Date(d.getTime() + 3 * 60 * 60 * 1000).toISOString();
+  return `${tr.slice(0, 10)} ${tr.slice(11, 16)}`;
+}
 import { MarketplaceLogService } from '../../logging/marketplace-log.service';
 import { MarketplaceOutboxService } from '../../queues/marketplace-outbox.service';
 
@@ -34,6 +47,7 @@ export class HepsiburadaAdapter
     IInventoryPriceAdapter,
     IOrderAdapter,
     IInvoiceAdapter,
+    IReturnAdapter,
     ICatalogAdapter
 {
   readonly channel = MarketplaceChannel.HEPSIBURADA;
@@ -50,11 +64,11 @@ export class HepsiburadaAdapter
 
   getCapabilities(): MarketplaceCapabilities {
     return {
-      supportsWebhooks: false,
+      supportsWebhooks: true,
       supportsBatchStockPrice: true,
       supportsInvoiceLink: true,
       supportsShippingLabel: false,
-      supportsReturnsApi: false,
+      supportsReturnsApi: true,
       supportsCatalogOfferMatch: true,
       supportsProductCreation: false,
     };
@@ -527,6 +541,140 @@ export class HepsiburadaAdapter
     );
     if (!res.ok) {
       throw new BadRequestException(res.errorMessage || 'Hepsiburada fatura linki gönderilemedi.');
+    }
+  }
+
+  /** Teslimat statüsü iletimi (kargoda): shippedDate zorunlu, takip bilgileri opsiyonel. */
+  async notifyShipment(
+    accountId: string,
+    payload: ShipmentNotificationPayload,
+  ): Promise<{ notified: boolean; message?: string }> {
+    const creds = await this.loadCredentials(accountId);
+    const mid = encodeURIComponent(creds.merchantId);
+    const pkgNo = encodeURIComponent(payload.externalPackageId);
+    const body: Record<string, unknown> = { shippedDate: payload.shippedAt.toISOString() };
+    if (payload.trackingNumber?.trim()) body.trackingNumber = payload.trackingNumber.trim();
+    if (payload.trackingUrl?.trim()) body.trackingUrl = payload.trackingUrl.trim();
+    const res = await this.requestJson(
+      accountId,
+      'POST',
+      `${this.omsBase}/packages/merchantid/${mid}/packagenumber/${pkgNo}/intransit`,
+      body,
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Hepsiburada kargoya verildi bildirimi gönderilemedi.');
+    }
+    return { notified: true };
+  }
+
+  /** cancelbymerchant: yalnızca henüz paketlenmemiş kalemler, kalem bazında iptal edilir. */
+  async cancelOrderLines(accountId: string, payload: CancelLinesPayload): Promise<void> {
+    const creds = await this.loadCredentials(accountId);
+    const mid = encodeURIComponent(creds.merchantId);
+    const reasonId = payload.reasonCode ? Number(payload.reasonCode) : HB_DEFAULT_CANCEL_REASON;
+    const errors: string[] = [];
+    for (const line of payload.lines) {
+      const res = await this.requestJson(
+        accountId,
+        'POST',
+        `${this.omsBase}/lineitems/merchantid/${mid}/id/${encodeURIComponent(line.externalLineId)}/cancelbymerchant`,
+        { reasonId: Number.isInteger(reasonId) ? reasonId : HB_DEFAULT_CANCEL_REASON },
+      );
+      if (!res.ok) errors.push(`${line.externalLineId}: ${res.errorMessage || `HTTP ${res.status}`}`);
+    }
+    if (errors.length > 0) {
+      throw new BadRequestException(`Hepsiburada kalem iptali başarısız: ${errors.join(' | ')}`);
+    }
+  }
+
+  async fetchReturns(
+    accountId: string,
+    params: { updatedAfter: Date; cursor?: string },
+  ): Promise<{ returns: NormalizedReturn[]; nextCursor?: string }> {
+    const creds = await this.loadCredentials(accountId);
+    const mid = encodeURIComponent(creds.merchantId);
+    const limit = 100;
+    const offset = Math.max(0, Number(params.cursor) || 0);
+    const query = new URLSearchParams({
+      beginDate: formatHbDate(params.updatedAfter),
+      endDate: formatHbDate(new Date()),
+      offset: String(offset),
+      limit: String(limit),
+    });
+    const res = await this.requestJson<unknown>(
+      accountId,
+      'GET',
+      `${this.omsBase}/claims/merchantId/${mid}?${query.toString()}`,
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Hepsiburada talepleri alınamadı.');
+    }
+
+    const data = res.data as Record<string, unknown> | unknown[] | undefined;
+    const rawList = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.items)
+        ? data.items
+        : Array.isArray(data?.data)
+          ? data.data
+          : [];
+
+    // HB talebi tek kalemlidir: claimNumber, lineItemId, merchantSku, hbSku, quantity, status, reason
+    const returns: NormalizedReturn[] = rawList.map((entry) => {
+      const c = (entry ?? {}) as Record<string, unknown>;
+      const str = (v: unknown) => (v != null && String(v).trim() ? String(v).trim() : undefined);
+      return {
+        externalClaimId: String(c.claimNumber ?? c.id ?? ''),
+        externalOrderId: str(c.orderNumber),
+        status: String(c.status ?? 'NewRequest'),
+        reason: str(c.reason) ?? str(c.explanation),
+        items: [
+          {
+            externalLineId: str(c.lineItemId),
+            externalSku: str(c.merchantSku),
+            barcode: str(c.hbSku),
+            productName: str(c.productName),
+            quantity: Number(c.quantity) || 1,
+          },
+        ],
+        raw: c,
+      };
+    });
+
+    return { returns, nextCursor: rawList.length === limit ? String(offset + limit) : undefined };
+  }
+
+  async approveReturn(accountId: string, externalClaimId: string): Promise<void> {
+    const res = await this.requestJson(
+      accountId,
+      'POST',
+      `${this.omsBase}/claims/number/${encodeURIComponent(externalClaimId)}/accept`,
+      {},
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Hepsiburada talep onayı gönderilemedi.');
+    }
+  }
+
+  /** ClaimRejectionReason ve MerchantStatement zorunludur; ret sonrası talep ihtilaflı sürece girer. */
+  async rejectReturn(
+    accountId: string,
+    externalClaimId: string,
+    _itemIds: string[],
+    reasonCode: string,
+    note?: string,
+  ): Promise<void> {
+    if (!note?.trim()) {
+      throw new BadRequestException('Hepsiburada talep reddi için satıcı açıklaması (not) zorunludur.');
+    }
+    const res = await this.requestJson(
+      accountId,
+      'POST',
+      `${this.omsBase}/claims/number/${encodeURIComponent(externalClaimId)}/reject`,
+      { ClaimRejectionReason: reasonCode, MerchantStatement: note.trim() },
+    );
+    if (!res.ok) {
+      throw new BadRequestException(res.errorMessage || 'Hepsiburada talep reddi gönderilemedi.');
     }
   }
 

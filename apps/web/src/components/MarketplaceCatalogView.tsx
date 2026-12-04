@@ -15,6 +15,11 @@ export interface CatalogAccountItem {
   isKillSwitchOn?: boolean;
 }
 
+interface GradeQty {
+  grade: string;
+  qty: number;
+}
+
 interface GeneralCatalogItem {
   id: string;
   variantId: string;
@@ -29,6 +34,7 @@ interface GeneralCatalogItem {
   description?: string;
   sellableQty: number;
   physicalQty?: number;
+  gradeBreakdown?: GradeQty[];
   dummyStockBalance?: number;
   listPrice: number;
   salePrice: number;
@@ -58,6 +64,7 @@ interface PlatformCatalogItem {
   imageUrl: string | null;
   sellableQty: number;
   poolQty: number;
+  gradeBreakdown?: GradeQty[];
   dummyStockBalance?: number;
   listPrice: number;
   salePrice: number;
@@ -72,6 +79,7 @@ interface PlatformCatalogItem {
 interface CatalogResponse {
   view: string;
   account: CatalogAccountItem | null;
+  availableGrades?: string[];
   kpis: {
     totalCatalog: number;
     linkedCount: number;
@@ -80,6 +88,25 @@ interface CatalogResponse {
   };
   items: Array<GeneralCatalogItem | PlatformCatalogItem>;
   total: number;
+}
+
+interface StockUnitItem {
+  unitId: string;
+  erpSerial: string;
+  barcode: string | null;
+  grade: string | null;
+  conditionTag: string;
+  locationCode: string | null;
+  variantSku: string | null;
+  variantName: string | null;
+  qcCompletedAt: string | null;
+}
+
+interface StockDetailTarget {
+  title: string;
+  variantId?: string;
+  listingId?: string;
+  gradeBreakdown: GradeQty[];
 }
 
 interface LiveEvent {
@@ -168,6 +195,9 @@ export function MarketplaceCatalogView({
   const [bulkMenuOpen, setBulkMenuOpen] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'all' | 'linked' | 'unlinked' | 'closed'>('all');
+  const [gradeFilter, setGradeFilter] = useState('');
+  const [stockDetail, setStockDetail] = useState<StockDetailTarget | null>(null);
+  const [stockDetailGrade, setStockDetailGrade] = useState('');
   const [search, setSearch] = useState('');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [transferOpen, setTransferOpen] = useState(false);
@@ -194,10 +224,10 @@ export function MarketplaceCatalogView({
   const isGeneral = view === 'general';
 
   const catalogQ = useQuery({
-    queryKey: ['mp-pixa-catalog', view, statusFilter, search],
+    queryKey: ['mp-pixa-catalog', view, statusFilter, search, gradeFilter],
     queryFn: () =>
       api<CatalogResponse>(
-        `/marketplace/catalog?view=${encodeURIComponent(view)}&status=${encodeURIComponent(statusFilter)}&search=${encodeURIComponent(search)}`,
+        `/marketplace/catalog?view=${encodeURIComponent(view)}&status=${encodeURIComponent(statusFilter)}&search=${encodeURIComponent(search)}&grade=${encodeURIComponent(gradeFilter)}`,
       ),
     refetchInterval: sseConnected ? 30_000 : 10_000,
   });
@@ -274,6 +304,7 @@ export function MarketplaceCatalogView({
   const switchView = (nextView: string) => {
     setView(nextView);
     setStatusFilter('all');
+    setGradeFilter('');
     setSelectedIds([]);
     setPlatformMenuOpen(false);
     setStatusMenuOpen(false);
@@ -596,6 +627,31 @@ export function MarketplaceCatalogView({
                 </div>
               )}
             </div>
+
+            {/* Kalite Derecesi Filtresi */}
+            <select
+              value={gradeFilter}
+              onChange={(e) => setGradeFilter(e.target.value)}
+              title="Kalite derecesine göre filtrele"
+              style={{
+                minWidth: 165,
+                padding: '9px 12px',
+                borderRadius: 8,
+                border: '1px solid #d0d5dd',
+                background: '#ffffff',
+                fontSize: 13,
+                fontWeight: 500,
+                color: '#344054',
+                cursor: 'pointer',
+              }}
+            >
+              <option value="">Tüm Kalite Dereceleri</option>
+              {(catalogQ.data?.availableGrades ?? []).map((g) => (
+                <option key={g} value={g}>
+                  Derece {g}
+                </option>
+              ))}
+            </select>
 
             {/* Pixa Platform Status Dropdown */}
             {!isGeneral && (
@@ -977,7 +1033,60 @@ export function MarketplaceCatalogView({
                         {item.sku}
                       </td>
                       <td style={{ padding: '12px 6px', textAlign: 'center', fontWeight: 600, fontSize: 13, color: '#101828', whiteSpace: 'nowrap' }}>
-                        <div>{item.sellableQty}</div>
+                        <button
+                          type="button"
+                          title="Stok detayını (seri no, derece, raf) görüntüle"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setStockDetailGrade(gradeFilter);
+                            setStockDetail({
+                              title: item.productName,
+                              variantId: isGeneral ? item.variantId ?? undefined : undefined,
+                              listingId: isGeneral ? undefined : (item as PlatformCatalogItem).listingId,
+                              gradeBreakdown: item.gradeBreakdown ?? [],
+                            });
+                          }}
+                          style={{
+                            background: 'none',
+                            border: 'none',
+                            padding: 0,
+                            cursor: 'pointer',
+                            fontWeight: 600,
+                            fontSize: 13,
+                            color: '#101828',
+                            textDecoration: 'underline dotted #98a2b3',
+                            textUnderlineOffset: 3,
+                          }}
+                        >
+                          {item.sellableQty}
+                        </button>
+                        {((item.gradeBreakdown?.length ?? 0) > 1 || gradeFilter) && (
+                          <div
+                            title="Fiziksel stok, kalite derecesine göre"
+                            style={{ marginTop: 4, display: 'flex', flexWrap: 'wrap', gap: 3, justifyContent: 'center' }}
+                          >
+                            {(item.gradeBreakdown ?? []).map((g) => {
+                              const active = g.grade === gradeFilter;
+                              return (
+                                <span
+                                  key={g.grade}
+                                  style={{
+                                    fontSize: 10,
+                                    fontWeight: 700,
+                                    padding: '1px 5px',
+                                    borderRadius: 4,
+                                    background: active ? PIXA_NAVY : '#eef2ff',
+                                    color: active ? '#ffffff' : '#3730a3',
+                                    border: `1px solid ${active ? PIXA_NAVY : '#c7d2fe'}`,
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {g.grade}: {g.qty}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
                         {(item.dummyStockBalance ?? 0) < 0 && (
                           <div
                             title={`ERP Dummy Stok Bakiyesi: ${item.dummyStockBalance} (Pazaryerine +${Math.abs(item.dummyStockBalance ?? 0)} olarak yansıtılır)`}
@@ -1460,6 +1569,10 @@ export function MarketplaceCatalogView({
         </div>
       )}
 
+      {stockDetail && (
+        <StockUnitsModal target={stockDetail} initialGrade={stockDetailGrade} onClose={() => setStockDetail(null)} />
+      )}
+
       {singleFixItem && (
         <SendToMarketplaceModal
           productName={singleFixItem.productName}
@@ -1477,6 +1590,152 @@ export function MarketplaceCatalogView({
           }}
         />
       )}
+    </div>
+  );
+}
+
+const CONDITION_LABELS: Record<string, string> = { NORMAL: 'Normal', OUTLET: 'Outlet' };
+
+function StockUnitsModal({
+  target,
+  initialGrade,
+  onClose,
+}: {
+  target: StockDetailTarget;
+  initialGrade: string;
+  onClose: () => void;
+}) {
+  const [grade, setGrade] = useState(initialGrade);
+  const total = target.gradeBreakdown.reduce((sum, g) => sum + g.qty, 0);
+
+  const unitsQ = useQuery({
+    queryKey: ['mp-catalog-stock-units', target.variantId ?? '', target.listingId ?? '', grade],
+    queryFn: () => {
+      const params = new URLSearchParams();
+      if (target.listingId) params.set('listingId', target.listingId);
+      else if (target.variantId) params.set('variantId', target.variantId);
+      if (grade) params.set('grade', grade);
+      return api<{ total: number; items: StockUnitItem[] }>(`/marketplace/catalog/stock-units?${params.toString()}`);
+    },
+  });
+
+  const pillStyle = (active: boolean): React.CSSProperties => ({
+    padding: '5px 11px',
+    borderRadius: 999,
+    border: `1px solid ${active ? PIXA_NAVY : '#d0d5dd'}`,
+    background: active ? PIXA_NAVY : '#ffffff',
+    color: active ? '#ffffff' : '#344054',
+    fontSize: 12,
+    fontWeight: 600,
+    cursor: 'pointer',
+  });
+
+  const thStyle: React.CSSProperties = {
+    padding: '8px 10px',
+    fontSize: 11.5,
+    fontWeight: 600,
+    color: '#475467',
+    textAlign: 'left',
+    background: '#f9fafb',
+    borderBottom: '1px solid #eaecf0',
+    whiteSpace: 'nowrap',
+  };
+  const tdStyle: React.CSSProperties = { padding: '8px 10px', fontSize: 12.5, color: '#344054', borderBottom: '1px solid #f2f4f7' };
+
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        background: 'rgba(16, 24, 40, 0.45)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        zIndex: 80,
+        padding: 16,
+      }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          background: '#ffffff',
+          borderRadius: 12,
+          width: 'min(820px, 100%)',
+          maxHeight: '82vh',
+          display: 'flex',
+          flexDirection: 'column',
+          boxShadow: '0 20px 48px rgba(16, 24, 40, 0.25)',
+          overflow: 'hidden',
+        }}
+      >
+        <div style={{ padding: '14px 18px', borderBottom: '1px solid #eaecf0', display: 'flex', alignItems: 'flex-start', gap: 12 }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontSize: 15, fontWeight: 700, color: '#101828' }}>Stok Detayı</div>
+            <div style={{ fontSize: 12.5, color: '#667085', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {target.title}
+            </div>
+          </div>
+          <button type="button" onClick={onClose} style={{ ...outlineBtnStyle, padding: '4px 10px' }}>
+            ✕
+          </button>
+        </div>
+
+        <div style={{ padding: '12px 18px', display: 'flex', flexWrap: 'wrap', gap: 8, borderBottom: '1px solid #eaecf0' }}>
+          <button type="button" style={pillStyle(grade === '')} onClick={() => setGrade('')}>
+            Tümü · {total}
+          </button>
+          {target.gradeBreakdown.map((g) => (
+            <button key={g.grade} type="button" style={pillStyle(grade === g.grade)} onClick={() => setGrade(g.grade)}>
+              Derece {g.grade} · {g.qty}
+            </button>
+          ))}
+        </div>
+
+        <div style={{ overflowY: 'auto', flex: 1 }}>
+          {unitsQ.isLoading && <div style={{ padding: 18, fontSize: 13, color: '#667085' }}>Yükleniyor…</div>}
+          {unitsQ.isError && (
+            <div style={{ padding: 18, fontSize: 13, color: '#b42318' }}>Stok detayı yüklenemedi.</div>
+          )}
+          {unitsQ.data && unitsQ.data.items.length === 0 && (
+            <div style={{ padding: 18, fontSize: 13, color: '#667085' }}>Bu derecede stok kalemi bulunmuyor.</div>
+          )}
+          {unitsQ.data && unitsQ.data.items.length > 0 && (
+            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+              <thead>
+                <tr>
+                  <th style={thStyle}>Seri No</th>
+                  <th style={thStyle}>Barkod</th>
+                  <th style={thStyle}>Derece</th>
+                  <th style={thStyle}>Raf</th>
+                  <th style={thStyle}>SKU</th>
+                  <th style={thStyle}>Durum</th>
+                  <th style={thStyle}>KK Tarihi</th>
+                </tr>
+              </thead>
+              <tbody>
+                {unitsQ.data.items.map((u) => (
+                  <tr key={u.unitId}>
+                    <td className="mono" style={tdStyle}>{u.erpSerial}</td>
+                    <td className="mono" style={tdStyle}>{u.barcode ?? '—'}</td>
+                    <td style={{ ...tdStyle, fontWeight: 700 }}>{u.grade ?? '—'}</td>
+                    <td className="mono" style={tdStyle}>{u.locationCode ?? '—'}</td>
+                    <td className="mono" style={tdStyle}>{u.variantSku ?? '—'}</td>
+                    <td style={tdStyle}>{CONDITION_LABELS[u.conditionTag] ?? u.conditionTag}</td>
+                    <td style={tdStyle}>{u.qcCompletedAt ? new Date(u.qcCompletedAt).toLocaleDateString('tr-TR') : '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        {unitsQ.data && unitsQ.data.total > unitsQ.data.items.length && (
+          <div style={{ padding: '10px 18px', fontSize: 12, color: '#667085', borderTop: '1px solid #eaecf0' }}>
+            Toplam {unitsQ.data.total} kalemden ilk {unitsQ.data.items.length} tanesi gösteriliyor.
+          </div>
+        )}
+      </div>
     </div>
   );
 }
