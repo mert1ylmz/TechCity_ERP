@@ -14,10 +14,11 @@ import { QcPerformanceDashboard } from '../components/QcPerformanceDashboard';
 import { playScanBeep as playBeep } from '../utils/scanSound';
 import {
   PersonRef,
-  QC_GRADES,
   QC_GRADE_DESC,
+  QC_MAIN_GRADES,
   QC_RELEASE_DECISION_TR,
   QC_RELEASE_STATUS_TR,
+  QC_SUB_GRADES,
   QC_TRANSFER_STATUS_TR,
   UNIT_STATUS_TR,
 } from '../types';
@@ -272,6 +273,48 @@ function countQcWords(text: string): number {
 }
 
 const QC_NOTE_MAX_WORDS = 30;
+const QC_NOTE_MAX_CHARS = 30;
+
+/** Ana derece (A-E) seçimi; D ve E seçilince alt derece (D1-D5 / E1-E6) seçimi istenir. */
+function QcGradeFields({ value, onChange, idPrefix }: { value: string; onChange: (grade: string) => void; idPrefix: string }) {
+  const main = value.charAt(0);
+  const subs = main === 'D' || main === 'E' ? QC_SUB_GRADES[main] : null;
+  return (
+    <>
+      <div className="field">
+        <label htmlFor={`${idPrefix}-grade`}>Kalite Derecesi *</label>
+        <select id={`${idPrefix}-grade`} value={main} onChange={(e) => onChange(e.target.value)}>
+          {QC_MAIN_GRADES.map((g) => (
+            <option key={g} value={g}>
+              {g} — {QC_GRADE_DESC[g]}
+            </option>
+          ))}
+        </select>
+      </div>
+      {subs && (
+        <div className="field">
+          <label htmlFor={`${idPrefix}-sub-grade`}>{main} Alt Derecesi *</label>
+          <select
+            id={`${idPrefix}-sub-grade`}
+            value={subs.includes(value) ? value : ''}
+            onChange={(e) => onChange(e.target.value)}
+          >
+            <option value="" disabled>
+              Alt derece seçin
+            </option>
+            {subs.map((g) => (
+              <option key={g} value={g}>
+                {g} — {QC_GRADE_DESC[g]}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+    </>
+  );
+}
+
+const SUB_GRADE_REQUIRED_MSG = 'D veya E derecesi için alt kalite derecesini seçin (ör. D1, E2).';
 
 const CLIENT_WARRANTY_PATTERNS: RegExp[] = [
   /robot\s*s[üu]p[üu]rge/i,
@@ -1050,13 +1093,16 @@ export function QualityControl({ me }: { me: Me }) {
       return;
     }
     const trimmedNotes = notes.trim();
-    const wc = countQcWords(trimmedNotes);
-    if (!trimmedNotes) {
-      setError('Kalite kontrol yorumu girilmesi zorunludur.');
+    if (grade === 'D' || grade === 'E') {
+      setError(SUB_GRADE_REQUIRED_MSG);
       return;
     }
-    if (wc > QC_NOTE_MAX_WORDS) {
-      setError(`Kalite kontrol yorumu en fazla ${QC_NOTE_MAX_WORDS} kelime olabilir (şu an: ${wc} kelime).`);
+    if (!trimmedNotes) {
+      setError('Açıklama girilmesi zorunludur.');
+      return;
+    }
+    if (trimmedNotes.length > QC_NOTE_MAX_CHARS) {
+      setError(`Açıklama en fazla ${QC_NOTE_MAX_CHARS} karakter olabilir (şu an: ${trimmedNotes.length} karakter).`);
       return;
     }
     const wReq = checkUnitWarrantyRequired(activeUnit);
@@ -1243,6 +1289,10 @@ export function QualityControl({ me }: { me: Me }) {
     if (!correctingUnit) return;
     const trimmedNotes = corrNotes.trim();
     const wc = countQcWords(trimmedNotes);
+    if (corrGrade === 'D' || corrGrade === 'E') {
+      setError(SUB_GRADE_REQUIRED_MSG);
+      return;
+    }
     if (!trimmedNotes) {
       setError('Kalite kontrol yorumu girilmesi zorunludur.');
       return;
@@ -2993,34 +3043,26 @@ export function QualityControl({ me }: { me: Me }) {
                 })()}
 
                 <div className="row">
-                  <div className="field">
-                    <label>Kalite Derecesi *</label>
-                    <select value={grade} onChange={(e) => setGrade(e.target.value)}>
-                      {QC_GRADES.map((g) => (
-                        <option key={g} value={g}>
-                          {g} — {QC_GRADE_DESC[g] ?? g}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                  <QcGradeFields value={grade} onChange={setGrade} idPrefix="qc-inspect" />
                   <div className="field" style={{ flex: 2 }}>
                     <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span>QC Yorumu * (Zorunlu, En fazla {QC_NOTE_MAX_WORDS} kelime)</span>
+                      <span>Açıklama * (Zorunlu, en fazla {QC_NOTE_MAX_CHARS} karakter)</span>
                       <span
                         style={{
                           fontSize: 11.5,
                           fontWeight: 700,
-                          color: countQcWords(notes) > QC_NOTE_MAX_WORDS ? '#dc2626' : '#475569',
+                          color: notes.trim().length > QC_NOTE_MAX_CHARS ? '#dc2626' : '#475569',
                         }}
                       >
-                        {countQcWords(notes)} / {QC_NOTE_MAX_WORDS} kelime
+                        {notes.trim().length} / {QC_NOTE_MAX_CHARS} karakter
                       </span>
                     </label>
                     <input
                       required
+                      maxLength={QC_NOTE_MAX_CHARS}
                       value={notes}
                       onChange={(e) => setNotes(e.target.value)}
-                      placeholder="Kozmetik, kutu, aksesuar veya arıza/servis gözlemi (en fazla 30 kelime)…"
+                      placeholder="Kozmetik, kutu, aksesuar veya arıza/servis gözlemi…"
                     />
                   </div>
                 </div>
@@ -4585,16 +4627,7 @@ export function QualityControl({ me }: { me: Me }) {
             <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
               {correctingUnit.variant.product.name}. Eski kayıt silinmez; düzeltme kaydı eklenir. Derece değişirse yeni etiket yazdırılır.
             </p>
-            <div className="field">
-              <label>Kalite Derecesi</label>
-              <select value={corrGrade} onChange={(e) => setCorrGrade(e.target.value)}>
-                {QC_GRADES.map((g) => (
-                  <option key={g} value={g}>
-                    Derece {g}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <QcGradeFields value={corrGrade} onChange={setCorrGrade} idPrefix="qc-correct" />
             <div className="field">
               <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span>QC Yorumu * (Zorunlu, En fazla {QC_NOTE_MAX_WORDS} kelime)</span>

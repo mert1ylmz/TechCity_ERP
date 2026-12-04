@@ -4,14 +4,14 @@ import {
   BoxDamageLevel,
   BoxStatus,
   checkUnitWarrantyRequired,
-  countQcWords,
   DerivedCellFindings,
   fmtDateTime,
   formatDuration,
   PartIssueStatus,
   QC_GRADE_DESC,
-  QC_GRADES,
-  QC_NOTE_MAX_WORDS,
+  QC_MAIN_GRADES,
+  QC_NOTE_MAX_CHARS,
+  QC_SUB_GRADES,
   QcDecisionTree,
   QueueUnit,
 } from '../qcTypes';
@@ -68,6 +68,45 @@ interface ActiveInspectionPanelProps {
   onOpenPrintPreview: (labels: PrintableLabel[]) => void;
 }
 
+/** Ana derece (A-E) seçimi; D ve E seçilince alt derece (D1-D5 / E1-E6) seçimi istenir. */
+function QcGradeFields({ value, onChange }: { value: string; onChange: (grade: string) => void }) {
+  const main = value.charAt(0);
+  const subs = main === 'D' || main === 'E' ? QC_SUB_GRADES[main] : null;
+  return (
+    <>
+      <div className="field">
+        <label htmlFor="qc-grade-select">Kalite Derecesi *</label>
+        <select id="qc-grade-select" value={main} onChange={(e) => onChange(e.target.value)}>
+          {QC_MAIN_GRADES.map((g) => (
+            <option key={g} value={g}>
+              {g} — {QC_GRADE_DESC[g] ?? g}
+            </option>
+          ))}
+        </select>
+      </div>
+      {subs && (
+        <div className="field">
+          <label htmlFor="qc-sub-grade-select">{main} Alt Derecesi *</label>
+          <select
+            id="qc-sub-grade-select"
+            value={subs.includes(value) ? value : ''}
+            onChange={(e) => onChange(e.target.value)}
+          >
+            <option value="" disabled>
+              Alt derece seçin
+            </option>
+            {subs.map((g) => (
+              <option key={g} value={g}>
+                {g} — {QC_GRADE_DESC[g] ?? g}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+    </>
+  );
+}
+
 export function ActiveInspectionPanel({
   me,
   unit,
@@ -112,7 +151,8 @@ export function ActiveInspectionPanel({
   const damagedCount = statusVals.filter((v) => v === 'DAMAGED' || v === 'CRACKED').length;
   const missingCount = statusVals.filter((v) => v === 'MISSING').length;
   const markedCount = statusVals.length;
-  const wordCount = countQcWords(notes);
+  const noteLength = notes.trim().length;
+  const subGradeMissing = grade === 'D' || grade === 'E';
   const warrantyReq = checkUnitWarrantyRequired(unit);
   const cellsRemaining = Math.max(0, schemaProgress.total - schemaProgress.completed);
 
@@ -573,39 +613,31 @@ export function ActiveInspectionPanel({
         </div>
 
         <div className="row">
-          <div className="field">
-            <label htmlFor="qc-grade-select">Kalite Derecesi *</label>
-            <select id="qc-grade-select" value={grade} onChange={(e) => onGradeChange(e.target.value)}>
-              {QC_GRADES.map((g) => (
-                <option key={g} value={g}>
-                  {g} — {QC_GRADE_DESC[g] ?? g}
-                </option>
-              ))}
-            </select>
-          </div>
+          <QcGradeFields value={grade} onChange={onGradeChange} />
 
           <div className="field" style={{ flex: 2 }}>
             <label htmlFor="qc-notes-input" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span>QC Yorumu * (En fazla {QC_NOTE_MAX_WORDS} kelime)</span>
+              <span>Açıklama * (Zorunlu, en fazla {QC_NOTE_MAX_CHARS} karakter)</span>
               <span
                 style={{
                   fontSize: 11.5,
                   fontWeight: 700,
-                  color: wordCount > QC_NOTE_MAX_WORDS ? 'var(--danger)' : 'var(--muted)',
+                  color: noteLength > QC_NOTE_MAX_CHARS ? 'var(--danger)' : 'var(--muted)',
                 }}
               >
-                {wordCount} / {QC_NOTE_MAX_WORDS} kelime
+                {noteLength} / {QC_NOTE_MAX_CHARS} karakter
               </span>
             </label>
             <input
               id="qc-notes-input"
               required
+              maxLength={QC_NOTE_MAX_CHARS}
               value={notes}
               onChange={(e) => onNotesChange(e.target.value)}
               placeholder="Kozmetik, kutu, aksesuar veya arıza/servis gözlemi…"
             />
-            {wordCount > QC_NOTE_MAX_WORDS && (
-              <div className="field-error">Yorum {QC_NOTE_MAX_WORDS} kelime sınırını aşıyor.</div>
+            {noteLength > QC_NOTE_MAX_CHARS && (
+              <div className="field-error">Açıklama {QC_NOTE_MAX_CHARS} karakter sınırını aşıyor.</div>
             )}
           </div>
         </div>
@@ -642,8 +674,14 @@ export function ActiveInspectionPanel({
           <button
             type="submit"
             className="btn primary"
-            disabled={busy || !schemaProgress.allDone || wordCount > QC_NOTE_MAX_WORDS || !notes.trim()}
-            title={!schemaProgress.allDone ? `Önce kalan ${cellsRemaining} hücre kontrolünü tamamlayın` : undefined}
+            disabled={busy || !schemaProgress.allDone || noteLength > QC_NOTE_MAX_CHARS || !notes.trim() || subGradeMissing}
+            title={
+              !schemaProgress.allDone
+                ? `Önce kalan ${cellsRemaining} hücre kontrolünü tamamlayın`
+                : subGradeMissing
+                  ? 'Önce D/E alt kalite derecesini seçin'
+                  : undefined
+            }
           >
             <IconCheck size={16} />
             <span>{busy ? 'Kaydediliyor…' : `QC Tamamla ve Derece ${grade} Etiketi Bas`}</span>

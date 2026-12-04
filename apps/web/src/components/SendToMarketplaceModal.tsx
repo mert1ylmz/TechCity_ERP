@@ -25,6 +25,7 @@ interface PreparePublishResponse {
   effectiveBarcode: string;
   availableStock: number;
   httpsImageCount: number;
+  autoFetchedImages?: string[];
   supportsCatalogOfferMatch: boolean;
   recommendedMode: PublishMode;
   catalogMatches: Array<{
@@ -64,7 +65,7 @@ interface PreparePublishResponse {
     isRequired: boolean;
     currentValue?: string;
     currentValueId?: string;
-    source: 'LISTING_OVERRIDE' | 'VARIANT' | 'TITLE_INFERENCE' | 'CATEGORY_DEFAULT' | 'MISSING';
+    source: 'LISTING_OVERRIDE' | 'VARIANT' | 'PRODUCT_CARD' | 'TITLE_INFERENCE' | 'CATEGORY_DEFAULT' | 'AI_INFERRED' | 'MISSING';
     allowCustomValue: boolean;
     values: Array<{ id: string; name: string }>;
   }>;
@@ -105,8 +106,10 @@ const ALL_GRADES: QcGrade[] = ['A', 'B', 'C', 'D1', 'D2', 'D3'];
 const ATTR_SOURCE_LABEL: Record<string, string> = {
   LISTING_OVERRIDE: 'Ürüne Özel',
   VARIANT: 'Varyant Kartı',
+  PRODUCT_CARD: 'Ürün Kartından Otomatik',
   TITLE_INFERENCE: 'Başlıktan Otomatik',
   CATEGORY_DEFAULT: 'Kategori Şablonu',
+  AI_INFERRED: '✨ AI Otomatik',
   MISSING: 'Seçim Gerekli',
 };
 
@@ -140,7 +143,7 @@ export function SendToMarketplaceModal({
   const [catSearchText, setCatSearchText] = useState('');
   const [catSearchTrigger, setCatSearchTrigger] = useState('');
   const [attrValues, setAttrValues] = useState<Record<string, { value: string; valueId?: string }>>({});
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
 
   const [err, setErr] = useState('');
   const [okMsg, setOkMsg] = useState('');
@@ -234,6 +237,33 @@ export function SendToMarketplaceModal({
     }
     setAttrValues(nextAttrs);
   }, [prepareQ.data]);
+
+  const forceAutoFillMut = useMutation({
+    mutationFn: () =>
+      api<PreparePublishResponse>(`/marketplace/accounts/${accountId}/prepare-publish`, {
+        method: 'POST',
+        body: JSON.stringify({
+          variantId: isGroupMode ? undefined : selectedVariant?.id,
+          equivalenceGroupId: isGroupMode ? equivalenceGroup?.id : undefined,
+          externalCategoryId: pickedCategory?.id,
+          externalCategoryPath: pickedCategory?.path,
+          fillAllRequired: true,
+        }),
+      }),
+    onSuccess: (data) => {
+      qc.setQueryData(
+        [
+          'mp-prepare-publish',
+          accountId,
+          isGroupMode ? equivalenceGroup?.id : selectedVariant?.id,
+          pickedCategory?.id ?? '',
+        ],
+        data,
+      );
+      setErr('');
+    },
+    onError: (e: Error) => setErr(e.message),
+  });
 
   const quickPublishMut = useMutation({
     mutationFn: async () => {
@@ -468,19 +498,33 @@ export function SendToMarketplaceModal({
                 </span>
                 <span className={`badge ${p.httpsImageCount > 0 ? 'ok' : 'danger'}`}>
                   HTTPS Görsel: {p.httpsImageCount}
+                  {p.autoFetchedImages && p.autoFetchedImages.length > 0 ? ' (Web’den Çekildi ✓)' : ''}
                 </span>
               </div>
-              {p.supportsCatalogOfferMatch && (
-                <select
-                  className="sm"
-                  style={{ width: 'auto' }}
-                  value={publishMode}
-                  onChange={(e) => setPublishMode(e.target.value as PublishMode)}
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="sm primary"
+                  disabled={prepareQ.isFetching || forceAutoFillMut.isPending}
+                  onClick={() => forceAutoFillMut.mutate()}
+                  title="Ürün kartı, AI ve standart değerlerle tüm zorunlu özellikleri ve eksik görselleri tek tıkla doldurur"
                 >
-                  <option value="CATALOG_MATCH">Mod A · Kataloğa Bağla</option>
-                  <option value="NEW_CATALOG">Mod B · Yeni Ürün Aç</option>
-                </select>
-              )}
+                  {forceAutoFillMut.isPending || prepareQ.isFetching
+                    ? 'Dolduruluyor…'
+                    : '✨ Tümünü Otomatik Doldur'}
+                </button>
+                {p.supportsCatalogOfferMatch && (
+                  <select
+                    className="sm"
+                    style={{ width: 'auto' }}
+                    value={publishMode}
+                    onChange={(e) => setPublishMode(e.target.value as PublishMode)}
+                  >
+                    <option value="CATALOG_MATCH">Mod A · Kataloğa Bağla</option>
+                    <option value="NEW_CATALOG">Mod B · Yeni Ürün Aç</option>
+                  </select>
+                )}
+              </div>
             </div>
 
             {p.httpsImageCount === 0 && publishMode === 'NEW_CATALOG' && (
@@ -489,8 +533,63 @@ export function SendToMarketplaceModal({
               </div>
             )}
 
-            {/* Mod A Eşleşmeleri */}
-            {publishMode === 'CATALOG_MATCH' && p.catalogMatches.length > 0 && (
+            {/* Fiyat & Stok (Ana Tek Ekran) */}
+            <div className="row" style={{ marginBottom: 10 }}>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label>Satış Fiyatı (TRY) *</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  value={salePrice}
+                  onChange={(e) => setSalePrice(e.target.value)}
+                  placeholder="Örn. 1499.90"
+                />
+              </div>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label>Liste / Üstü Çizili Fiyat (Opsiyonel)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  value={listPrice}
+                  onChange={(e) => setListPrice(e.target.value)}
+                  placeholder="Örn. 1799.90"
+                />
+              </div>
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 8,
+                marginBottom: 12,
+              }}
+            >
+              <label className="check-inline" style={{ margin: 0, fontSize: 12.5 }}>
+                <input
+                  type="checkbox"
+                  checked={softLaunchZeroStock}
+                  onChange={(e) => setSoftLaunchZeroStock(e.target.checked)}
+                />
+                <span>İlk açılışta 0 stok ile aç (Soft Launch)</span>
+              </label>
+              <button
+                type="button"
+                className="sm"
+                onClick={() => setShowDetails((v) => !v)}
+              >
+                {showDetails
+                  ? 'Detayları Gizle'
+                  : `Özellik & Eşleştirmeleri Gör (${requiredList.length})`}
+              </button>
+            </div>
+
+            {/* Mod A Eşleşmeleri (yalnızca Mod A seçili ve detay açıksa ya da elle seçilecekse) */}
+            {publishMode === 'CATALOG_MATCH' && p.catalogMatches.length > 0 && showDetails && (
               <div className="sub-card" style={{ marginBottom: 12 }}>
                 <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>
                   Mevcut Katalog Eşleşmesi (Buybox)
@@ -521,11 +620,11 @@ export function SendToMarketplaceModal({
               </div>
             )}
 
-            {/* Satır İçi Marka Seçimi (yalnızca çözümlenemediyse) */}
-            {publishMode === 'NEW_CATALOG' && p.brand.status === 'NEEDS_SELECTION' && (
+            {/* Marka Seçimi (çözümlenemediyse veya kullanıcı düzenlemek isterse) */}
+            {publishMode === 'NEW_CATALOG' && (!brandOk || showDetails) && p.brand.status !== 'OPTIONAL' && (
               <div className="sub-card" style={{ marginBottom: 12 }}>
                 <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>
-                  Marka Eşleşmesi Seçin ({p.brand.brandName || 'Marka'})
+                  Marka Eşleşmesi ({p.brand.brandName || 'Marka'})
                 </div>
                 {p.brand.candidates.length > 0 && (
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
@@ -552,12 +651,18 @@ export function SendToMarketplaceModal({
               </div>
             )}
 
-            {/* Satır İçi Kategori Seçimi (yalnızca eşleştirilmemişse) */}
-            {publishMode === 'NEW_CATALOG' && p.category.status === 'NEEDS_SELECTION' && (
+            {/* Kategori Seçimi (çözümlenemediyse veya kullanıcı değiştirmek isterse) */}
+            {publishMode === 'NEW_CATALOG' && (!catOk || showDetails) && (
               <div className="sub-card" style={{ marginBottom: 12 }}>
                 <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>
-                  Kategori Eşleştir ({p.category.erpCategoryName})
+                  Kategori Eşleştirmesi ({p.category.erpCategoryName})
                 </div>
+                {(pickedCategory?.path || p.category.externalCategoryPath) && (
+                  <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
+                    Seçili: <code>{pickedCategory?.id || p.category.externalCategoryId}</code> —{' '}
+                    {pickedCategory?.path || p.category.externalCategoryPath}
+                  </div>
+                )}
                 <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
                   <input
                     value={catSearchText}
@@ -568,7 +673,7 @@ export function SendToMarketplaceModal({
                         setCatSearchTrigger(catSearchText.trim() || ' ');
                       }
                     }}
-                    placeholder="Pazaryeri kategorisi ara…"
+                    placeholder="Farklı pazaryeri kategorisi ara…"
                     style={{ flex: 1 }}
                   />
                   <button
@@ -579,36 +684,38 @@ export function SendToMarketplaceModal({
                     {catSearchQ.isFetching ? 'Aranıyor…' : 'Ara'}
                   </button>
                 </div>
-                <div style={{ maxHeight: 150, overflowY: 'auto', display: 'grid', gap: 4 }}>
-                  {(catSearchQ.data ?? p.category.suggestions).map((s) => (
-                    <button
-                      key={s.externalCategoryId}
-                      type="button"
-                      onClick={() => setPickedCategory({ id: s.externalCategoryId, path: s.path })}
-                      style={{
-                        textAlign: 'left',
-                        padding: '6px 9px',
-                        borderRadius: 6,
-                        border:
-                          pickedCategory?.id === s.externalCategoryId
-                            ? '1px solid var(--accent)'
-                            : '1px solid var(--border)',
-                        background:
-                          pickedCategory?.id === s.externalCategoryId
-                            ? 'var(--accent-soft)'
-                            : 'var(--surface)',
-                        fontSize: 12,
-                      }}
-                    >
-                      <code>{s.externalCategoryId}</code> — {s.path} {s.isLeaf ? '✓' : ''}
-                    </button>
-                  ))}
-                </div>
+                {(catSearchQ.data ?? p.category.suggestions).length > 0 && (
+                  <div style={{ maxHeight: 150, overflowY: 'auto', display: 'grid', gap: 4 }}>
+                    {(catSearchQ.data ?? p.category.suggestions).map((s) => (
+                      <button
+                        key={s.externalCategoryId}
+                        type="button"
+                        onClick={() => setPickedCategory({ id: s.externalCategoryId, path: s.path })}
+                        style={{
+                          textAlign: 'left',
+                          padding: '6px 9px',
+                          borderRadius: 6,
+                          border:
+                            (pickedCategory?.id || p.category.externalCategoryId) === s.externalCategoryId
+                              ? '1px solid var(--accent)'
+                              : '1px solid var(--border)',
+                          background:
+                            (pickedCategory?.id || p.category.externalCategoryId) === s.externalCategoryId
+                              ? 'var(--accent-soft)'
+                              : 'var(--surface)',
+                          fontSize: 12,
+                        }}
+                      >
+                        <code>{s.externalCategoryId}</code> — {s.path} {s.isLeaf ? '✓' : ''}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
-            {/* Ürüne Özel Zorunlu Özellikler */}
-            {publishMode === 'NEW_CATALOG' && requiredList.length > 0 && (
+            {/* Zorunlu Özellikler (varsayılan gizli; sadece eksik varsa veya kullanıcı açarsa görünür) */}
+            {publishMode === 'NEW_CATALOG' && requiredList.length > 0 && (!attrsOk || showDetails) && (
               <div className="sub-card" style={{ marginBottom: 12 }}>
                 <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8 }}>
                   Zorunlu Kategori Özellikleri ({requiredReadyCount}/{requiredList.length} hazır)
@@ -665,61 +772,11 @@ export function SendToMarketplaceModal({
               </div>
             )}
 
-            {/* Fiyat & Stok */}
-            <div className="row" style={{ marginBottom: 10 }}>
-              <div className="field" style={{ marginBottom: 0 }}>
-                <label>Satış Fiyatı (TRY) *</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  value={salePrice}
-                  onChange={(e) => setSalePrice(e.target.value)}
-                  placeholder="Örn. 1499.90"
-                />
-              </div>
-              <div className="field" style={{ marginBottom: 0 }}>
-                <label>Liste / Üstü Çizili Fiyat (Opsiyonel)</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  value={listPrice}
-                  onChange={(e) => setListPrice(e.target.value)}
-                  placeholder="Örn. 1799.90"
-                />
-              </div>
-            </div>
-
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: 8,
-                marginBottom: 12,
-              }}
-            >
-              <label className="check-inline" style={{ margin: 0, fontSize: 12.5 }}>
-                <input
-                  type="checkbox"
-                  checked={softLaunchZeroStock}
-                  onChange={(e) => setSoftLaunchZeroStock(e.target.checked)}
-                />
-                <span>İlk açılışta 0 stok ile aç (Soft Launch)</span>
-              </label>
-              <button
-                type="button"
-                className="sm"
-                onClick={() => setShowAdvanced((v) => !v)}
-              >
-                {showAdvanced ? 'Gelişmiş Ayarları Gizle' : 'Gelişmiş (SKU / Barkod / KK)'}
-              </button>
-            </div>
-
-            {showAdvanced && (
+            {showDetails && (
               <div className="sub-card" style={{ marginBottom: 12 }}>
+                <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8 }}>
+                  SKU, Barkod &amp; Stok Ayarları
+                </div>
                 <div className="row" style={{ marginBottom: 8 }}>
                   <div className="field" style={{ marginBottom: 0 }}>
                     <label>Pazaryeri SKU</label>

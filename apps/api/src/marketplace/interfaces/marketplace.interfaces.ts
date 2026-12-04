@@ -97,6 +97,7 @@ export interface NormalizedOfferPayload {
   externalProductId: string;
   externalSku: string;
   barcode: string;
+  title?: string;
   salePrice: number;
   listPrice?: number;
   quantity: number;

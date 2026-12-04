@@ -7,12 +7,11 @@ import {
   CheckpointTemplate,
   checkUnitWarrantyRequired,
   computeGradeFromSteps,
-  countQcWords,
   DEFAULT_QC_TREE,
   DerivedCellFindings,
   fmtDateTime,
   PartIssueStatus,
-  QC_NOTE_MAX_WORDS,
+  QC_NOTE_MAX_CHARS,
   QcDecisionTree,
   QueueUnit,
   UNIT_STATUS_TR,
@@ -308,13 +307,16 @@ export function InspectTab({
     }
 
     const trimmedNotes = notes.trim();
-    const wc = countQcWords(trimmedNotes);
-    if (!trimmedNotes) {
-      setInlineError('Kalite kontrol yorumu girilmesi zorunludur.');
+    if (grade === 'D' || grade === 'E') {
+      setInlineError('D veya E derecesi için alt kalite derecesini seçin (ör. D1, E2).');
       return;
     }
-    if (wc > QC_NOTE_MAX_WORDS) {
-      setInlineError(`Kalite kontrol yorumu en fazla ${QC_NOTE_MAX_WORDS} kelime olabilir (şu an: ${wc} kelime).`);
+    if (!trimmedNotes) {
+      setInlineError('Açıklama girilmesi zorunludur.');
+      return;
+    }
+    if (trimmedNotes.length > QC_NOTE_MAX_CHARS) {
+      setInlineError(`Açıklama en fazla ${QC_NOTE_MAX_CHARS} karakter olabilir (şu an: ${trimmedNotes.length} karakter).`);
       return;
     }
 

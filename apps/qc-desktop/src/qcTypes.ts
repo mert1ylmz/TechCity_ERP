@@ -208,6 +208,14 @@ export const QC_GRADES = [
   'E6',
 ] as const;
 
+/** Personelin seçtiği ana dereceler. D ve E için alt derece seçimi zorunludur. */
+export const QC_MAIN_GRADES = ['A', 'B', 'C', 'D', 'E'] as const;
+
+export const QC_SUB_GRADES: Record<'D' | 'E', string[]> = {
+  D: ['D1', 'D2', 'D3', 'D4', 'D5'],
+  E: ['E1', 'E2', 'E3', 'E4', 'E5', 'E6'],
+};
+
 export const QC_GRADE_DESC: Record<string, string> = {
   A: 'Sıfır kutu, her şey sıfır',
   B: 'Kutu hasarlı ama ürün sıfır',
@@ -246,11 +254,7 @@ export const GRADE_STYLE_MAP: Record<string, { bg: string; color: string; border
   E6: { bg: '#fef2f2', color: '#991b1b', border: '#dc2626' },
 };
 
-export const QC_NOTE_MAX_WORDS = 30;
-
-export function countQcWords(text: string): number {
-  return text.trim().split(/\s+/).filter(Boolean).length;
-}
+export const QC_NOTE_MAX_CHARS = 30;
 
 export const CLIENT_WARRANTY_PATTERNS: RegExp[] = [
   /robot\s*s[üu]p[üu]rge/i,

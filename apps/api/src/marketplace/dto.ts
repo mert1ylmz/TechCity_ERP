@@ -465,6 +465,10 @@ export class PrepareQuickPublishDto {
   @IsOptional()
   @IsString()
   externalCategoryPath?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  fillAllRequired?: boolean;
 }
 
 export class QuickPublishDto {

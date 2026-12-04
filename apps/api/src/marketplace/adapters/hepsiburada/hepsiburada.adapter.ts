@@ -62,15 +62,26 @@ export class HepsiburadaAdapter
 
   private extractHbErrors(data: unknown): string[] {
     if (!data || typeof data !== 'object') return [];
-    const rawErrors = (data as Record<string, unknown>).errors;
-    if (!Array.isArray(rawErrors)) return [];
+    const objRoot = data as Record<string, unknown>;
+    const rawErrors = Array.isArray(objRoot.errors)
+      ? objRoot.errors
+      : Array.isArray((objRoot.data as Record<string, unknown> | undefined)?.errors)
+        ? ((objRoot.data as Record<string, unknown>).errors as unknown[])
+        : null;
+    if (!rawErrors) return [];
     return rawErrors
       .map((e) => {
         if (typeof e === 'string') return e;
         if (e && typeof e === 'object') {
           const obj = e as Record<string, unknown>;
-          const msg = typeof obj.message === 'string' ? obj.message : JSON.stringify(obj);
-          return obj.line != null ? `Satır ${obj.line}: ${msg}` : msg;
+          const nestedErrs = Array.isArray(obj.errors) ? obj.errors.map((x) => String(x)).join(', ') : '';
+          const msg =
+            (typeof obj.message === 'string' && obj.message) ||
+            nestedErrs ||
+            JSON.stringify(obj);
+          const skuTag = obj.merchantSku || obj.hepsiburadaSku ? ` (${String(obj.merchantSku || obj.hepsiburadaSku)})` : '';
+          const lineTag = obj.elementNo != null ? obj.elementNo : obj.line;
+          return lineTag != null ? `Satır ${lineTag}${skuTag}: ${msg}` : `${skuTag ? skuTag.trim() + ' ' : ''}${msg}`;
         }
         return String(e);
       })
@@ -83,7 +94,7 @@ export class HepsiburadaAdapter
     idempotencyKey: string,
   ): Promise<BatchSubmissionResult> {
     const creds = await this.loadCredentials(accountId);
-    const mid = encodeURIComponent(creds.merchantId);
+    const mpopBase = (creds.baseUrl || this.defaultMpopBase).replace(/\/$/, '');
     const { job } = await this.outbox.enqueue({
       accountId,
       jobType: 'HB_OFFER_ATTACH',
@@ -96,28 +107,36 @@ export class HepsiburadaAdapter
       },
     });
 
+    const hasHbSku = /^HB[A-Z0-9]{6,}$/i.test((offer.externalProductId || '').trim());
     const body = [
       {
-        hepsiburadaSku: offer.externalProductId || offer.externalSku,
+        merchant: creds.merchantId,
         merchantSku: offer.externalSku,
-        price: Number(offer.salePrice.toFixed(2)),
-        availableStock: Math.max(0, Math.floor(offer.quantity)),
-        dispatchTime: 2,
+        productName: offer.title || offer.externalSku,
+        ...(offer.barcode ? { barcode: offer.barcode } : {}),
+        ...(hasHbSku ? { hbSku: offer.externalProductId.trim() } : {}),
+        stock: String(Math.max(0, Math.floor(offer.quantity))),
+        price: offer.salePrice.toFixed(2),
       },
     ];
 
     const res = await this.requestJson<Record<string, unknown>>(
       accountId,
       'POST',
-      `${this.listingBase}/listings/merchantid/${mid}/inventory-uploads`,
+      `${mpopBase}/product/api/products/fastlisting`,
       body,
       job.id,
     );
 
     const hbErrors = this.extractHbErrors(res.data);
-    if (!res.ok || hbErrors.length > 0) {
-      const errorMessage = hbErrors.join(' | ') || res.errorMessage || `HTTP ${res.status}`;
-      const nonRetryable = hbErrors.length > 0 || (res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429);
+    const topSuccessFalse = res.data && typeof res.data === 'object' && res.data.success === false;
+    const topMsg = res.data && typeof res.data === 'object' && typeof res.data.message === 'string' ? res.data.message : '';
+    if (!res.ok || hbErrors.length > 0 || topSuccessFalse) {
+      const errorMessage = hbErrors.join(' | ') || topMsg || res.errorMessage || `HTTP ${res.status}`;
+      const nonRetryable =
+        hbErrors.length > 0 ||
+        Boolean(topSuccessFalse) ||
+        (res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429);
       await this.outbox.recordFailure(job.id, errorMessage, { nonRetryable });
       return {
         syncJobId: job.id,
@@ -128,9 +147,15 @@ export class HepsiburadaAdapter
       };
     }
 
-    const uploadId = String(res.data?.id ?? '');
-    await this.outbox.markSubmitted(job.id, uploadId);
-    return { syncJobId: job.id, externalBatchId: uploadId, submittedCount: 1, status: 'SUBMITTED' };
+    const nestedData =
+      res.data?.data && typeof res.data.data === 'object'
+        ? (res.data.data as Record<string, unknown>)
+        : undefined;
+    const trackingId = String(
+      nestedData?.trackingId ?? res.data?.trackingId ?? res.data?.id ?? `hb-fast-${Date.now()}`,
+    );
+    await this.outbox.markSubmitted(job.id, trackingId);
+    return { syncJobId: job.id, externalBatchId: trackingId, submittedCount: 1, status: 'SUBMITTED' };
   }
 
   async validateConnection(accountId: string): Promise<{ ok: boolean; message?: string }> {
@@ -445,18 +470,36 @@ export class HepsiburadaAdapter
       throw new BadRequestException(res.errorMessage || 'Hepsiburada batch durumu sorgulanamadı.');
     }
     const rawStatus = String(res.data?.status ?? 'IN_PROGRESS').toUpperCase();
-    const hbErrors = this.extractHbErrors(res.data);
+    const rawErrors = Array.isArray(res.data?.errors) ? res.data.errors : [];
     const status: 'IN_PROGRESS' | 'COMPLETED' | 'FAILED' =
       rawStatus.includes('FAIL') || rawStatus.includes('ERROR')
         ? 'FAILED'
         : rawStatus.includes('DONE') || rawStatus.includes('PROCESSED') || rawStatus.includes('COMPLET')
           ? 'COMPLETED'
           : 'IN_PROGRESS';
-    const itemResults = hbErrors.map((msg) => ({
-      barcode: '',
-      success: false,
-      errorMessage: msg,
-    }));
+    const itemResults = rawErrors.map((entry) => {
+      if (entry && typeof entry === 'object') {
+        const obj = entry as Record<string, unknown>;
+        const sku = String(obj.merchantSku || obj.hepsiburadaSku || '').trim();
+        const nestedErrs = Array.isArray(obj.errors) ? obj.errors.map((x) => String(x)).join(', ') : '';
+        const msg =
+          (typeof obj.message === 'string' && obj.message) ||
+          nestedErrs ||
+          JSON.stringify(obj);
+        return {
+          barcode: sku,
+          success: false,
+          errorMessage: msg.includes('ListingNotFound')
+            ? `${msg} (Ürün henüz Hepsiburada satıcı kataloğunda eşleştirilmemiş)`
+            : msg,
+        };
+      }
+      return {
+        barcode: '',
+        success: false,
+        errorMessage: String(entry),
+      };
+    });
     return { status, itemResults };
   }
 

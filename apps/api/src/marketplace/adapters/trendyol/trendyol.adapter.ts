@@ -8,6 +8,7 @@ import {
   ExternalAttributeDef,
   ExternalBrand,
   ExternalCategoryNode,
+  ExternalProductStatus,
   ICatalogAdapter,
   IInventoryPriceAdapter,
   IInvoiceAdapter,
@@ -593,6 +594,89 @@ export class TrendyolAdapter
     const batchId = String(res.data?.batchRequestId ?? '');
     await this.outbox.markSubmitted(job.id, batchId);
     return { syncJobId: job.id, externalBatchId: batchId, submittedCount: products.length, status: 'SUBMITTED' };
+  }
+
+  async getProductStatus(
+    accountId: string,
+    externalBarcodes: string[],
+  ): Promise<ExternalProductStatus[]> {
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+    const unique = Array.from(new Set(externalBarcodes.map((b) => b.trim()).filter(Boolean))).slice(0, 40);
+    const results: ExternalProductStatus[] = [];
+
+    for (const barcode of unique) {
+      const res = await this.requestJson<Record<string, unknown>>(
+        accountId,
+        'GET',
+        `/integration/product/sellers/${sid}/products?barcode=${encodeURIComponent(barcode)}`,
+      );
+      if (!res.ok) {
+        results.push({
+          barcode,
+          status: 'UNKNOWN',
+          reason: res.errorMessage || `Trendyol durum sorgusu başarısız (HTTP ${res.status ?? 'NETWORK'})`,
+        });
+        continue;
+      }
+
+      const content = Array.isArray(res.data?.content) ? res.data.content : [];
+      if (content.length === 0) {
+        results.push({
+          barcode,
+          status: 'UNKNOWN',
+          reason: 'Trendyol satıcı panelinde henüz görünmüyor',
+        });
+        continue;
+      }
+
+      const item = (content[0] ?? {}) as Record<string, unknown>;
+      const approved = Boolean(item.approved);
+      const onSale = Boolean(item.onSale);
+      const rejected = Boolean(item.rejected);
+      const blacklisted = Boolean(item.blacklisted);
+      const rejectDetails = Array.isArray(item.rejectReasonDetails)
+        ? (item.rejectReasonDetails as Array<Record<string, unknown>>)
+            .map((d) => [d.rejectReason, d.rejectReasonDetail].filter(Boolean).join(': '))
+            .filter(Boolean)
+            .join(' | ')
+        : '';
+
+      if (rejected) {
+        results.push({
+          barcode,
+          status: 'REJECTED',
+          reason: rejectDetails || 'Trendyol tarafından reddedildi (onay/belge gerekli olabilir)',
+        });
+      } else if (blacklisted) {
+        results.push({
+          barcode,
+          status: 'REJECTED',
+          reason:
+            (typeof item.blacklistReason === 'string' && item.blacklistReason) ||
+            'Trendyol kara listesinde (belge/orijinallik kontrolü)',
+        });
+      } else if (approved && onSale) {
+        results.push({
+          barcode,
+          status: 'APPROVED',
+        });
+      } else if (approved && !onSale) {
+        results.push({
+          barcode,
+          status: 'PAUSED',
+          reason: 'Onaylı — Satışa Kapalı (Stok 0 veya Pasif)',
+        });
+      } else {
+        results.push({
+          barcode,
+          status: 'PENDING',
+          reason: 'Trendyol Onay / Kontrol Sürecinde (48 saat)',
+        });
+      }
+    }
+
+    return results;
   }
 
   private async loadCredentials(accountId: string): Promise<TrendyolCredentials> {

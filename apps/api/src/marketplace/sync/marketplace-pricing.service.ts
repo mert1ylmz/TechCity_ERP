@@ -43,14 +43,23 @@ export class MarketplacePricingService {
     variant?: { salePrice?: Prisma.Decimal | number | string | null; listPrice?: Prisma.Decimal | number | string | null } | null;
     equivalenceGroup?: { unifiedSalePrice?: Prisma.Decimal | number | string | null } | null;
   }): ComputedListingPrice {
-    const rule = (listing.priceRuleJson ?? {}) as PriceRuleConfig;
+    const rule = (listing.priceRuleJson ?? {}) as PriceRuleConfig & {
+      fixedPrice?: number;
+      listPrice?: number;
+    };
     const rawBase =
       listing.equivalenceGroup?.unifiedSalePrice ?? listing.variant?.salePrice ?? 0;
     const basePrice = Number(rawBase) || 0;
 
     let computedPrice = basePrice;
-    if (typeof rule.manualOverridePrice === 'number' && rule.manualOverridePrice > 0) {
-      computedPrice = rule.manualOverridePrice;
+    const overrideSale =
+      typeof rule.manualOverridePrice === 'number' && rule.manualOverridePrice > 0
+        ? rule.manualOverridePrice
+        : typeof rule.fixedPrice === 'number' && rule.fixedPrice > 0
+          ? rule.fixedPrice
+          : 0;
+    if (overrideSale > 0) {
+      computedPrice = overrideSale;
     } else if (basePrice > 0) {
       const cargo = Number(rule.fixedCargoCost ?? 0) || 0;
       const markupPct = Number(rule.extraMarkupPct ?? 0) || 0;
@@ -65,10 +74,14 @@ export class MarketplacePricingService {
     }
 
     computedPrice = Number(Math.max(0, computedPrice).toFixed(2));
-    const rawListPrice =
-      (typeof rule.manualOverrideListPrice === 'number' && rule.manualOverrideListPrice > 0
+    const overrideList =
+      typeof rule.manualOverrideListPrice === 'number' && rule.manualOverrideListPrice > 0
         ? rule.manualOverrideListPrice
-        : Number(listing.variant?.listPrice ?? 0)) || computedPrice;
+        : typeof rule.listPrice === 'number' && rule.listPrice > 0
+          ? rule.listPrice
+          : 0;
+    const rawListPrice =
+      (overrideList > 0 ? overrideList : Number(listing.variant?.listPrice ?? 0)) || computedPrice;
     const listPrice = Number(Math.max(computedPrice, rawListPrice).toFixed(2));
 
     if (computedPrice <= 0) {

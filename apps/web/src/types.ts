@@ -116,6 +116,14 @@ export const QC_RELEASE_DECISION_TR: Record<string, string> = {
 
 export const QC_GRADES = ['A', 'B', 'C', 'D', 'D1', 'D2', 'D3', 'D4', 'D5', 'E', 'E1', 'E2', 'E3', 'E4', 'E5', 'E6'] as const;
 
+/** Personelin seçtiği ana dereceler. D ve E için alt derece seçimi zorunludur. */
+export const QC_MAIN_GRADES = ['A', 'B', 'C', 'D', 'E'] as const;
+
+export const QC_SUB_GRADES: Record<'D' | 'E', string[]> = {
+  D: ['D1', 'D2', 'D3', 'D4', 'D5'],
+  E: ['E1', 'E2', 'E3', 'E4', 'E5', 'E6'],
+};
+
 export const QC_GRADE_DESC: Record<string, string> = {
   A: 'Sıfır kutu, her şey sıfır',
   B: 'Kutu hasarlı ama ürün sıfır',

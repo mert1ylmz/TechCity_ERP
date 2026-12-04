@@ -162,6 +162,7 @@ export class MarketplacePublishService {
         externalProductId: listing.externalProductId || effectiveBarcode || '',
         externalSku: effectiveSku || '',
         barcode: effectiveBarcode || '',
+        title: product.name,
         salePrice: priceCalc.computedPrice,
         listPrice: priceCalc.listPrice,
         quantity,
@@ -747,6 +748,109 @@ export class MarketplacePublishService {
     return { checked: submitted.length, completed, failed, inProgress };
   }
 
+  async syncProductStatuses(accountId: string, auditCtx?: AuditContext) {
+    const account = await this.prisma.marketplaceAccount.findUnique({ where: { id: accountId } });
+    if (!account) {
+      throw new NotFoundException(`Pazaryeri hesabı bulunamadı: ${accountId}`);
+    }
+
+    const polledJobs = await this.pollSubmittedJobs(accountId, auditCtx);
+    const adapter = this.registry.getAdapter(account.channel);
+
+    let checkedCount = 0;
+    let updatedCount = 0;
+    const summary = { active: 0, pending: 0, rejected: 0, paused: 0 };
+
+    if (adapter.getProductStatus) {
+      const listings = await this.prisma.marketplaceListing.findMany({
+        where: {
+          accountId,
+          externalBarcode: { not: null },
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: 40,
+      });
+
+      const barcodes = Array.from(
+        new Set(listings.map((l) => l.externalBarcode?.trim()).filter((b): b is string => Boolean(b))),
+      );
+
+      if (barcodes.length > 0) {
+        const statuses = await adapter.getProductStatus(accountId, barcodes);
+        checkedCount = statuses.length;
+        const statusByBarcode = new Map(statuses.map((s) => [s.barcode.trim(), s]));
+
+        for (const l of listings) {
+          const bc = l.externalBarcode?.trim();
+          if (!bc) continue;
+          const st = statusByBarcode.get(bc);
+          if (!st) continue;
+
+          if (st.status === 'APPROVED') {
+            summary.active += 1;
+            await this.prisma.marketplaceListing.update({
+              where: { id: l.id },
+              data: { listingStatus: MarketplaceListingStatus.ACTIVE, lastError: null },
+            });
+            updatedCount += 1;
+          } else if (st.status === 'PENDING') {
+            summary.pending += 1;
+            await this.prisma.marketplaceListing.update({
+              where: { id: l.id },
+              data: {
+                listingStatus: MarketplaceListingStatus.PENDING_APPROVAL,
+                lastError: st.reason || 'Pazaryeri onay / kontrol sürecinde (48 saat)',
+              },
+            });
+            updatedCount += 1;
+          } else if (st.status === 'REJECTED') {
+            summary.rejected += 1;
+            await this.prisma.marketplaceListing.update({
+              where: { id: l.id },
+              data: {
+                listingStatus: MarketplaceListingStatus.REJECTED,
+                lastError: st.reason || 'Pazaryeri tarafından reddedildi',
+              },
+            });
+            updatedCount += 1;
+          } else if (st.status === 'PAUSED') {
+            summary.paused += 1;
+            await this.prisma.marketplaceListing.update({
+              where: { id: l.id },
+              data: {
+                listingStatus: MarketplaceListingStatus.PAUSED,
+                lastError: st.reason || null,
+              },
+            });
+            updatedCount += 1;
+          } else if (st.reason && l.listingStatus === MarketplaceListingStatus.PENDING_APPROVAL) {
+            await this.prisma.marketplaceListing.update({
+              where: { id: l.id },
+              data: { lastError: st.reason },
+            });
+            updatedCount += 1;
+          }
+        }
+      }
+    }
+
+    if (auditCtx) {
+      await this.audit.log(auditCtx, 'MARKETPLACE_PRODUCT_STATUS_SYNC', 'MarketplaceAccount', accountId, undefined, {
+        polledJobs,
+        checkedCount,
+        updatedCount,
+        summary,
+      });
+    }
+
+    return {
+      polledJobs,
+      checkedCount,
+      updatedCount,
+      summary,
+    };
+  }
+
   async prepareQuickPublish(
     accountId: string,
     params: {
@@ -754,6 +858,7 @@ export class MarketplacePublishService {
       equivalenceGroupId?: string;
       externalCategoryId?: string;
       externalCategoryPath?: string;
+      fillAllRequired?: boolean;
     },
   ) {
     const account = await this.prisma.marketplaceAccount.findUnique({ where: { id: accountId } });
@@ -929,6 +1034,16 @@ export class MarketplacePublishService {
               autoMatched: true,
               candidates: candidates.slice(0, 8),
             };
+          } else if (candidates.length > 0 && account.channel === MarketplaceChannel.TRENDYOL) {
+            brandResolution = {
+              status: 'RESOLVED',
+              brandId: product.brandId,
+              brandName: product.brand.name,
+              externalBrandId: candidates[0].externalBrandId,
+              externalBrandName: candidates[0].name,
+              autoMatched: true,
+              candidates: candidates.slice(0, 8),
+            };
           } else {
             brandResolution = {
               status: account.channel === MarketplaceChannel.TRENDYOL ? 'NEEDS_SELECTION' : 'OPTIONAL',
@@ -1026,12 +1141,20 @@ export class MarketplacePublishService {
         walk(tree, '');
         flat.sort((a, b) => b.score - a.score || a.path.length - b.path.length);
         categoryResolution.suggestions = flat.slice(0, 8).map(({ score: _s, ...rest }) => rest);
+        if (categoryResolution.suggestions.length > 0) {
+          const bestCat =
+            categoryResolution.suggestions.find((s) => s.isLeaf) ??
+            categoryResolution.suggestions[0];
+          categoryResolution.status = 'RESOLVED';
+          categoryResolution.externalCategoryId = bestCat.externalCategoryId;
+          categoryResolution.externalCategoryPath = bestCat.path;
+        }
       } catch {
         // Kategori ağacı çekilemezse boş öneri ile döner
       }
     }
 
-    // 3. Özellik Çözümleme (3 Katman + Akıllı Başlık Çıkarımı)
+    // 3. Özellik Çözümleme (3 Katman + Ürün/Marka Kartı + Akıllı Başlık Çıkarımı + AI)
     const targetExtCatId = categoryResolution.externalCategoryId;
     const requiredAttributes: Array<{
       externalAttributeId: string;
@@ -1039,7 +1162,14 @@ export class MarketplacePublishService {
       isRequired: boolean;
       currentValue?: string;
       currentValueId?: string;
-      source: 'LISTING_OVERRIDE' | 'VARIANT' | 'TITLE_INFERENCE' | 'CATEGORY_DEFAULT' | 'MISSING';
+      source:
+        | 'LISTING_OVERRIDE'
+        | 'VARIANT'
+        | 'PRODUCT_CARD'
+        | 'TITLE_INFERENCE'
+        | 'CATEGORY_DEFAULT'
+        | 'AI_INFERRED'
+        | 'MISSING';
       allowCustomValue: boolean;
       values: Array<{ id: string; name: string }>;
     }> = [];
@@ -1081,8 +1211,14 @@ export class MarketplacePublishService {
 
           let currentValue: string | undefined = ovVal;
           let currentValueId: string | undefined = ovValId;
-          let source: 'LISTING_OVERRIDE' | 'VARIANT' | 'TITLE_INFERENCE' | 'CATEGORY_DEFAULT' | 'MISSING' =
-            ovVal || ovValId ? 'LISTING_OVERRIDE' : 'MISSING';
+          let source:
+            | 'LISTING_OVERRIDE'
+            | 'VARIANT'
+            | 'PRODUCT_CARD'
+            | 'TITLE_INFERENCE'
+            | 'CATEGORY_DEFAULT'
+            | 'AI_INFERRED'
+            | 'MISSING' = ovVal || ovValId ? 'LISTING_OVERRIDE' : 'MISSING';
 
           if (source === 'MISSING') {
             const erpValRaw =
@@ -1093,6 +1229,31 @@ export class MarketplacePublishService {
             if (erpVal) {
               currentValue = erpVal;
               source = 'VARIANT';
+            }
+          }
+
+          if (source === 'MISSING') {
+            const extracted = this.extractProductCardAttribute(
+              attr,
+              {
+                name: product.name,
+                model: product.model,
+                description: product.description,
+                enrichmentData: product.enrichmentData,
+              },
+              { name: variant.name, attributes: variant.attributes },
+              product.brand
+                ? {
+                    originCountry: product.brand.originCountry,
+                    warrantyMonths: product.brand.warrantyMonths,
+                    defaultAttributes: product.brand.defaultAttributes,
+                  }
+                : null,
+            );
+            if (extracted?.value) {
+              currentValue = extracted.value;
+              currentValueId = extracted.valueId;
+              source = 'PRODUCT_CARD';
             }
           }
 
@@ -1138,6 +1299,44 @@ export class MarketplacePublishService {
             values: (attr.values ?? []).slice(0, 150),
           });
         }
+
+        // Eksik kalan zorunlu özellikleri Gemini AI ile otomatik tamamla
+        const missingForAi = requiredAttributes.filter(
+          (a) => a.isRequired && a.source === 'MISSING',
+        );
+        if (missingForAi.length > 0 && process.env.NODE_ENV !== 'test') {
+          const aiFilled = await this.aiInferMissingAttributes(
+            {
+              name: product.name,
+              brandName: product.brand?.name,
+              model: product.model,
+              description: product.description,
+              barcode: effectiveBarcode,
+            },
+            missingForAi,
+          );
+          for (const ra of requiredAttributes) {
+            const hit = aiFilled[ra.externalAttributeId];
+            if (hit?.value) {
+              ra.currentValue = hit.value;
+              ra.currentValueId = hit.valueId;
+              ra.source = 'AI_INFERRED';
+            }
+          }
+        }
+
+        if (params.fillAllRequired !== false) {
+          for (const ra of requiredAttributes) {
+            if (ra.isRequired && (!ra.currentValue?.trim() && !ra.currentValueId?.trim())) {
+              const fb = this.pickSafeFallbackValue(ra, product.model);
+              if (fb) {
+                ra.currentValue = fb.value;
+                ra.currentValueId = fb.valueId;
+                ra.source = 'AI_INFERRED';
+              }
+            }
+          }
+        }
       } catch {
         // Özellikler alınamazsa boş döner
       }
@@ -1146,21 +1345,43 @@ export class MarketplacePublishService {
     const rawImages = [product.imageUrl, ...(product.images ?? [])]
       .filter((u): u is string => Boolean(u?.trim()))
       .filter((u, idx, arr) => arr.indexOf(u) === idx);
-    const httpsImageCount = rawImages.filter((u) => /^https:\/\//i.test(u)).length;
+    let httpsImages = rawImages.filter((u) => /^https:\/\//i.test(u));
+    let autoFetchedImages: string[] = [];
+
+    if (httpsImages.length === 0 && process.env.NODE_ENV !== 'test') {
+      autoFetchedImages = await this.autoFetchProductImages(
+        product.id,
+        `${product.brand?.name ?? ''} ${product.name} ${effectiveBarcode}`.trim(),
+      );
+      if (autoFetchedImages.length > 0) {
+        httpsImages = autoFetchedImages;
+      }
+    }
+
+    const httpsImageCount = httpsImages.length;
 
     const existingPriceRule = (existingListing?.priceRuleJson ?? {}) as Record<string, unknown>;
+    const existingFixed =
+      typeof existingPriceRule.manualOverridePrice === 'number' && existingPriceRule.manualOverridePrice > 0
+        ? existingPriceRule.manualOverridePrice
+        : typeof existingPriceRule.fixedPrice === 'number' && existingPriceRule.fixedPrice > 0
+          ? existingPriceRule.fixedPrice
+          : 0;
     const suggestedSalePrice =
-      typeof existingPriceRule.fixedPrice === 'number' && existingPriceRule.fixedPrice > 0
-        ? existingPriceRule.fixedPrice
+      existingFixed > 0
+        ? existingFixed
         : eqGroup?.unifiedSalePrice != null && Number(eqGroup.unifiedSalePrice) > 0
           ? Number(eqGroup.unifiedSalePrice)
           : variant.salePrice != null && Number(variant.salePrice) > 0
             ? Number(variant.salePrice)
             : 0;
-    const suggestedListPrice =
-      typeof existingPriceRule.listPrice === 'number' && existingPriceRule.listPrice > 0
-        ? existingPriceRule.listPrice
-        : undefined;
+    const existingList =
+      typeof existingPriceRule.manualOverrideListPrice === 'number' && existingPriceRule.manualOverrideListPrice > 0
+        ? existingPriceRule.manualOverrideListPrice
+        : typeof existingPriceRule.listPrice === 'number' && existingPriceRule.listPrice > 0
+          ? existingPriceRule.listPrice
+          : undefined;
+    const suggestedListPrice = existingList;
 
     return {
       account: {
@@ -1175,6 +1396,7 @@ export class MarketplacePublishService {
       effectiveBarcode,
       availableStock,
       httpsImageCount,
+      autoFetchedImages,
       supportsCatalogOfferMatch,
       recommendedMode,
       catalogMatches,
@@ -1320,9 +1542,13 @@ export class MarketplacePublishService {
     };
 
     const priceRuleJson = {
-      mode: 'FIXED',
-      fixedPrice: Number(dto.salePrice),
-      ...(dto.listPrice && Number(dto.listPrice) > 0 ? { listPrice: Number(dto.listPrice) } : {}),
+      ...(existingListing?.priceRuleJson && typeof existingListing.priceRuleJson === 'object'
+        ? (existingListing.priceRuleJson as Record<string, unknown>)
+        : {}),
+      manualOverridePrice: Number(dto.salePrice),
+      ...(dto.listPrice && Number(dto.listPrice) > 0
+        ? { manualOverrideListPrice: Number(dto.listPrice) }
+        : {}),
     };
 
     const listing = existingListing
@@ -1482,5 +1708,395 @@ export class MarketplacePublishService {
       succeeded,
       needsAttention,
     };
+  }
+
+  private normalizeTrKey(raw: string): string {
+    return raw
+      .toLocaleLowerCase('tr-TR')
+      .replace(/ğ/g, 'g')
+      .replace(/ü/g, 'u')
+      .replace(/ş/g, 's')
+      .replace(/ı/g, 'i')
+      .replace(/ö/g, 'o')
+      .replace(/ç/g, 'c')
+      .replace(/[^a-z0-9]/g, '');
+  }
+
+  private matchAllowedAttributeValue(
+    attr: ExternalAttributeDef,
+    candidate: string,
+  ): { value: string; valueId?: string } {
+    const clean = candidate.trim();
+    if (!attr.values || attr.values.length === 0) {
+      return { value: clean };
+    }
+    const cleanLow = clean.toLocaleLowerCase('tr-TR');
+    const cleanFold = this.normalizeTrKey(clean);
+    const exact = attr.values.find(
+      (v) => v.name.trim().toLocaleLowerCase('tr-TR') === cleanLow || this.normalizeTrKey(v.name) === cleanFold,
+    );
+    if (exact) return { value: exact.name, valueId: exact.id };
+    return { value: clean };
+  }
+
+  private extractProductCardAttribute(
+    attr: ExternalAttributeDef,
+    product: {
+      name: string;
+      model?: string | null;
+      description?: string | null;
+      enrichmentData?: unknown;
+    },
+    variant: {
+      name?: string | null;
+      attributes?: unknown;
+    },
+    brand: {
+      originCountry?: string | null;
+      warrantyMonths?: number | null;
+      defaultAttributes?: unknown;
+    } | null,
+  ): { value: string; valueId?: string } | null {
+    const attrKey = this.normalizeTrKey(attr.name);
+
+    // 1. Variant.attributes + Brand.defaultAttributes + Product.enrichmentData düzleştirilmiş anahtar havuzu
+    const flatMap = new Map<string, string>();
+    const absorbObj = (obj: unknown) => {
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+      for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+        if (v == null) continue;
+        if (typeof v === 'object' && !Array.isArray(v)) {
+          absorbObj(v);
+        } else if (!Array.isArray(v)) {
+          const s = String(v).trim();
+          if (s) flatMap.set(this.normalizeTrKey(k), s);
+        }
+      }
+    };
+    absorbObj(brand?.defaultAttributes);
+    absorbObj(product.enrichmentData);
+    absorbObj(variant.attributes);
+
+    const directHit = flatMap.get(attrKey);
+    if (directHit) {
+      return this.matchAllowedAttributeValue(attr, directHit);
+    }
+
+    // 2. Eş Anlamlı Alanlar (Renk, Menşei, Garanti Süresi, Model)
+    const lookupAliases = (aliases: string[]): string | undefined => {
+      for (const al of aliases) {
+        const val = flatMap.get(this.normalizeTrKey(al));
+        if (val) return val;
+      }
+      return undefined;
+    };
+
+    if (attrKey === 'renk' || attrKey === 'webcolor' || attrKey === 'color') {
+      const fromMap = lookupAliases(['renk', 'color', 'colour', 'webcolor', 'urununrengi']);
+      if (fromMap) return this.matchAllowedAttributeValue(attr, fromMap);
+
+      const textLow = `${product.name} ${variant.name ?? ''} ${product.description ?? ''}`.toLocaleLowerCase('tr-TR');
+      const colorTable: Array<[RegExp, string[]]> = [
+        [/\b(siyah|black|midnight|uzay grisi)\b/i, ['Siyah', 'Black']],
+        [/\b(beyaz|white|starlight)\b/i, ['Beyaz', 'White']],
+        [/\b(gri|gray|grey|antrasit)\b/i, ['Gri', 'Gray']],
+        [/\b(mavi|blue|gök mavisi|açık mavi)\b/i, ['Mavi', 'Blue']],
+        [/\b(lacivert|navy)\b/i, ['Lacivert', 'Navy']],
+        [/\b(kırmızı|kirmizi|red)\b/i, ['Kırmızı', 'Red']],
+        [/\b(yeşil|yesil|green|mint)\b/i, ['Yeşil', 'Green']],
+        [/\b(pembe|pink|rose|rosegold)\b/i, ['Pembe', 'Pink']],
+        [/\b(mor|purple|violet|lila)\b/i, ['Mor', 'Purple']],
+        [/\b(sarı|sari|yellow)\b/i, ['Sarı', 'Yellow']],
+        [/\b(turuncu|orange)\b/i, ['Turuncu', 'Orange']],
+        [/\b(altın|altin|gold)\b/i, ['Altın', 'Gold']],
+        [/\b(gümüş|gumus|silver)\b/i, ['Gümüş', 'Silver']],
+        [/\b(bej|beige|krem)\b/i, ['Bej', 'Beige']],
+        [/\b(kahverengi|brown)\b/i, ['Kahverengi', 'Brown']],
+      ];
+      for (const [rx, candidates] of colorTable) {
+        if (!rx.test(textLow)) continue;
+        if (attr.values && attr.values.length > 0) {
+          for (const c of candidates) {
+            const matched = attr.values.find(
+              (v) => v.name.trim().toLocaleLowerCase('tr-TR') === c.toLocaleLowerCase('tr-TR'),
+            );
+            if (matched) return { value: matched.name, valueId: matched.id };
+          }
+        }
+        return { value: candidates[0] };
+      }
+    }
+
+    if (attrKey.includes('mensei') || attrKey === 'origin' || attrKey === 'origincountry') {
+      const rawOrigin = lookupAliases(['mensei', 'origin', 'origincountry', 'uretimyeri']) ?? brand?.originCountry?.trim();
+      if (rawOrigin) {
+        const originNorm = this.normalizeTrKey(rawOrigin);
+        const countryCodeMap: Record<string, string[]> = {
+          cin: ['CN', 'Çin'],
+          china: ['CN', 'Çin'],
+          cn: ['CN', 'Çin'],
+          turkiye: ['TR', 'Türkiye'],
+          turkey: ['TR', 'Türkiye'],
+          tr: ['TR', 'Türkiye'],
+          guneykore: ['KR', 'Güney Kore'],
+          kore: ['KR', 'Güney Kore'],
+          southkorea: ['KR', 'Güney Kore'],
+          kr: ['KR', 'Güney Kore'],
+          almanya: ['DE', 'Almanya'],
+          germany: ['DE', 'Almanya'],
+          de: ['DE', 'Almanya'],
+          abd: ['US', 'Amerika', 'ABD'],
+          usa: ['US', 'Amerika', 'ABD'],
+          us: ['US', 'Amerika', 'ABD'],
+          japonya: ['JP', 'Japonya'],
+          japan: ['JP', 'Japonya'],
+          jp: ['JP', 'Japonya'],
+          vietnam: ['VN', 'Vietnam'],
+          vn: ['VN', 'Vietnam'],
+          tayvan: ['TW', 'Tayvan'],
+          taiwan: ['TW', 'Tayvan'],
+          tw: ['TW', 'Tayvan'],
+          hindistan: ['IN', 'Hindistan'],
+          india: ['IN', 'Hindistan'],
+          in: ['IN', 'Hindistan'],
+        };
+        const aliases = countryCodeMap[originNorm] ?? [rawOrigin];
+        if (attr.values && attr.values.length > 0) {
+          for (const al of aliases) {
+            const matched = attr.values.find(
+              (v) =>
+                v.name.trim().toLocaleLowerCase('tr-TR') === al.toLocaleLowerCase('tr-TR') ||
+                this.normalizeTrKey(v.name) === this.normalizeTrKey(al),
+            );
+            if (matched) return { value: matched.name, valueId: matched.id };
+          }
+        }
+        return { value: aliases[0] };
+      }
+    }
+
+    if (attrKey.includes('garantisuresi') || attrKey === 'garanti' || attrKey === 'warranty') {
+      const rawWarranty = lookupAliases(['garantisuresi', 'garanti', 'warranty', 'warrantymonths']);
+      const months =
+        rawWarranty && /^\d+$/.test(rawWarranty)
+          ? Number(rawWarranty)
+          : brand?.warrantyMonths && brand.warrantyMonths > 0
+            ? brand.warrantyMonths
+            : undefined;
+      if (months) {
+        const candidates =
+          months % 12 === 0
+            ? [`${months / 12} Yıl`, `${months} Ay`]
+            : [`${months} Ay`];
+        if (attr.values && attr.values.length > 0) {
+          for (const c of candidates) {
+            const matched = attr.values.find(
+              (v) => this.normalizeTrKey(v.name) === this.normalizeTrKey(c),
+            );
+            if (matched) return { value: matched.name, valueId: matched.id };
+          }
+        }
+        return { value: candidates[0] };
+      }
+      if (rawWarranty) return this.matchAllowedAttributeValue(attr, rawWarranty);
+    }
+
+    if (attrKey === 'model' && product.model?.trim()) {
+      return this.matchAllowedAttributeValue(attr, product.model.trim());
+    }
+
+    // 3. Var / Yok (Boolean) Özelliklerin Ürün Adı ve Açıklamadan Çıkarımı
+    const hasVar = attr.values?.some((v) => v.name.trim().toLocaleLowerCase('tr-TR') === 'var');
+    if (hasVar) {
+      const fullText = `${product.name} ${variant.name ?? ''} ${product.description ?? ''}`.toLocaleLowerCase('tr-TR');
+      const boolRules: Array<[string, RegExp]> = [
+        ['mikrofon', /\b(mikrofon|mikrofonlu|mic|handsfree|tws|görüşme)\b/i],
+        ['aktifgurultuonleme', /\b(anc|aktif gürültü|noise cancel|gürültü engelleme)\b/i],
+        ['bluetooth', /\b(bluetooth|tws|kablosuz|bt\s*5)\b/i],
+        ['dokunmatik', /\b(dokunmatik|touch|touchscreen|touch control|dokunarak)\b/i],
+        ['suyadayanikli', /\b(ipx\d|ip6\d|ip5\d|suya dayanıklı|su geçirmez|waterproof)\b/i],
+        ['kablosuzsarj', /\b(kablosuz şarj|wireless charg|magsafe|\bqi\b)\b/i],
+      ];
+      for (const [ruleKey, rx] of boolRules) {
+        if (attrKey.includes(ruleKey) && rx.test(fullText)) {
+          return this.matchAllowedAttributeValue(attr, 'Var');
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private async aiInferMissingAttributes(
+    product: {
+      name: string;
+      brandName?: string | null;
+      model?: string | null;
+      description?: string | null;
+      barcode?: string;
+    },
+    missingAttrs: Array<{
+      externalAttributeId: string;
+      name: string;
+      allowCustomValue: boolean;
+      values: Array<{ id: string; name: string }>;
+    }>,
+  ): Promise<Record<string, { value: string; valueId?: string }>> {
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey || missingAttrs.length === 0) return {};
+
+    try {
+      const promptSpec = missingAttrs.map((a) => ({
+        id: a.externalAttributeId,
+        name: a.name,
+        allowCustomValue: a.allowCustomValue,
+        allowedValues: a.values.slice(0, 120).map((v) => v.name),
+      }));
+
+      const prompt = [
+        'Sen uzman bir e-ticaret katalog yöneticisisin. Verilen marka, model, ürün adı, açıklama ve kendi ürün bilgin ile listedeki TÜM eksik pazaryeri özelliklerini eksiksiz doldur.',
+        `Ürün Adı: ${product.name}`,
+        product.brandName ? `Marka: ${product.brandName}` : '',
+        product.model ? `Model: ${product.model}` : '',
+        product.barcode ? `Barkod: ${product.barcode}` : '',
+        product.description ? `Açıklama: ${product.description.slice(0, 800)}` : '',
+        'Doldurulacak zorunlu özellikler:',
+        JSON.stringify(promptSpec),
+        'Kesin Kurallar:',
+        '1. Çıktı SADECE geçerli bir JSON objesi olsun: { "<id>": "<değer>" }.',
+        '2. Listedeki HER id için mutlaka bir değer döndür, hiçbir zorunlu alanı boş bırakma.',
+        '3. Bir özelliğin allowedValues dizisi boş değilse ve allowCustomValue false ise MUTLAKA allowedValues içinden birebir eşleşen en uygun değeri seç. Kesin bilgi yoksa allowedValues içindeki en güvenli standart seçeneği (ör. "Belirtilmemiş", "Standart", "Yok", "2 Yıl", "CN", "Siyah" vb.) seç.',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      let parsed: Record<string, unknown> | null = null;
+      for (const modelName of ['gemini-2.5-flash', 'gemini-2.0-flash']) {
+        try {
+          const res = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [{ parts: [{ text: prompt }] }],
+                generationConfig: {
+                  temperature: 0.1,
+                  responseMimeType: 'application/json',
+                },
+              }),
+              signal: AbortSignal.timeout(12_000),
+            },
+          );
+          if (!res.ok) continue;
+          const json = (await res.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          };
+          const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+          if (!rawText) continue;
+          const cleanJson = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+          parsed = JSON.parse(cleanJson) as Record<string, unknown>;
+          if (parsed && typeof parsed === 'object') break;
+        } catch {
+          // sonraki modele geç
+        }
+      }
+      if (!parsed) return {};
+
+      const out: Record<string, { value: string; valueId?: string }> = {};
+
+      for (const attr of missingAttrs) {
+        const val = parsed[attr.externalAttributeId];
+        if (val == null) continue;
+        const valStr = String(val).trim();
+        if (!valStr) continue;
+
+        if (attr.values.length > 0) {
+          const valLow = valStr.toLocaleLowerCase('tr-TR');
+          const valNorm = this.normalizeTrKey(valStr);
+          const exact =
+            attr.values.find(
+              (v) =>
+                v.name.trim().toLocaleLowerCase('tr-TR') === valLow ||
+                this.normalizeTrKey(v.name) === valNorm,
+            ) ??
+            attr.values.find((v) => {
+              const vn = this.normalizeTrKey(v.name);
+              return vn.length >= 2 && (vn.includes(valNorm) || valNorm.includes(vn));
+            });
+          if (exact) {
+            out[attr.externalAttributeId] = { value: exact.name, valueId: exact.id };
+          } else if (attr.allowCustomValue) {
+            out[attr.externalAttributeId] = { value: valStr };
+          }
+        } else {
+          out[attr.externalAttributeId] = { value: valStr };
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  private pickSafeFallbackValue(
+    attr: {
+      name: string;
+      allowCustomValue: boolean;
+      values: Array<{ id: string; name: string }>;
+    },
+    model?: string | null,
+  ): { value: string; valueId?: string } | null {
+    if (attr.values.length > 0) {
+      const preferredOrder = ['belirtilmemis', 'standart', 'yok', 'diger', '2yil', 'cn', 'siyah'];
+      for (const pref of preferredOrder) {
+        const hit = attr.values.find((v) => this.normalizeTrKey(v.name) === pref);
+        if (hit) return { value: hit.name, valueId: hit.id };
+      }
+      return { value: attr.values[0].name, valueId: attr.values[0].id };
+    }
+    if (attr.allowCustomValue) {
+      const key = this.normalizeTrKey(attr.name);
+      if (key === 'model' && model?.trim()) return { value: model.trim() };
+      return { value: 'Standart' };
+    }
+    return null;
+  }
+
+  private async autoFetchProductImages(productId: string, query: string): Promise<string[]> {
+    const serperKey = process.env.SERPER_API_KEY?.trim();
+    if (!serperKey || !query.trim()) return [];
+
+    try {
+      const res = await fetch('https://google.serper.dev/images', {
+        method: 'POST',
+        headers: {
+          'X-API-KEY': serperKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ q: query.trim(), gl: 'tr', hl: 'tr', num: 8 }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) return [];
+      const data = (await res.json()) as { images?: Array<{ imageUrl?: string }> };
+      const urls = (data.images ?? [])
+        .map((img) => img.imageUrl?.trim() ?? '')
+        .filter((u) => /^https:\/\//i.test(u) && !/\.svg(\?|$)/i.test(u) && !u.includes('gstatic.com'))
+        .filter((u, idx, arr) => arr.indexOf(u) === idx)
+        .slice(0, 3);
+
+      if (urls.length > 0 && typeof this.prisma.product?.update === 'function') {
+        await this.prisma.product.update({
+          where: { id: productId },
+          data: {
+            imageUrl: urls[0],
+            images: urls,
+          },
+        });
+      }
+      return urls;
+    } catch {
+      return [];
+    }
   }
 }

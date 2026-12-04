@@ -239,6 +239,15 @@ export class MarketplaceController {
     return this.publishSvc.bulkQuickPublish(id, dto, ctx);
   }
 
+  @RequirePermissions('marketplace.manage')
+  @Post('accounts/:id/sync-product-statuses')
+  syncProductStatuses(
+    @Param('id', ParseUUIDPipe) id: string,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.publishSvc.syncProductStatuses(id, ctx);
+  }
+
   // ── Kategori, Marka ve Özellik Eşleştirme (Faz 2) ──
   @RequirePermissions('marketplace.read')
   @Get('accounts/:id/external-categories')
