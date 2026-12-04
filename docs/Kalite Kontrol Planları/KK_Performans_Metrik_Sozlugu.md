@@ -77,3 +77,19 @@
 - 30 sn altı muayene ("çok kısa — doğrulanmalı").
 - Eksik zaman damgası / negatif süre.
 - Kayıtlar otomatik silinmez veya düzeltilmez; yalnızca işaretlenir.
+
+---
+
+## 3. KK Masaüstü — "Performansım" (kişisel ekran) kuralları
+
+Onay: Mert, 04.12.2026. Plan: `ki_isel_performans_ve_grafik_sistemi_geli_tirme_plan.md`.
+
+- Uç: `GET /api/qc/my-performance?days=7|30|90|0`. Personel kimliği **yalnızca oturumdan** alınır; istemciden personel kimliği kabul edilmez. Başka bir dönem değeri gelirse 30 gün kullanılır. Özel tarih aralığı bilerek yok (dar aralıkla dolaylı kimlik tespitini önlemek için).
+- Süre tanımları ERP paneliyle **aynı motordan** gelir (aktif işlem süresi, mesai/mola kuralları, gece kalan ürün).
+- **Diğer personeller ortalaması:** Oturum sahibi hariç tutulur, ürün ağırlıklıdır. Yalnızca kategoride **en az 3 farklı diğer personel ve en az 10 ürün** varsa gösterilir; aksi hâlde "Karşılaştırma için yeterli veri yok". Yanıtta başka personelin adı, kimliği veya bireysel süresi bulunmaz.
+- Sıralama tarafsızdır (personelin o kategoride tamamladığı ürün sayısı). Liderlik tablosu yoktur.
+- Kısa süre "daha kısa" (nötr), uzun süre "daha uzun" (uyarı tonu, suçlayıcı değil) olarak yazılır; kalite sonucuyla karıştırılmaz.
+- Kalite: Tekrar işlem kaydı yoksa "Veri mevcut değil".
+- Boşta kalma / mesai analizi masaüstünde **gösterilmez** (yöneticiye özel).
+- Panel her sekmenin üstünde sürekli görünür. Kapatılınca tek satırlık özet kalır (tercih cihazda hatırlanır). İçerik: özet değerler, en çok çalışılan 3 kategoride ben / diğerleri karşılaştırması, son 12 haftanın haftalık ortalama aktif süresi (ürün olmayan haftada sıfır çizilmez).
+- Gün sonu kuralı: Önceki günden elinde ürün kalan personele kırmızı uyarı; paydosa 30 dk kala elinde açık ürün varsa hatırlatma gösterilir.

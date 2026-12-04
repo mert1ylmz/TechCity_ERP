@@ -2,17 +2,18 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { api, AuthMe, checkApiHealth, getToken, setToken } from './api';
 import { AppShell } from './components/AppShell';
-import { KpiStrip } from './components/KpiStrip';
 import { DirectPrinterSettingsModal, LabelPrintModal, PrintableLabel } from './components/LabelPrintModal';
 import { LoginView } from './components/LoginView';
+import { MyPerformancePanel } from './components/MyPerformancePanel';
 import { QcCardModal } from './components/QcCardModal';
 import { ReassignVariantModal } from './components/ReassignVariantModal';
+import { ShiftReminder } from './components/ShiftReminder';
 import { InspectTab } from './components/tabs/InspectTab';
 import { InventoryTab } from './components/tabs/InventoryTab';
 import { useUiFeedback } from './context/UiFeedbackContext';
 import {
   useInvalidateQcWorkflow,
-  useQcBenchmark,
+  useMyPerformance,
   useQcCheckpoints,
   useQcConsumables,
   useQcMyRequests,
@@ -26,6 +27,7 @@ import { QueueUnit, TabKey } from './qcTypes';
 import { getDirectPrinterConfig } from './utils/directPrint';
 
 const DENSITY_KEY = 'qc_desktop_density';
+const PERF_DAYS_KEY = 'qc_desktop_perf_days';
 
 export function App() {
   const qc = useQueryClient();
@@ -35,6 +37,14 @@ export function App() {
   const [me, setMe] = useState<AuthMe | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [tab, setTab] = useState<TabKey>('inspect');
+  const [perfDays, setPerfDays] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem(PERF_DAYS_KEY));
+      return [7, 30, 90].includes(v) ? v : 30;
+    } catch {
+      return 30;
+    }
+  });
   const [compactMode, setCompactMode] = useState<boolean>(() => {
     try {
       return localStorage.getItem(DENSITY_KEY) === 'compact';
@@ -107,7 +117,7 @@ export function App() {
   const releasesQ = useQcReleases(enabled);
   const returnsQ = useQcReturns(enabled);
   const whStaffQ = useWarehouseStaff(enabled);
-  const benchmarkQ = useQcBenchmark(enabled);
+  const perfQ = useMyPerformance(enabled, perfDays);
   const checkpointsQ = useQcCheckpoints(enabled);
   const requestsQ = useQcMyRequests(enabled);
   const consumablesQ = useQcConsumables(enabled);
@@ -286,11 +296,21 @@ export function App() {
       onOpenPrinterSettings={() => setPrinterSettingsOpen(true)}
       onLogout={() => void handleLogout()}
     >
-      <KpiStrip
-        benchmark={benchmarkQ.data}
-        isLoading={benchmarkQ.isLoading}
-        inspectCount={myInspectQueue.length}
-        releaseCount={myReleaseQueue.length}
+      <ShiftReminder today={perfQ.data?.today} onGoInventory={() => void handleTabChange('inventory')} />
+
+      <MyPerformancePanel
+        data={perfQ.data}
+        isLoading={perfQ.isLoading}
+        error={perfQ.error as Error | null}
+        days={perfDays}
+        onDaysChange={(d) => {
+          setPerfDays(d);
+          try {
+            localStorage.setItem(PERF_DAYS_KEY, String(d));
+          } catch {
+            /* tercih kaydedilemezse varsayılan kullanılır */
+          }
+        }}
       />
 
       {tab === 'inspect' && (

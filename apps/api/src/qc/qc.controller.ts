@@ -446,6 +446,13 @@ export class QcController {
     return this.svc.acceptReturnToWarehouse(user, ctx, id);
   }
 
+  /** KK masaüstü "Performansım": yalnızca oturum sahibinin verisi + anonim kategori ortalamaları. */
+  @RequirePermissions('qc.read')
+  @Get('my-performance')
+  getMyPerformance(@CurrentUser() user: AuthUser, @Query('days') days?: string) {
+    return this.analytics.getMyPerformance(user.id, days !== undefined && days !== '' ? Number(days) : undefined);
+  }
+
   @RequirePermissions('qc.read')
   @Get('my-benchmark')
   getMyBenchmark(@CurrentUser() user: AuthUser) {

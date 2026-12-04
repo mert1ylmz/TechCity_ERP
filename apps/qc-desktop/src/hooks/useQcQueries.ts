@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
 import type {
   CheckpointTemplate,
-  QcBenchmark,
+  MyPerformance,
   QcConsumableItem,
   QcMaterialRequestRow,
   QueueUnit,
@@ -19,7 +19,7 @@ export const QC_QUERY_KEYS = {
   releases: ['qc-releases'] as const,
   returns: ['qc-returns'] as const,
   whStaff: ['qc-wh-staff'] as const,
-  benchmark: ['qc-benchmark'] as const,
+  myPerformance: ['qc-my-performance'] as const,
   checkpoints: ['qc-checkpoints'] as const,
   requests: ['qc-requests'] as const,
   consumables: ['qc-consumables'] as const,
@@ -70,12 +70,13 @@ export function useWarehouseStaff(enabled: boolean) {
   });
 }
 
-export function useQcBenchmark(enabled: boolean) {
-  return useQuery<QcBenchmark>({
-    queryKey: QC_QUERY_KEYS.benchmark,
-    queryFn: () => api<QcBenchmark>('/qc/my-benchmark'),
+export function useMyPerformance(enabled: boolean, days: number) {
+  return useQuery<MyPerformance>({
+    queryKey: [...QC_QUERY_KEYS.myPerformance, days],
+    queryFn: () => api<MyPerformance>(`/qc/my-performance?days=${days}`),
     enabled,
     staleTime: 30_000,
+    refetchInterval: 60_000,
   });
 }
 
@@ -124,7 +125,7 @@ export function useInvalidateQcWorkflow() {
         targets.push(QC_QUERY_KEYS.transfers, QC_QUERY_KEYS.queue);
       }
       if (scope === 'all' || scope === 'inspect') {
-        targets.push(QC_QUERY_KEYS.queue, QC_QUERY_KEYS.benchmark, QC_QUERY_KEYS.releases);
+        targets.push(QC_QUERY_KEYS.queue, QC_QUERY_KEYS.myPerformance, QC_QUERY_KEYS.releases);
       }
       if (scope === 'all' || scope === 'release') {
         targets.push(QC_QUERY_KEYS.queue, QC_QUERY_KEYS.releases);

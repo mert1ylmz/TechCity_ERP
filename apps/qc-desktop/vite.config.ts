@@ -11,5 +11,9 @@ export default defineConfig({
   server: {
     port: 5179,
     strictPort: true,
+    // Tarayıcıda geliştirme için: API adresi http://localhost:5179/api yapılırsa CORS'a takılmadan API'ye iletilir
+    proxy: {
+      '/api': 'http://localhost:3000',
+    },
   },
 });

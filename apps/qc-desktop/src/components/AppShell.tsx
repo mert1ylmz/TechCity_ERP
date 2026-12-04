@@ -148,7 +148,7 @@ export function AppShell({
               onClick={onToggleCompact}
               title="Görünüm yoğunluğunu değiştir (Rahat / Kompakt)"
             >
-              {compactMode ? 'Kompakt' : 'Rahat'}
+              Görünüm: {compactMode ? 'Kompakt' : 'Rahat'}
             </button>
 
             <button type="button" className="btn sm" onClick={onRefresh} disabled={refreshing}>

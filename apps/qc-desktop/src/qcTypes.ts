@@ -118,11 +118,50 @@ export interface StaffMember {
   roles: string[];
 }
 
-export interface QcBenchmark {
-  myAvgSeconds: number;
-  myCompletedCount: number;
-  teamAvgSeconds: number;
-  teamCompletedCount: number;
+export type SampleLevel = 'INSUFFICIENT' | 'PRELIMINARY' | 'RELIABLE';
+export type OthersComparisonStatus = 'SUFFICIENT' | 'INSUFFICIENT_STAFF' | 'INSUFFICIENT_PRODUCTS' | 'NO_DATA';
+
+/** GET /qc/my-performance — yalnızca oturum sahibinin verisi + anonim kategori ortalamaları. */
+export interface MyPerformance {
+  period: { days: number; from: string | null; to: string };
+  today: {
+    shiftStart: string | null;
+    shiftEnd: string | null;
+    openUnitCount: number;
+    overnightUnits: Array<{ erpSerial: string; productName: string; startedAt: string }>;
+  };
+  summary: {
+    completedCount: number;
+    averageActiveSeconds: number | null;
+    medianActiveSeconds: number | null;
+    sampleLevel: SampleLevel;
+    todayCompletedCount: number;
+    todayAverageActiveSeconds: number | null;
+    quality: {
+      available: boolean;
+      reworkRate: number | null;
+      firstPassRate: number | null;
+      verifiedStaffErrorCount: number | null;
+    };
+  };
+  categories: Array<{
+    categoryId: string;
+    categoryName: string;
+    categoryPath: string[];
+    myCompletedCount: number;
+    myAverageActiveSeconds: number | null;
+    myMedianActiveSeconds: number | null;
+    mySampleLevel: SampleLevel;
+    othersAverageActiveSeconds: number | null;
+    othersMedianActiveSeconds: number | null;
+    differencePercent: number | null;
+    comparisonAvailable: boolean;
+    comparisonStatus: OthersComparisonStatus;
+    targetMinutes: number | null;
+    withinTargetPct: number | null;
+  }>;
+  weeklyTrend: Array<{ weekStart: string; completedCount: number; avgActiveSeconds: number | null }>;
+  rules: { minOtherStaff: number; minOtherProducts: number; minSample: number; reliableSample: number };
 }
 
 export type TabKey = 'inspect' | 'inventory';
@@ -382,11 +421,18 @@ export function computeGradeFromSteps(
   return { syncedTree, grade: worstGrade };
 }
 
-export function formatDuration(sec: number): string {
+export function formatDuration(sec: number | null | undefined): string {
   if (!sec || sec <= 0) return '—';
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return m > 0 ? `${m} dk ${s} sn` : `${s} sn`;
+  const total = Math.round(sec);
+  if (total < 60) return `${total} sn`;
+  if (total < 3600) {
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return s > 0 && m < 10 ? `${m} dk ${s} sn` : `${m} dk`;
+  }
+  const h = Math.floor(total / 3600);
+  const m = Math.round((total % 3600) / 60);
+  return m > 0 ? `${h} sa ${m} dk` : `${h} sa`;
 }
 
 export function fmtDateTime(iso?: string | null): string {

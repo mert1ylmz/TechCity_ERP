@@ -329,6 +329,75 @@ describe('QcAnalyticsService', () => {
     });
   });
 
+  describe('getMyPerformance (KK masaüstü)', () => {
+    /** Ali (oturum) + 3 diğer personel; robotta diğerleri ürün ağırlıklı: (4×10 + 1×60 + 5×20)/10 = 20 dk */
+    function seed(prisma: any, othersInRobot: Array<[string, number, number]>) {
+      prisma.category.findMany.mockResolvedValue(categories);
+      prisma.user.findMany.mockResolvedValue([
+        { id: 'u-ali', fullName: 'Ali' },
+        { id: 'u-b', fullName: 'Burak' },
+        { id: 'u-c', fullName: 'Cem' },
+        { id: 'u-d', fullName: 'Deniz' },
+      ]);
+      const rows: any[] = [
+        inspection('me1', 'u-ali', 'cat-robot', tr(MON, '09:10'), tr(MON, '09:40')),
+        inspection('me2', 'u-ali', 'cat-robot', tr(MON, '09:50'), tr(MON, '10:00')),
+      ];
+      let n = 0;
+      for (const [who, count, minutes] of othersInRobot) {
+        for (let k = 0; k < count; k++) {
+          const start = new Date(tr(MON, '13:10').getTime() + n * 61 * 60_000);
+          rows.push(inspection(`o${n}`, who, 'cat-robot', start, new Date(start.getTime() + minutes * 60_000)));
+          n++;
+        }
+      }
+      prisma.qcInspection.findMany.mockResolvedValue(rows);
+    }
+
+    it('excludes the signed-in user from the product-weighted anonymous average and leaks no names', async () => {
+      const prisma = makePrismaMock();
+      const svc = new QcAnalyticsService(prisma, { log: jest.fn() } as any);
+      // Mesai 13:10'dan sonra başlar; her ürün ayrı saatte → çakışma yok. Mesai dışına taşanlar da aktif sayılır (aynı gün).
+      seed(prisma, [['u-b', 4, 5], ['u-c', 1, 30], ['u-d', 5, 5]]);
+      const res = await svc.getMyPerformance('u-ali', 30);
+      expect(res.summary.completedCount).toBe(2);
+      expect(res.summary.averageActiveSeconds).toBe(20 * 60);
+      const robot = res.categories[0];
+      expect(robot.myCompletedCount).toBe(2);
+      expect(robot.comparisonStatus).toBe('SUFFICIENT');
+      expect(robot.othersAverageActiveSeconds).toBe(Math.round(((9 * 5 + 30) * 60) / 10));
+      expect(robot.differencePercent).toBeCloseTo(((1200 - 450) / 450) * 100, 0);
+      const json = JSON.stringify(res);
+      for (const name of ['Burak', 'Cem', 'Deniz', 'u-b', 'u-c', 'u-d']) expect(json).not.toContain(name);
+    });
+
+    it('hides the comparison with fewer than 3 other staff or 10 other products', async () => {
+      const prisma = makePrismaMock();
+      const svc = new QcAnalyticsService(prisma, { log: jest.fn() } as any);
+      seed(prisma, [['u-b', 8, 5], ['u-c', 4, 5]]);
+      let res = await svc.getMyPerformance('u-ali', 30);
+      expect(res.categories[0]).toMatchObject({ comparisonStatus: 'INSUFFICIENT_STAFF', othersAverageActiveSeconds: null, differencePercent: null });
+
+      seed(prisma, [['u-b', 3, 5], ['u-c', 3, 5], ['u-d', 3, 5]]);
+      res = await svc.getMyPerformance('u-ali', 30);
+      expect(res.categories[0]).toMatchObject({ comparisonStatus: 'INSUFFICIENT_PRODUCTS', othersAverageActiveSeconds: null });
+    });
+
+    it('only allows preset periods, returns "no data" quality and null trend points for empty weeks', async () => {
+      const prisma = makePrismaMock();
+      const svc = new QcAnalyticsService(prisma, { log: jest.fn() } as any);
+      seed(prisma, []);
+      const res = await svc.getMyPerformance('u-ali', 3);
+      expect(res.period.days).toBe(30);
+      expect(res.summary.quality.available).toBe(false);
+      expect(res.summary.quality.reworkRate).toBeNull();
+      expect(res.weeklyTrend).toHaveLength(12);
+      const thisWeek = res.weeklyTrend[res.weeklyTrend.length - 1];
+      expect(thisWeek).toMatchObject({ weekStart: MON, completedCount: 2 });
+      expect(res.weeklyTrend[0].avgActiveSeconds).toBeNull();
+    });
+  });
+
   it('calculates percentiles like percentile_cont and labels samples', () => {
     const s = calcDurationStats([10, 20, 30, 40]);
     expect(s).toMatchObject({ count: 4, avgSeconds: 25, medianSeconds: 25, p75Seconds: 33, minSeconds: 10, maxSeconds: 40 });

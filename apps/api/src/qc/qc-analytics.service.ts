@@ -32,6 +32,15 @@ export const QC_MIN_SAMPLE = 5;
 export const QC_RELIABLE_SAMPLE = 20;
 /** Bu sürenin altındaki muayeneler "çok kısa — doğrulanmalı" olarak işaretlenir. */
 export const QC_TOO_SHORT_SECONDS = 30;
+/** Masaüstü kişisel ekranı: anonim "diğer personeller" ortalaması için en az farklı personel (oturum sahibi hariç). */
+export const QC_OTHERS_MIN_STAFF = 3;
+/** Masaüstü kişisel ekranı: anonim karşılaştırma için diğer personellerin en az ürün sayısı. */
+export const QC_OTHERS_MIN_PRODUCTS = 10;
+/** Kişisel ekranda izin verilen dönemler (dar tarih aralığıyla dolaylı kimlik tespitini önlemek için sabit). */
+export const QC_PERSONAL_PERIODS = [7, 30, 90, 0] as const;
+const PERSONAL_TREND_WEEKS = 12;
+
+export type OthersComparisonStatus = 'SUFFICIENT' | 'INSUFFICIENT_STAFF' | 'INSUFFICIENT_PRODUCTS' | 'NO_DATA';
 
 export interface PerformanceQueryParams {
   days?: number;
@@ -413,7 +422,7 @@ export class QcAnalyticsService {
 
   // ───────────────────────── Performans paneli ─────────────────────────
 
-  async getPerformanceDashboard(params: PerformanceQueryParams = {}) {
+  async getPerformanceDashboard(params: PerformanceQueryParams = {}, opts: { inspectionLimit?: number } = {}) {
     const now = new Date();
     const nowMs = now.getTime();
     const days =
@@ -1063,7 +1072,7 @@ export class QcAnalyticsService {
 
     const inspections = [...scoped]
       .sort((a, b) => b.completedAt.getTime() - a.completedAt.getTime())
-      .slice(0, 2000)
+      .slice(0, opts.inspectionLimit ?? 2000)
       .map((r) => {
         const target = targetAt(r.categoryId === 'UNCATEGORIZED' ? null : r.categoryId, r.completedAt.getTime());
         const wallSeconds = Math.round((r.completedAt.getTime() - r.startedAt.getTime()) / 1000);
@@ -1204,6 +1213,127 @@ export class QcAnalyticsService {
         inspectors: Array.from(inspectorOptions)
           .map((id) => ({ id, fullName: nameOf(id) }))
           .sort((a, b) => a.fullName.localeCompare(b.fullName, 'tr')),
+      },
+    };
+  }
+
+  // ───────────────────────── Kişisel performans (KK masaüstü) ─────────────────────────
+
+  /**
+   * Oturum açan personelin kişisel metrikleri. Kimlik yalnızca oturumdan alınır.
+   * "Diğer personeller" ortalaması oturum sahibini hariç tutar, ürün ağırlıklıdır ve yalnızca
+   * en az QC_OTHERS_MIN_STAFF farklı personel + QC_OTHERS_MIN_PRODUCTS ürün varsa döner; isim/bireysel değer dönmez.
+   */
+  async getMyPerformance(userId: string, rawDays?: number) {
+    const days = (QC_PERSONAL_PERIODS as readonly number[]).includes(Number(rawDays)) ? Number(rawDays) : 30;
+    const nowMs = Date.now();
+    const todayKey = localDayKey(nowMs);
+    const trendSinceKey = localDayKey(localDayStartMs(weekStartKey(todayKey)) - (PERSONAL_TREND_WEEKS - 1) * 7 * 86_400_000 + 12 * 3_600_000);
+    const fetchDays = days === 0 ? 0 : Math.max(days, PERSONAL_TREND_WEEKS * 7 + 7);
+    const dash = await this.getPerformanceDashboard({ days: fetchDays }, { inspectionLimit: Number.MAX_SAFE_INTEGER });
+
+    const periodFromKey = days === 0 ? null : localDayKey(localDayStartMs(todayKey) - (days - 1) * 86_400_000 + 12 * 3_600_000);
+    const inPeriod = dash.inspections.filter((r) => !periodFromKey || r.date >= periodFromKey);
+    const mine = inPeriod.filter((r) => r.inspectorId === userId);
+    const others = inPeriod.filter((r) => r.inspectorId !== userId);
+
+    const myStats = calcDurationStats(mine.map((r) => r.activeSeconds));
+    const today = mine.filter((r) => r.date === todayKey);
+    const qualityAvailable = dash.quality.available;
+    const reworked = mine.filter((r) => r.reworkCount > 0).length;
+    const reworkRate = ratio(reworked, mine.length);
+
+    const catMeta = new Map(dash.categories.map((c) => [c.categoryId, c]));
+    const myByCat = new Map<string, typeof mine>();
+    for (const r of mine) push(myByCat, r.categoryId, r);
+    const othersByCat = new Map<string, typeof others>();
+    for (const r of others) push(othersByCat, r.categoryId, r);
+
+    const categories = Array.from(myByCat.entries())
+      .map(([categoryId, rows]) => {
+        const my = calcDurationStats(rows.map((r) => r.activeSeconds));
+        const otherRows = othersByCat.get(categoryId) ?? [];
+        const otherStaff = new Set(otherRows.map((r) => r.inspectorId)).size;
+        let status: OthersComparisonStatus = 'SUFFICIENT';
+        if (otherRows.length === 0) status = 'NO_DATA';
+        else if (otherStaff < QC_OTHERS_MIN_STAFF) status = 'INSUFFICIENT_STAFF';
+        else if (otherRows.length < QC_OTHERS_MIN_PRODUCTS) status = 'INSUFFICIENT_PRODUCTS';
+        const othersStats = status === 'SUFFICIENT' ? calcDurationStats(otherRows.map((r) => r.activeSeconds)) : null;
+        const meta = catMeta.get(categoryId);
+        return {
+          categoryId,
+          categoryName: meta?.categoryName ?? rows[0].categoryPath[rows[0].categoryPath.length - 1] ?? 'Kategorisiz',
+          categoryPath: rows[0].categoryPath,
+          myCompletedCount: my.count,
+          myAverageActiveSeconds: my.avgSeconds,
+          myMedianActiveSeconds: my.medianSeconds,
+          mySampleLevel: my.sampleLevel,
+          othersAverageActiveSeconds: othersStats?.avgSeconds ?? null,
+          othersMedianActiveSeconds: othersStats?.medianSeconds ?? null,
+          differencePercent: othersStats ? pctDiff(my.avgSeconds, othersStats.avgSeconds) : null,
+          comparisonAvailable: status === 'SUFFICIENT',
+          comparisonStatus: status,
+          targetMinutes: meta?.effectiveTargetMinutes ?? null,
+          withinTargetPct: ratio(
+            rows.filter((r) => r.targetMinutes != null && r.activeSeconds <= r.targetMinutes * 60).length,
+            rows.filter((r) => r.targetMinutes != null).length,
+          ),
+        };
+      })
+      // Tarafsız sıralama: tamamlanan ürün sayısı
+      .sort((a, b) => b.myCompletedCount - a.myCompletedCount);
+
+    const weekly = new Map<string, number[]>();
+    for (const r of dash.inspections) {
+      if (r.inspectorId !== userId || r.date < trendSinceKey) continue;
+      push(weekly, weekStartKey(r.date), r.activeSeconds);
+    }
+    const weeklyTrend: Array<{ weekStart: string; completedCount: number; avgActiveSeconds: number | null }> = [];
+    for (let i = PERSONAL_TREND_WEEKS - 1; i >= 0; i--) {
+      const wk = localDayKey(localDayStartMs(weekStartKey(todayKey)) - i * 7 * 86_400_000 + 12 * 3_600_000);
+      const list = weekly.get(wk) ?? [];
+      const st = calcDurationStats(list);
+      // Ürün yoksa sıfır çizilmez: ortalama null döner
+      weeklyTrend.push({ weekStart: wk, completedCount: st.count, avgActiveSeconds: st.avgSeconds });
+    }
+
+    const todayWindows = new QcShiftCalendar(await this.loadShiftVersions()).day(todayKey);
+    const myOpen = dash.activeUnits.filter((u) => u.inspectorId === userId);
+
+    return {
+      period: { days, from: periodFromKey, to: todayKey },
+      today: {
+        shiftStart: todayWindows ? new Date(todayWindows.shiftStart).toISOString() : null,
+        shiftEnd: todayWindows ? new Date(todayWindows.shiftEnd).toISOString() : null,
+        openUnitCount: myOpen.length,
+        // Gün sonu iade edilmemiş (önceki günden kalan) kendi ürünleri — hatırlatma için
+        overnightUnits: myOpen
+          .filter((u) => u.overnight)
+          .map((u) => ({ erpSerial: u.erpSerial, productName: u.productName, startedAt: u.startedAt })),
+      },
+      summary: {
+        completedCount: myStats.count,
+        averageActiveSeconds: myStats.avgSeconds,
+        medianActiveSeconds: myStats.medianSeconds,
+        sampleLevel: myStats.sampleLevel,
+        todayCompletedCount: today.length,
+        todayAverageActiveSeconds: calcDurationStats(today.map((r) => r.activeSeconds)).avgSeconds,
+        quality: qualityAvailable
+          ? {
+              available: true,
+              reworkRate,
+              firstPassRate: reworkRate === null ? null : Math.round((100 - reworkRate) * 10) / 10,
+              verifiedStaffErrorCount: mine.filter((r) => r.staffError).length,
+            }
+          : { available: false, reworkRate: null, firstPassRate: null, verifiedStaffErrorCount: null },
+      },
+      categories,
+      weeklyTrend,
+      rules: {
+        minOtherStaff: QC_OTHERS_MIN_STAFF,
+        minOtherProducts: QC_OTHERS_MIN_PRODUCTS,
+        minSample: QC_MIN_SAMPLE,
+        reliableSample: QC_RELIABLE_SAMPLE,
       },
     };
   }
