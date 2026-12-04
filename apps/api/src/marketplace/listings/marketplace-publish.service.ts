@@ -4,6 +4,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { marketplaceSellableGrades } from '../core/grade-policy';
 import {
   BarcodeType,
   LocationType,
@@ -914,12 +915,13 @@ export class MarketplacePublishService {
       '';
     const effectiveSku = existingListing?.externalSku || eqGroup?.altCode || variant.sku;
 
-    const allowedGrades: QcGrade[] =
+    const allowedGrades: QcGrade[] = marketplaceSellableGrades(
       (existingListing?.allowedGrades?.length ?? 0) > 0
         ? existingListing!.allowedGrades
         : account.defaultAllowedGrades.length > 0
           ? account.defaultAllowedGrades
-          : [QcGrade.A, QcGrade.B];
+          : [QcGrade.A, QcGrade.B],
+    );
 
     const physicalPoolQty = await this.prisma.unit.count({
       where: {

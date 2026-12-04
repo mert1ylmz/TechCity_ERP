@@ -272,13 +272,13 @@ export function ReleaseTab({
 
       <div className="card" style={{ marginTop: 16 }}>
         <div className="card-header">
-          <h3 className="card-title">Son Depo Çıkış Fişleri</h3>
+          <h3 className="card-title">Son Depo Çıkışları</h3>
         </div>
         <div className="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>Çıkış Fişi No</th>
+                <th>Ürünler (ERP Seri)</th>
                 <th>Teslim Alan Depocu</th>
                 <th>Teslim Edilme</th>
                 <th>Depo Onayı</th>
@@ -290,7 +290,13 @@ export function ReleaseTab({
               {releases.slice(0, 15).map((r) => (
                 <tr key={r.id}>
                   <td>
-                    <span className="code-pill">{r.releaseNo}</span>
+                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                      {(r.items ?? []).map((it) => (
+                        <span key={it.id} className="code-pill" title={it.productName}>
+                          {it.erpSerial}
+                        </span>
+                      ))}
+                    </div>
                   </td>
                   <td>{r.receivedBy?.name ?? 'Depo'}</td>
                   <td>{fmtDateTime(r.releasedAt)}</td>
@@ -306,7 +312,7 @@ export function ReleaseTab({
               {releases.length === 0 && (
                 <tr>
                   <td colSpan={6} className="muted" style={{ textAlign: 'center', padding: 20 }}>
-                    Henüz oluşturulmuş depo çıkış fişi bulunmuyor.
+                    Henüz depoya çıkış yapılmamış.
                   </td>
                 </tr>
               )}

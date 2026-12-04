@@ -69,6 +69,7 @@ export interface ReleaseRow {
   releasedBy?: { id: string; name: string } | null;
   receivedBy?: { id: string; name: string } | null;
   itemCount: number;
+  items?: Array<{ id: string; unitId: string; erpSerial: string; productName: string; grade?: string | null }>;
 }
 
 export interface ReturnRow {

@@ -475,13 +475,13 @@ interface ApiLogRow {
   createdAt: string;
 }
 
-const ALL_GRADES: QcGrade[] = ['A', 'B', 'C', 'D', 'D1', 'D2', 'D3'];
+// D ve E dereceli ürünler pazaryerlerine açılamaz.
+const ALL_GRADES: QcGrade[] = ['A', 'B', 'C'];
 
 export function MarketplacePanel({ me }: { me: Me }) {
   const qc = useQueryClient();
   const { confirm } = useUiFeedback();
   const canManage = me.permissions.includes('marketplace.manage') || me.permissions.includes('user.manage');
-  const canApproveDGrade = me.permissions.includes('user.manage') || me.permissions.includes('qc.manage');
   const canFulfill = canManage || me.permissions.includes('marketplace.fulfill');
   const canDecideReturns = canManage || me.permissions.includes('marketplace.returns_decide');
   const [searchParams] = useSearchParams();
@@ -876,7 +876,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
           minAllowedPrice: listingModal.minAllowedPrice.trim()
             ? Number(listingModal.minAllowedPrice)
             : undefined,
-          allowedGrades: listingModal.allowedGrades,
+          allowedGrades: listingModal.allowedGrades.filter((g) => ALL_GRADES.includes(g)),
           isEnabled: listingModal.isEnabled,
         }),
       });
@@ -1567,7 +1567,6 @@ export function MarketplacePanel({ me }: { me: Me }) {
         <MarketplaceCatalogView
           accounts={accountsQ.data ?? []}
           canManage={canManage}
-          canApproveDGrade={canApproveDGrade}
           onNavigateTab={setTab}
           onNotice={(m) => {
             setErr('');

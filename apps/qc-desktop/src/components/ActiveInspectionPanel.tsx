@@ -1,4 +1,5 @@
 import React from 'react';
+import { gradeLockMessage, isGradeAllowedByLock, QcGradeLock } from '../qcGradeLock';
 import { AuthMe } from '../api';
 import {
   BoxDamageLevel,
@@ -55,6 +56,8 @@ interface ActiveInspectionPanelProps {
   onToggleE4Scrap: (val: boolean) => void;
   grade: string;
   onGradeChange: (grade: string) => void;
+  /** Muayene bulgularından gelen derece kilidi */
+  gradeLock: QcGradeLock;
   notes: string;
   onNotesChange: (notes: string) => void;
   gradeChangeReason: string;
@@ -71,16 +74,20 @@ interface ActiveInspectionPanelProps {
 }
 
 /** Ana derece (A-E) seçimi; D ve E seçilince alt derece (D1-D5 / E1-E6) seçimi istenir. */
-function QcGradeFields({ value, onChange }: { value: string; onChange: (grade: string) => void }) {
+function QcGradeFields({ value, onChange, lock }: { value: string; onChange: (grade: string) => void; lock: QcGradeLock }) {
   const main = value.charAt(0);
   const subs = main === 'D' || main === 'E' ? QC_SUB_GRADES[main] : null;
+  const exact = lock.mode === 'EXACT';
+  // Ana derece, kendisi ya da alt derecelerinden biri kilide uygunsa seçilebilir.
+  const mainAllowed = (g: string) =>
+    isGradeAllowedByLock(lock, g) || (QC_SUB_GRADES[g as 'D' | 'E'] ?? []).some((s) => isGradeAllowedByLock(lock, s));
   return (
     <>
       <div className="field">
-        <label htmlFor="qc-grade-select">Kalite Derecesi *</label>
-        <select id="qc-grade-select" value={main} onChange={(e) => onChange(e.target.value)}>
+        <label htmlFor="qc-grade-select">Kalite Derecesi *{exact ? ' 🔒' : ''}</label>
+        <select id="qc-grade-select" value={main} disabled={exact} onChange={(e) => onChange(e.target.value)}>
           {QC_MAIN_GRADES.map((g) => (
-            <option key={g} value={g}>
+            <option key={g} value={g} disabled={!mainAllowed(g)}>
               {g} — {QC_GRADE_DESC[g] ?? g}
             </option>
           ))}
@@ -92,13 +99,14 @@ function QcGradeFields({ value, onChange }: { value: string; onChange: (grade: s
           <select
             id="qc-sub-grade-select"
             value={subs.includes(value) ? value : ''}
+            disabled={exact}
             onChange={(e) => onChange(e.target.value)}
           >
             <option value="" disabled>
               Alt derece seçin
             </option>
             {subs.map((g) => (
-              <option key={g} value={g}>
+              <option key={g} value={g} disabled={!isGradeAllowedByLock(lock, g)}>
                 {g} — {QC_GRADE_DESC[g] ?? g}
               </option>
             ))}
@@ -135,6 +143,7 @@ export function ActiveInspectionPanel({
   onToggleE4Scrap,
   grade,
   onGradeChange,
+  gradeLock,
   notes,
   onNotesChange,
   gradeChangeReason,
@@ -543,7 +552,9 @@ export function ActiveInspectionPanel({
                 <IconZap size={16} />
                 <span>3. Fonksiyon Testi ve Kalite Derecesi</span>
               </span>
-              <span className="badge ACTIVE">Önerilen Derece: {grade}</span>
+              <span className="badge ACTIVE">
+                {gradeLock.mode === 'EXACT' ? `🔒 Kilitli Derece: ${grade}` : `Önerilen Derece: ${grade}`}
+              </span>
             </button>
             {qcStep === 3 && (
               <div className="step-body">
@@ -618,8 +629,14 @@ export function ActiveInspectionPanel({
           </div>
         </div>
 
+        {gradeLock.mode !== 'NONE' && (
+          <div className={gradeLock.mode === 'EXACT' ? 'error' : 'info-banner'} role="status" style={{ marginBottom: 10, fontSize: 13 }}>
+            {gradeLock.mode === 'EXACT' ? '🔒 ' : ''}
+            {gradeLockMessage(gradeLock)}
+          </div>
+        )}
         <div className="row">
-          <QcGradeFields value={grade} onChange={onGradeChange} />
+          <QcGradeFields value={grade} onChange={onGradeChange} lock={gradeLock} />
 
           <div className="field" style={{ flex: 2 }}>
             <label htmlFor="qc-notes-input" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>

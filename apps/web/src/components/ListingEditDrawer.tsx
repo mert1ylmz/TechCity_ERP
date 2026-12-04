@@ -37,13 +37,12 @@ interface PayloadDetail {
   } | null;
 }
 
-const ALL_GRADES = ['A', 'B', 'C', 'D', 'D1', 'D2', 'D3'];
-const D_GRADES = new Set(['D', 'D1', 'D2', 'D3']);
+// D ve E dereceli ürünler pazaryerlerine açılamaz (yalnızca fiziksel mağaza).
+const ALL_GRADES = ['A', 'B', 'C'];
 
 export function ListingEditDrawer({
   listingId,
   canManage,
-  canApproveDGrade = false,
   onClose,
   onNotice,
   onError,
@@ -51,7 +50,6 @@ export function ListingEditDrawer({
 }: {
   listingId: string | null;
   canManage: boolean;
-  canApproveDGrade?: boolean;
   onClose: () => void;
   onNotice: (msg: string) => void;
   onError: (msg: string) => void;
@@ -98,7 +96,9 @@ export function ListingEditDrawer({
       salePrice: String(d.salePrice || ''),
       minAllowedPrice: d.minAllowedPrice != null ? String(d.minAllowedPrice) : '',
       safetyStock: String(d.safetyStock ?? 0),
-      allowedGrades: d.allowedGrades?.length ? d.allowedGrades : ['A', 'B'],
+      allowedGrades: d.allowedGrades?.filter((g) => ALL_GRADES.includes(g)).length
+        ? d.allowedGrades.filter((g) => ALL_GRADES.includes(g))
+        : ['A', 'B'],
       publishMode: d.publishMode || 'CATALOG_MATCH',
       autoSyncOnEdit: d.autoSyncOnEdit ?? true,
     });
@@ -407,19 +407,17 @@ export function ListingEditDrawer({
                 <div>
                   <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Satışa İzinli Kalite Dereceleri</div>
                   <div className="muted" style={{ fontSize: 11.5, marginBottom: 6 }}>
-                    A, B ve C dereceleri doğrudan eklenebilir; D dereceleri yalnızca yetkili onayı ile açılabilir.
+                    Pazaryerlerine yalnızca A, B ve C dereceli ürünler açılabilir; D ve E dereceleri engellidir.
                   </div>
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     {ALL_GRADES.map((g) => {
                       const active = form.allowedGrades.includes(g);
-                      const isDGrade = D_GRADES.has(g);
-                      const disabled = !canManage || (isDGrade && !canApproveDGrade);
+                      const disabled = !canManage;
                       return (
                         <button
                           key={g}
                           type="button"
                           disabled={disabled}
-                          title={isDGrade && !canApproveDGrade ? 'D derecesi için yetkili onayı gerekir' : undefined}
                           className={`sm ${active ? 'primary' : ''}`}
                           onClick={() =>
                             setForm((p) => ({
@@ -430,7 +428,7 @@ export function ListingEditDrawer({
                             }))
                           }
                         >
-                          {isDGrade && !canApproveDGrade ? '🔒 ' : ''}Derece {g}
+                          Derece {g}
                         </button>
                       );
                     })}

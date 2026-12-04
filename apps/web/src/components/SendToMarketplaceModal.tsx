@@ -4,7 +4,7 @@ import { api } from '../api';
 
 type Channel = 'TRENDYOL' | 'HEPSIBURADA' | 'N11' | 'IDEFIX' | 'AMAZON';
 type PublishMode = 'CATALOG_MATCH' | 'NEW_CATALOG';
-type QcGrade = 'A' | 'B' | 'C' | 'D1' | 'D2' | 'D3';
+type QcGrade = 'A' | 'B' | 'C';
 
 interface MarketplaceAccountRow {
   id: string;
@@ -101,7 +101,8 @@ interface Props {
   };
 }
 
-const ALL_GRADES: QcGrade[] = ['A', 'B', 'C', 'D1', 'D2', 'D3'];
+// D ve E dereceli ürünler pazaryerlerine açılamaz.
+const ALL_GRADES: QcGrade[] = ['A', 'B', 'C'];
 
 const ATTR_SOURCE_LABEL: Record<string, string> = {
   LISTING_OVERRIDE: 'Ürüne Özel',

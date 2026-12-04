@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Put, Query } from '@nestjs/common';
 import { QcRequestStatus, ServiceDispatchStatus, ServiceTicketStatus } from '@prisma/client';
 import { AuditContext } from '../audit/audit.service';
 import { AuditCtx, AuthUser, CurrentUser, RequirePermissions } from '../auth/decorators';
@@ -23,7 +23,10 @@ import {
   ScanQcUnitDto,
   UndoPutawayDto,
   UpdateAuthorizedVendorDto,
+  CreateQcReworkDto,
   UpdateCategoryQcTargetDto,
+  UpdateQcReworkDto,
+  UpdateQcShiftScheduleDto,
   UpdateLocationDto,
   UpdateServiceTicketDto,
 } from './dto';
@@ -758,6 +761,49 @@ export class QcController {
           ? Number(defaultThresholdMinutes)
           : undefined,
     });
+  }
+
+  @RequirePermissions('qc.manage')
+  @Get('analytics/shift-schedule')
+  getShiftSchedule() {
+    return this.analytics.getShiftSchedule();
+  }
+
+  @RequirePermissions('qc.manage')
+  @Put('analytics/shift-schedule')
+  updateShiftSchedule(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Body() dto: UpdateQcShiftScheduleDto,
+  ) {
+    return this.analytics.updateShiftSchedule(user, ctx, dto);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Get('analytics/reworks')
+  listReworks(@Query('days') days?: string) {
+    return this.analytics.listReworks({ days: days !== undefined && days !== '' ? Number(days) : undefined });
+  }
+
+  @RequirePermissions('qc.manage')
+  @Post('analytics/reworks')
+  createRework(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Body() dto: CreateQcReworkDto,
+  ) {
+    return this.analytics.createManualRework(user, ctx, dto);
+  }
+
+  @RequirePermissions('qc.manage')
+  @Patch('analytics/reworks/:id')
+  updateRework(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateQcReworkDto,
+  ) {
+    return this.analytics.updateRework(user, ctx, id, dto);
   }
 
   @RequirePermissions('qc.manage')

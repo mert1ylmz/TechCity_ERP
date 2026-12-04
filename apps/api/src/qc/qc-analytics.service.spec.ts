@@ -1,293 +1,340 @@
-import { NotFoundException } from '@nestjs/common';
-import { QcAnalyticsService } from './qc-analytics.service';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { calcDurationStats, QcAnalyticsService, sampleLevel } from './qc-analytics.service';
+
+/** İstanbul yerel saati (UTC+3). */
+const tr = (day: string, hhmm: string) => new Date(`${day}T${hhmm}:00+03:00`);
+const MON = '2026-11-30';
+const TUE = '2026-12-01';
 
 describe('QcAnalyticsService', () => {
   const ctx = { userId: 'u-mgr' };
+  const mgr = { id: 'u-mgr', fullName: 'KK Yöneticisi' } as any;
 
   function makePrismaMock() {
-    return {
-      category: {
-        findMany: jest.fn(),
+    const prisma: any = {
+      category: { findMany: jest.fn(), findUnique: jest.fn(), update: jest.fn() },
+      qcCategoryTargetHistory: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn(), create: jest.fn() },
+      qcShiftSchedule: { findMany: jest.fn().mockResolvedValue([]), create: jest.fn() },
+      qcInspection: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn() },
+      unit: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn() },
+      unitPartDeficiency: { findMany: jest.fn().mockResolvedValue([]) },
+      qcRework: {
+        count: jest.fn().mockResolvedValue(0),
+        findMany: jest.fn().mockResolvedValue([]),
         findUnique: jest.fn(),
         update: jest.fn(),
+        create: jest.fn(),
       },
-      qcInspection: {
-        findMany: jest.fn(),
-      },
+      user: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+    prisma.$transaction = jest.fn((fn: (tx: any) => unknown) => fn(prisma));
+    return prisma;
+  }
+
+  function inspection(
+    id: string,
+    inspectorId: string,
+    categoryId: string,
+    start: Date,
+    end: Date | null,
+    extra: Record<string, unknown> = {},
+  ) {
+    return {
+      id,
+      unitId: `unit-${id}`,
+      inspectorId,
+      categoryId,
+      startedAt: start,
+      completedAt: end,
+      cancelledAt: null,
+      grade: 'A',
+      isCorrection: false,
       unit: {
-        findMany: jest.fn(),
+        id: `unit-${id}`,
+        erpSerial: `SN-${id}`,
+        status: end ? 'QC_DONE' : 'QC_IN_PROGRESS',
+        variant: { product: { name: `Ürün ${id}`, categoryId } },
+        qcTransferItems: [],
       },
-      user: {
-        findMany: jest.fn(),
-      },
+      ...extra,
     };
   }
 
-  it('computes category and staff averages excluding correction rows and resolves SLA thresholds cleanly', async () => {
+  const categories = [
+    { id: 'cat-root', name: 'Elektronik', parentId: null, qcTargetMinutes: null },
+    { id: 'cat-console', name: 'Oyun Konsolları', parentId: 'cat-root', qcTargetMinutes: 45 },
+    { id: 'cat-handheld', name: 'El Konsolları', parentId: 'cat-console', qcTargetMinutes: null },
+    { id: 'cat-robot', name: 'Robot Süpürgeler', parentId: 'cat-root', qcTargetMinutes: null },
+  ];
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now: tr(TUE, '15:30'), doNotFake: ['nextTick', 'setImmediate'] });
+  });
+  afterEach(() => jest.useRealTimers());
+
+  it('computes product-weighted active-time stats, P75, sample levels and category reference deltas', async () => {
     const prisma = makePrismaMock();
-    const audit = { log: jest.fn().mockResolvedValue(undefined) };
-    const svc = new QcAnalyticsService(prisma as any, audit as any);
-
-    const now = Date.now();
-    const minAgo = (m: number) => new Date(now - m * 60_000);
-
-    // Kategori hiyerarşisi: Elektronik (hedefsiz) -> Oyun Konsolları (45 dk hedef) -> El Konsolları (miras 45 dk)
-    // ve Robot Süpürgeler (hedefsiz; 3 tamamlanan kayıt var -> ort x 1.5 kullanılacak)
-    // ve Akıllı Saatler (hedefsiz, <3 kayıt -> varsayılan 120 dk kullanılacak)
-    prisma.category.findMany.mockResolvedValue([
-      { id: 'cat-root', name: 'Elektronik', parentId: null, qcTargetMinutes: null },
-      { id: 'cat-console', name: 'Oyun Konsolları', parentId: 'cat-root', qcTargetMinutes: 45 },
-      { id: 'cat-handheld', name: 'El Konsolları', parentId: 'cat-console', qcTargetMinutes: null },
-      { id: 'cat-robot', name: 'Robot Süpürgeler', parentId: 'cat-root', qcTargetMinutes: null },
-      { id: 'cat-watch', name: 'Akıllı Saatler', parentId: 'cat-root', qcTargetMinutes: null },
-    ]);
-
-    // Tamamlanan muayeneler (isCorrection: false DB where koşulu ile filtrelenir; burada servis katmanı davranışı test edilir)
-    prisma.qcInspection.findMany.mockResolvedValue([
-      // El Konsolları: Ali (1800s = 30 dk), Veli (3600s = 60 dk)
-      {
-        id: 'insp-1',
-        inspectorId: 'u-ali',
-        startedAt: minAgo(120),
-        completedAt: minAgo(90),
-        durationSeconds: 1800,
-        isCorrection: false,
-        unit: {
-          variant: { product: { id: 'p-1', name: 'Steam Deck', categoryId: 'cat-handheld' } },
-          qcTransferItems: [{ transfer: { acceptedAt: minAgo(150) } }],
-        },
-      },
-      {
-        id: 'insp-2',
-        inspectorId: 'u-veli',
-        startedAt: minAgo(140),
-        completedAt: minAgo(80),
-        durationSeconds: 3600,
-        isCorrection: false,
-        unit: {
-          variant: { product: { id: 'p-2', name: 'ASUS ROG Ally', categoryId: 'cat-handheld' } },
-          qcTransferItems: [{ transfer: { acceptedAt: minAgo(170) } }],
-        },
-      },
-      // Robot Süpürgeler: Ali 3 adet kayıt (600s, 1200s, 1800s => ort 1200s = 20 dk => 1.5x = 1800s = 30 dk)
-      {
-        id: 'insp-3',
-        inspectorId: 'u-ali',
-        startedAt: minAgo(200),
-        completedAt: minAgo(190),
-        durationSeconds: 600,
-        isCorrection: false,
-        unit: {
-          variant: { product: { id: 'p-3', name: 'Roborock S8', categoryId: 'cat-robot' } },
-          qcTransferItems: [],
-        },
-      },
-      {
-        id: 'insp-4',
-        inspectorId: 'u-ali',
-        startedAt: minAgo(220),
-        completedAt: minAgo(200),
-        durationSeconds: 1200,
-        isCorrection: false,
-        unit: {
-          variant: { product: { id: 'p-3', name: 'Roborock S8', categoryId: 'cat-robot' } },
-          qcTransferItems: [],
-        },
-      },
-      {
-        id: 'insp-5',
-        inspectorId: 'u-ali',
-        startedAt: minAgo(250),
-        completedAt: minAgo(220),
-        durationSeconds: 1800,
-        isCorrection: false,
-        unit: {
-          variant: { product: { id: 'p-3', name: 'Roborock S8', categoryId: 'cat-robot' } },
-          qcTransferItems: [],
-        },
-      },
-    ]);
-
-    // Aktif eldeki cihazlar:
-    // 1) El Konsolları (miras hedef 45 dk = 2700s): Ali'nin elinde 60 dk -> OVERDUE (CATEGORY_TARGET)
-    // 2) Robot Süpürgeler (kat ort 20 dk * 1.5 = 30 dk = 1800s): Veli'nin elinde 25 dk -> WARNING (25/30 = 83% -> CATEGORY_AVG_1_5X)
-    // 3) Akıllı Saatler (<3 kayıt -> varsayılan 120 dk = 7200s): Veli'nin elinde 15 dk -> NORMAL (DEFAULT)
-    prisma.unit.findMany.mockResolvedValue([
-      {
-        id: 'u-act-1',
-        erpSerial: '100001',
-        qcStartedAt: minAgo(60),
-        qcStartedById: 'u-ali',
-        updatedAt: minAgo(60),
-        variant: { product: { id: 'p-1', name: 'Steam Deck', categoryId: 'cat-handheld' } },
-        inspections: [{ inspectorId: 'u-ali', startedAt: minAgo(60) }],
-        qcTransferItems: [{ transfer: { transferNo: 'KKG-001', acceptedAt: minAgo(90) } }],
-      },
-      {
-        id: 'u-act-2',
-        erpSerial: '100002',
-        qcStartedAt: minAgo(25),
-        qcStartedById: 'u-veli',
-        updatedAt: minAgo(25),
-        variant: { product: { id: 'p-3', name: 'Roborock S8', categoryId: 'cat-robot' } },
-        inspections: [{ inspectorId: 'u-veli', startedAt: minAgo(25) }],
-        qcTransferItems: [],
-      },
-      {
-        id: 'u-act-3',
-        erpSerial: '100003',
-        qcStartedAt: minAgo(15),
-        qcStartedById: 'u-veli',
-        updatedAt: minAgo(15),
-        variant: { product: { id: 'p-4', name: 'Apple Watch', categoryId: 'cat-watch' } },
-        inspections: [{ inspectorId: 'u-veli', startedAt: minAgo(15) }],
-        qcTransferItems: [],
-      },
-    ]);
-
+    const svc = new QcAnalyticsService(prisma, { log: jest.fn() } as any);
+    prisma.category.findMany.mockResolvedValue(categories);
     prisma.user.findMany.mockResolvedValue([
       { id: 'u-ali', fullName: 'Ali Yılmaz' },
       { id: 'u-veli', fullName: 'Veli Demir' },
     ]);
+    prisma.qcInspection.findMany.mockResolvedValue([
+      // El konsolları: Ali 4 × 20 dk, Veli 1 × 60 dk  → kategori ort. (80+60)/5 = 28 dk (ürün ağırlıklı)
+      inspection('a1', 'u-ali', 'cat-handheld', tr(MON, '09:10'), tr(MON, '09:30')),
+      inspection('a2', 'u-ali', 'cat-handheld', tr(MON, '09:40'), tr(MON, '10:00')),
+      inspection('a3', 'u-ali', 'cat-handheld', tr(MON, '10:10'), tr(MON, '10:30')),
+      inspection('a4', 'u-ali', 'cat-handheld', tr(MON, '13:10'), tr(MON, '13:30')),
+      inspection('v1', 'u-veli', 'cat-handheld', tr(MON, '09:00'), tr(MON, '10:00')),
+      // Öğle molasını kapsayan muayene: 12:20–13:10 = 50 dk (30 dk'sı molada çalışma)
+      inspection('v2', 'u-veli', 'cat-robot', tr(MON, '12:20'), tr(MON, '13:10')),
+    ]);
 
     const res = await svc.getPerformanceDashboard({ days: 30 });
 
-    // Prisma query'sinin düzeltme kayıtlarını hariç tuttuğunu doğrula
     expect(prisma.qcInspection.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: expect.objectContaining({ isCorrection: false }),
-      }),
+      expect.objectContaining({ where: expect.objectContaining({ isCorrection: false }) }),
     );
+    expect(res.summary.completedCount).toBe(6);
+    const handheld = res.categories.find((c) => c.categoryId === 'cat-handheld')!;
+    expect(handheld.count).toBe(5);
+    expect(handheld.avgSeconds).toBe(28 * 60);
+    expect(handheld.medianSeconds).toBe(20 * 60);
+    expect(handheld.p75Seconds).toBe(20 * 60);
+    expect(handheld.sampleLevel).toBe('PRELIMINARY');
+    expect(handheld.effectiveTargetMinutes).toBe(45); // üst kategoriden miras
+    expect(handheld.withinTargetPct).toBe(80); // 60 dk > 45 dk hedef
+    expect(handheld.staff.map((s) => s.inspectorId)).toEqual(['u-ali', 'u-veli']);
 
-    expect(res.summary.completedCount).toBe(5);
-    expect(res.summary.inProgressCount).toBe(3);
-    expect(res.summary.overdueCount).toBe(1);
-    expect(res.summary.warningCount).toBe(1);
-
-    // Kategori miras hedefi & istatistikleri
-    const handheldCat = res.categories.find((c) => c.categoryId === 'cat-handheld');
-    expect(handheldCat).toBeDefined();
-    expect(handheldCat!.completedCount).toBe(2);
-    expect(handheldCat!.avgDurationSeconds).toBe(2700); // (1800 + 3600)/2
-    expect(handheldCat!.targetMinutes).toBeNull();
-    expect(handheldCat!.effectiveTargetMinutes).toBe(45);
-    expect(handheldCat!.overdueCount).toBe(1);
-    expect(handheldCat!.avgQcExitSeconds).toBe(4500); // (3600 + 5400)/2 = 4500s
-
-    // Aktif eldeki ürünlerin SLA kaynağı ve alarm seviyesi
-    const active1 = res.activeUnits.find((a) => a.unitId === 'u-act-1')!;
-    const active2 = res.activeUnits.find((a) => a.unitId === 'u-act-2')!;
-    const active3 = res.activeUnits.find((a) => a.unitId === 'u-act-3')!;
-
-    expect(active1.thresholdSource).toBe('CATEGORY_TARGET');
-    expect(active1.thresholdSeconds).toBe(2700);
-    expect(active1.alertLevel).toBe('OVERDUE');
-
-    expect(active2.thresholdSource).toBe('CATEGORY_AVG_1_5X');
-    expect(active2.thresholdSeconds).toBe(1800);
-    expect(active2.alertLevel).toBe('WARNING');
-
-    expect(active3.thresholdSource).toBe('DEFAULT');
-    expect(active3.thresholdSeconds).toBe(7200);
-    expect(active3.alertLevel).toBe('NORMAL');
-
-    // Personel özeti ve kategori kırılımı
     const ali = res.staff.find((s) => s.inspectorId === 'u-ali')!;
-    expect(ali.completedCount).toBe(4);
-    expect(ali.avgDurationSeconds).toBe(1350); // (1800 + 600 + 1200 + 1800)/4
-    expect(ali.overdueCount).toBe(1);
-    const aliHandheld = ali.byCategory.find((b) => b.categoryId === 'cat-handheld')!;
-    expect(aliHandheld.avgDurationSeconds).toBe(1800);
-    expect(aliHandheld.categoryAvgDurationSeconds).toBe(2700);
-    expect(aliHandheld.deltaPct).toBeCloseTo(-33.3, 1);
+    expect(ali.count).toBe(4);
+    expect(ali.sampleLevel).toBe('INSUFFICIENT');
+    expect(ali.byCategory[0].deltaPct).toBeCloseTo(-28.6, 1); // (20 − 28) / 28
 
-    // Filtre seçeneklerinde yalnızca KK'dan geçmiş veya aktif KK'daki kategoriler yer almalı
-    const filterCatIds = res.filterOptions.categories.map((c) => c.id);
-    expect(filterCatIds).toEqual(expect.arrayContaining(['cat-handheld', 'cat-robot', 'cat-watch']));
-    expect(filterCatIds).not.toContain('cat-root');
-    expect(filterCatIds).not.toContain('cat-console');
+    const veli = res.staff.find((s) => s.inspectorId === 'u-veli')!;
+    const robot = res.inspections.find((i) => i.inspectionId === 'v2')!;
+    expect(robot.activeSeconds).toBe(50 * 60);
+    expect(robot.inBreakSeconds).toBe(30 * 60);
+    expect(veli.idle.workedInBreakSeconds).toBe(30 * 60);
+
+    // Tekrar işlem kaydı hiç yoksa oranlar %0 değil "Veri yok" (null)
+    expect(res.summary.quality.available).toBe(false);
+    expect(res.summary.quality.reworkRate).toBeNull();
   });
 
-  it('filters inspections and active units hierarchically by parent categoryId', async () => {
+  it('keeps the category reference independent of the staff filter', async () => {
     const prisma = makePrismaMock();
-    const audit = { log: jest.fn().mockResolvedValue(undefined) };
-    const svc = new QcAnalyticsService(prisma as any, audit as any);
-
-    const now = Date.now();
-    const minAgo = (m: number) => new Date(now - m * 60_000);
-
-    prisma.category.findMany.mockResolvedValue([
-      { id: 'cat-console', name: 'Oyun Konsolları', parentId: null, qcTargetMinutes: 45 },
-      { id: 'cat-handheld', name: 'El Konsolları', parentId: 'cat-console', qcTargetMinutes: null },
-      { id: 'cat-phone', name: 'Cep Telefonları', parentId: null, qcTargetMinutes: 30 },
-    ]);
-
+    const svc = new QcAnalyticsService(prisma, { log: jest.fn() } as any);
+    prisma.category.findMany.mockResolvedValue(categories);
     prisma.qcInspection.findMany.mockResolvedValue([
-      {
-        id: 'i1',
-        inspectorId: 'u-1',
-        startedAt: minAgo(50),
-        completedAt: minAgo(10),
-        durationSeconds: 2400,
-        isCorrection: false,
-        unit: {
-          variant: { product: { id: 'p1', name: 'PS5', categoryId: 'cat-handheld' } },
-          qcTransferItems: [],
-        },
-      },
-      {
-        id: 'i2',
-        inspectorId: 'u-1',
-        startedAt: minAgo(30),
-        completedAt: minAgo(10),
-        durationSeconds: 1200,
-        isCorrection: false,
-        unit: {
-          variant: { product: { id: 'p2', name: 'iPhone', categoryId: 'cat-phone' } },
-          qcTransferItems: [],
-        },
-      },
+      inspection('a1', 'u-ali', 'cat-robot', tr(MON, '09:10'), tr(MON, '09:30')),
+      inspection('v1', 'u-veli', 'cat-robot', tr(MON, '09:00'), tr(MON, '10:00')),
     ]);
+    const res = await svc.getPerformanceDashboard({ days: 30, inspectorId: 'u-ali' });
+    expect(res.summary.completedCount).toBe(1);
+    expect(res.staff.map((s) => s.inspectorId)).toEqual(['u-ali']);
+    const aliRobot = res.staff[0].byCategory[0];
+    expect(aliRobot.categoryAvgSeconds).toBe(40 * 60);
+    expect(aliRobot.deltaPct).toBe(-50);
+  });
 
-    prisma.unit.findMany.mockResolvedValue([]);
-    prisma.user.findMany.mockResolvedValue([{ id: 'u-1', fullName: 'Ali' }]);
+  it('counts only in-shift time for overnight units and reports a data quality issue', async () => {
+    const prisma = makePrismaMock();
+    const svc = new QcAnalyticsService(prisma, { log: jest.fn() } as any);
+    prisma.category.findMany.mockResolvedValue(categories);
+    prisma.qcInspection.findMany.mockResolvedValue([
+      inspection('n1', 'u-ali', 'cat-robot', tr(MON, '18:00'), tr(TUE, '09:30')),
+      inspection('s1', 'u-ali', 'cat-robot', tr(TUE, '10:00'), tr(TUE, '10:00')),
+    ]);
+    const res = await svc.getPerformanceDashboard({ days: 30 });
+    const n1 = res.inspections.find((i) => i.inspectionId === 'n1')!;
+    expect(n1.overnight).toBe(true);
+    expect(n1.activeSeconds).toBe(35 * 60); // 18:00–18:05 + 09:00–09:30
+    expect(n1.wallSeconds).toBe(15.5 * 3600);
+    expect(res.dataQuality.overnightCount).toBe(1);
+    expect(res.dataQuality.invalidCount).toBe(1); // s1: başlangıç = bitiş
+  });
 
+  it('measures open units by active time, flags overnight holdings and counts workload', async () => {
+    const prisma = makePrismaMock();
+    const svc = new QcAnalyticsService(prisma, { log: jest.fn() } as any);
+    prisma.category.findMany.mockResolvedValue(categories);
+    prisma.qcInspection.findMany.mockResolvedValue([
+      inspection('o1', 'u-ali', 'cat-handheld', tr(TUE, '14:00'), null),
+      inspection('o2', 'u-ali', 'cat-robot', tr(MON, '17:00'), null),
+    ]);
+    prisma.unit.findMany.mockImplementation(({ where }: any) => {
+      if (where.status === 'QC_IN_PROGRESS') {
+        return Promise.resolve([
+          {
+            id: 'unit-o1',
+            erpSerial: 'SN-o1',
+            variant: { product: { id: 'p', name: 'Switch', categoryId: 'cat-handheld' } },
+            inspections: [{ id: 'o1', inspectorId: 'u-ali', startedAt: tr(TUE, '14:00') }],
+            qcTransferItems: [],
+          },
+          {
+            id: 'unit-o2',
+            erpSerial: 'SN-o2',
+            variant: { product: { id: 'p', name: 'Roborock', categoryId: 'cat-robot' } },
+            inspections: [{ id: 'o2', inspectorId: 'u-ali', startedAt: tr(MON, '17:00') }],
+            qcTransferItems: [],
+          },
+        ]);
+      }
+      return Promise.resolve([
+        {
+          id: 'unit-p1',
+          variant: { product: { categoryId: 'cat-robot' } },
+          qcTransferItems: [{ transfer: { handedOverToId: 'u-ali' } }],
+        },
+      ]);
+    });
+    prisma.unitPartDeficiency.findMany.mockResolvedValue([{ unitId: 'unit-o1' }]);
+
+    const res = await svc.getPerformanceDashboard({ days: 7 });
+    const o1 = res.activeUnits.find((u) => u.unitId === 'unit-o1')!;
+    // 14:00–15:30 = 90 dk; 15:00–15:10 molası da açık muayenede → aktif (molada çalışma) sayılır
+    expect(o1.activeSeconds).toBe(90 * 60);
+    expect(o1.thresholdSource).toBe('CATEGORY_TARGET');
+    expect(o1.alertLevel).toBe('OVERDUE'); // 90 dk > 45 dk
+    expect(o1.partWaiting).toBe(true);
+    const o2 = res.activeUnits.find((u) => u.unitId === 'unit-o2')!;
+    expect(o2.overnight).toBe(true);
+    expect(o2.delayReasons).toContain('Gün sonu iade edilmedi');
+    expect(res.summary.overnightOpenCount).toBe(1);
+
+    const ali = res.staff.find((s) => s.inspectorId === 'u-ali')!;
+    expect(ali.workload).toMatchObject({ inProgress: 2, assignedNotStarted: 1, partWaiting: 1, overnightOpen: 1 });
+  });
+
+  it('filters hierarchically by parent category', async () => {
+    const prisma = makePrismaMock();
+    const svc = new QcAnalyticsService(prisma, { log: jest.fn() } as any);
+    prisma.category.findMany.mockResolvedValue(categories);
+    prisma.qcInspection.findMany.mockResolvedValue([
+      inspection('i1', 'u-1', 'cat-handheld', tr(MON, '09:10'), tr(MON, '09:30')),
+      inspection('i2', 'u-1', 'cat-robot', tr(MON, '10:10'), tr(MON, '10:30')),
+    ]);
     const res = await svc.getPerformanceDashboard({ categoryId: 'cat-console', days: 0 });
     expect(res.summary.completedCount).toBe(1);
-    expect(res.categories).toHaveLength(1);
-    expect(res.categories[0].categoryId).toBe('cat-handheld');
+    expect(res.categories.map((c) => c.categoryId)).toEqual(['cat-handheld']);
   });
 
-  it('updates category target minutes and logs audit entry', async () => {
+  it('computes rework rates and counts staff errors only when verified', async () => {
+    const prisma = makePrismaMock();
+    const svc = new QcAnalyticsService(prisma, { log: jest.fn() } as any);
+    prisma.category.findMany.mockResolvedValue(categories);
+    prisma.qcInspection.findMany.mockResolvedValue([
+      inspection('a1', 'u-ali', 'cat-robot', tr(MON, '09:10'), tr(MON, '09:30')),
+      inspection('a2', 'u-ali', 'cat-robot', tr(MON, '09:40'), tr(MON, '10:00')),
+      inspection('a3', 'u-ali', 'cat-robot', tr(MON, '10:10'), tr(MON, '10:30')),
+      inspection('a4', 'u-ali', 'cat-robot', tr(MON, '13:10'), tr(MON, '13:30')),
+    ]);
+    prisma.qcRework.count.mockResolvedValue(2);
+    prisma.qcRework.findMany.mockResolvedValue([
+      { id: 'r1', inspectionId: 'a1', reason: 'UNREPORTED_DEFECT', source: 'MARKETPLACE_RETURN', responsibilityType: 'STAFF', responsibleUserId: 'u-ali', verification: 'VERIFIED' },
+      { id: 'r2', inspectionId: 'a2', reason: 'WRONG_GRADE', source: 'CORRECTION', responsibilityType: 'STAFF', responsibleUserId: 'u-ali', verification: 'PENDING' },
+    ]);
+    const res = await svc.getPerformanceDashboard({ days: 30 });
+    expect(res.summary.quality).toMatchObject({
+      available: true,
+      reworkCount: 2,
+      reworkRate: 50,
+      firstPassRate: 50,
+      staffErrorCount: 1,
+      staffErrorRate: 25,
+      pendingVerificationCount: 1,
+    });
+    expect(res.quality.reasons.map((r) => r.reason).sort()).toEqual(['UNREPORTED_DEFECT', 'WRONG_GRADE']);
+  });
+
+  it('evaluates completed inspections against the target valid at completion time', async () => {
+    const prisma = makePrismaMock();
+    const svc = new QcAnalyticsService(prisma, { log: jest.fn() } as any);
+    prisma.category.findMany.mockResolvedValue([
+      { id: 'cat-robot', name: 'Robot Süpürgeler', parentId: null, qcTargetMinutes: 60 },
+    ]);
+    prisma.qcCategoryTargetHistory.findMany.mockResolvedValue([
+      { id: 'h1', categoryId: 'cat-robot', targetMinutes: 15, effectiveFrom: tr(MON, '00:00'), effectiveTo: tr(TUE, '08:00'), updatedById: null, createdAt: tr(MON, '00:00') },
+      { id: 'h2', categoryId: 'cat-robot', targetMinutes: 60, effectiveFrom: tr(TUE, '08:00'), effectiveTo: null, updatedById: 'u-mgr', createdAt: tr(TUE, '08:00') },
+    ]);
+    prisma.qcInspection.findMany.mockResolvedValue([
+      inspection('old', 'u-ali', 'cat-robot', tr(MON, '09:10'), tr(MON, '09:40')), // 30 dk > 15 dk (o günkü hedef)
+      inspection('new', 'u-ali', 'cat-robot', tr(TUE, '09:10'), tr(TUE, '09:40')), // 30 dk < 60 dk
+    ]);
+    const res = await svc.getPerformanceDashboard({ days: 30 });
+    expect(res.inspections.find((i) => i.inspectionId === 'old')!.overTarget).toBe(true);
+    expect(res.inspections.find((i) => i.inspectionId === 'new')!.overTarget).toBe(false);
+    expect(res.categories[0].withinTargetPct).toBe(50);
+    expect(res.categories[0].effectiveTargetMinutes).toBe(60);
+  });
+
+  it('versions category target changes and logs an audit entry', async () => {
     const prisma = makePrismaMock();
     const audit = { log: jest.fn().mockResolvedValue(undefined) };
-    const svc = new QcAnalyticsService(prisma as any, audit as any);
-
-    prisma.category.findUnique.mockResolvedValue({
-      id: 'cat-1',
-      name: 'Oyun Konsolları',
-      qcTargetMinutes: null,
-    });
-    prisma.category.update.mockResolvedValue({
-      id: 'cat-1',
-      name: 'Oyun Konsolları',
-      qcTargetMinutes: 40,
-    });
+    const svc = new QcAnalyticsService(prisma, audit as any);
+    prisma.category.findUnique.mockResolvedValue({ id: 'cat-1', name: 'Oyun Konsolları', qcTargetMinutes: null });
+    prisma.category.update.mockResolvedValue({ id: 'cat-1', name: 'Oyun Konsolları', qcTargetMinutes: 40 });
 
     const out = await svc.updateCategoryTarget(ctx as any, 'cat-1', 40);
     expect(out.qcTargetMinutes).toBe(40);
-    expect(audit.log).toHaveBeenCalledWith(
-      ctx,
-      'QC_CATEGORY_TARGET_UPDATE',
-      'Category',
-      'cat-1',
-      { qcTargetMinutes: null },
-      { qcTargetMinutes: 40 },
-    );
+    expect(prisma.qcCategoryTargetHistory.updateMany).toHaveBeenCalledWith({
+      where: { categoryId: 'cat-1', effectiveTo: null },
+      data: { effectiveTo: expect.any(Date) },
+    });
+    expect(prisma.qcCategoryTargetHistory.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ categoryId: 'cat-1', targetMinutes: 40, durationType: 'ACTIVE', updatedById: 'u-mgr' }),
+    });
+    expect(audit.log).toHaveBeenCalledWith(ctx, 'QC_CATEGORY_TARGET_UPDATE', 'Category', 'cat-1', { qcTargetMinutes: null }, { qcTargetMinutes: 40 });
 
     prisma.category.findUnique.mockResolvedValue(null);
-    await expect(svc.updateCategoryTarget(ctx as any, 'missing', 40)).rejects.toThrow(
-      NotFoundException,
-    );
+    await expect(svc.updateCategoryTarget(ctx as any, 'missing', 40)).rejects.toThrow(NotFoundException);
+  });
+
+  it('rejects invalid or past-dated shift schedules', async () => {
+    const prisma = makePrismaMock();
+    const svc = new QcAnalyticsService(prisma, { log: jest.fn() } as any);
+    const week = { '1': { start: '09:00', end: '18:05', breaks: [{ start: '12:30', end: '13:00' }] } };
+    await expect(svc.updateShiftSchedule(mgr, ctx, { week, effectiveFrom: MON })).rejects.toThrow(BadRequestException);
+    await expect(
+      svc.updateShiftSchedule(mgr, ctx, { week: { '1': { start: '18:00', end: '09:00', breaks: [] } } }),
+    ).rejects.toThrow(/paydos/);
+    prisma.qcShiftSchedule.create.mockResolvedValue({ id: 's1' });
+    await svc.updateShiftSchedule(mgr, ctx, { week });
+    expect(prisma.qcShiftSchedule.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ effectiveFrom: tr(TUE, '00:00'), createdById: 'u-mgr' }),
+    });
+  });
+
+  it('requires a responsible user before verifying a staff error and resets verification on responsibility change', async () => {
+    const prisma = makePrismaMock();
+    const svc = new QcAnalyticsService(prisma, { log: jest.fn() } as any);
+    prisma.qcRework.findUnique.mockResolvedValue({
+      id: 'r1', reason: 'OTHER', responsibilityType: 'UNDETERMINED', verification: 'PENDING', responsibleUserId: null,
+    });
+    await expect(
+      svc.updateRework(mgr, ctx, 'r1', { responsibilityType: 'STAFF', verification: 'VERIFIED' }),
+    ).rejects.toThrow(BadRequestException);
+
+    prisma.qcRework.findUnique.mockResolvedValue({
+      id: 'r1', reason: 'OTHER', responsibilityType: 'STAFF', verification: 'VERIFIED', responsibleUserId: 'u-ali',
+    });
+    prisma.qcRework.update.mockResolvedValue({ id: 'r1' });
+    await svc.updateRework(mgr, ctx, 'r1', { responsibilityType: 'CUSTOMER' });
+    expect(prisma.qcRework.update).toHaveBeenCalledWith({
+      where: { id: 'r1' },
+      data: expect.objectContaining({ responsibilityType: 'CUSTOMER', verification: 'PENDING', verifiedById: null }),
+    });
+  });
+
+  it('calculates percentiles like percentile_cont and labels samples', () => {
+    const s = calcDurationStats([10, 20, 30, 40]);
+    expect(s).toMatchObject({ count: 4, avgSeconds: 25, medianSeconds: 25, p75Seconds: 33, minSeconds: 10, maxSeconds: 40 });
+    expect(calcDurationStats([]).avgSeconds).toBeNull();
+    expect(sampleLevel(4)).toBe('INSUFFICIENT');
+    expect(sampleLevel(5)).toBe('PRELIMINARY');
+    expect(sampleLevel(20)).toBe('RELIABLE');
   });
 });

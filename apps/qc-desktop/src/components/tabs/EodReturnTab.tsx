@@ -126,7 +126,7 @@ export function EodReturnTab({
         delete next[ret.id];
         return next;
       });
-      toast(`${ret.transferNo} gün sonu iade fişindeki tüm ürünler İç Kabul Deposuna geri alındı.`, 'success');
+      toast(`İadedeki ${ret.items.length} ürün (${ret.items.map((it) => it.erpSerial.trim()).join(', ')}) İç Kabul Deposuna geri alındı.`, 'success');
       await onUpdated();
     } catch (err) {
       void playScanBeep(false);
@@ -326,7 +326,6 @@ export function EodReturnTab({
           <table>
             <thead>
               <tr>
-                <th>İade Fişi No</th>
                 <th>Gönderen KK</th>
                 <th>Teslim Alan Depocu</th>
                 <th>Ürünler (ERP Seri)</th>
@@ -341,9 +340,6 @@ export function EodReturnTab({
                 const allScanned = ret.items.length > 0 && scanned.length >= ret.items.length;
                 return (
                   <tr key={ret.id}>
-                    <td>
-                      <span className="code-pill">{ret.transferNo}</span>
-                    </td>
                     <td>{ret.fromName}</td>
                     <td>{ret.toName}</td>
                     <td>
@@ -419,7 +415,7 @@ export function EodReturnTab({
                           >
                             <input
                               className="mono"
-                              aria-label={`${ret.transferNo} iadesi için ERP seri okutun`}
+                              aria-label={`İade (${ret.items.length} ürün) için ERP seri okutun`}
                               placeholder="ERP seri okutun…"
                               value={returnAcceptInput[ret.id] ?? ''}
                               onChange={(e) =>
@@ -451,7 +447,7 @@ export function EodReturnTab({
               })}
               {returns.length === 0 && (
                 <tr>
-                  <td colSpan={canHandover ? 7 : 6} className="muted" style={{ textAlign: 'center', padding: 20 }}>
+                  <td colSpan={canHandover ? 6 : 5} className="muted" style={{ textAlign: 'center', padding: 20 }}>
                     Henüz gün sonu iade fişi oluşturulmamış.
                   </td>
                 </tr>

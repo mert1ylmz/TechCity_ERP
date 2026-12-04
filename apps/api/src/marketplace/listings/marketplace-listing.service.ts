@@ -10,7 +10,7 @@ import { AuditContext, AuditService } from '../../audit/audit.service';
 import { AuthUser } from '../../auth/decorators';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterRegistryService } from '../core/adapter-registry.service';
-import { assertMarketplaceGradeAuthorization } from '../core/grade-policy';
+import { assertMarketplaceGradeAuthorization, MARKETPLACE_BLOCKED_GRADES } from '../core/grade-policy';
 import { CreateMarketplaceListingDto, UpdateMarketplaceListingDto } from '../dto';
 import { MarketplaceEventsService } from '../events/marketplace-events.service';
 import { MarketplacePricingService, PriceRuleConfig } from '../sync/marketplace-pricing.service';
@@ -368,6 +368,7 @@ export class MarketplaceListingService {
         where: {
           status: UnitStatus.SELLABLE,
           location: { type: LocationType.SELLABLE_SHELF },
+          qcGrade: { notIn: MARKETPLACE_BLOCKED_GRADES },
         },
         _count: { _all: true },
       });

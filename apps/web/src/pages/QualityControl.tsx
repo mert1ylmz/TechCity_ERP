@@ -1,4 +1,5 @@
 import { FormEvent, Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { computeQcGradeLock, gradeLockMessage, isGradeAllowedByLock, QcGradeLock, QcStepFindings } from '../utils/qcGradeLock';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
@@ -10,7 +11,6 @@ import { useUiFeedback } from '../context/UiFeedbackContext';
 import { CategoryPath } from '../components/CategoryPath';
 import { LabelPrintModal, PrintableLabel, printLabelsDirectly } from '../components/LabelPrintModal';
 import { QcCardModal } from '../components/QcCardModal';
-import { QcPerformanceDashboard } from '../components/QcPerformanceDashboard';
 import { playScanBeep as playBeep } from '../utils/scanSound';
 import {
   PersonRef,
@@ -266,7 +266,7 @@ interface QcRequestItem {
   qcTransfer?: { id: string; transferNo: string; status: string } | null;
 }
 
-type TabKey = 'handover' | 'requests' | 'inspect' | 'release' | 'history' | 'analytics' | 'checkpoints' | 'spare-parts';
+type TabKey = 'handover' | 'requests' | 'inspect' | 'release' | 'history' | 'checkpoints' | 'spare-parts';
 
 function countQcWords(text: string): number {
   return text.trim().split(/\s+/).filter(Boolean).length;
@@ -276,16 +276,30 @@ const QC_NOTE_MAX_WORDS = 30;
 const QC_NOTE_MAX_CHARS = 30;
 
 /** Ana derece (A-E) seçimi; D ve E seçilince alt derece (D1-D5 / E1-E6) seçimi istenir. */
-function QcGradeFields({ value, onChange, idPrefix }: { value: string; onChange: (grade: string) => void; idPrefix: string }) {
+function QcGradeFields({
+  value,
+  onChange,
+  idPrefix,
+  lock,
+}: {
+  value: string;
+  onChange: (grade: string) => void;
+  idPrefix: string;
+  /** Muayene bulgularından gelen derece kilidi (düzeltme ekranında yok) */
+  lock?: QcGradeLock;
+}) {
   const main = value.charAt(0);
   const subs = main === 'D' || main === 'E' ? QC_SUB_GRADES[main] : null;
+  const exact = lock?.mode === 'EXACT';
+  const allowed = (g: string) => !lock || isGradeAllowedByLock(lock, g);
+  const mainAllowed = (g: string) => allowed(g) || (QC_SUB_GRADES[g as 'D' | 'E'] ?? []).some(allowed);
   return (
     <>
       <div className="field">
-        <label htmlFor={`${idPrefix}-grade`}>Kalite Derecesi *</label>
-        <select id={`${idPrefix}-grade`} value={main} onChange={(e) => onChange(e.target.value)}>
+        <label htmlFor={`${idPrefix}-grade`}>Kalite Derecesi *{exact ? ' 🔒' : ''}</label>
+        <select id={`${idPrefix}-grade`} value={main} disabled={exact} onChange={(e) => onChange(e.target.value)}>
           {QC_MAIN_GRADES.map((g) => (
-            <option key={g} value={g}>
+            <option key={g} value={g} disabled={!mainAllowed(g)}>
               {g} — {QC_GRADE_DESC[g]}
             </option>
           ))}
@@ -297,13 +311,14 @@ function QcGradeFields({ value, onChange, idPrefix }: { value: string; onChange:
           <select
             id={`${idPrefix}-sub-grade`}
             value={subs.includes(value) ? value : ''}
+            disabled={exact}
             onChange={(e) => onChange(e.target.value)}
           >
             <option value="" disabled>
               Alt derece seçin
             </option>
             {subs.map((g) => (
-              <option key={g} value={g}>
+              <option key={g} value={g} disabled={!allowed(g)}>
                 {g} — {QC_GRADE_DESC[g]}
               </option>
             ))}
@@ -344,10 +359,10 @@ export function QualityControl({ me }: { me: Me }) {
   const urlTab = searchParams.get('tab') as TabKey | null;
 
   const defaultTab: TabKey = canWriteQc && !canManageQc && !canHandover ? 'inspect' : canHandover && !canManageQc ? 'handover' : 'inspect';
-  const [tab, setTab] = useState<TabKey>(urlTab && ['handover', 'requests', 'inspect', 'release', 'history', 'analytics'].includes(urlTab) ? urlTab : defaultTab);
+  const [tab, setTab] = useState<TabKey>(urlTab && ['handover', 'requests', 'inspect', 'release', 'history'].includes(urlTab) ? urlTab : defaultTab);
 
   useEffect(() => {
-    if (urlTab && ['handover', 'requests', 'inspect', 'release', 'history', 'analytics'].includes(urlTab)) {
+    if (urlTab && ['handover', 'requests', 'inspect', 'release', 'history'].includes(urlTab)) {
       setTab(urlTab);
     }
   }, [urlTab]);
@@ -446,6 +461,31 @@ export function QualityControl({ me }: { me: Me }) {
   const [scanSerial, setScanSerial] = useState('');
   const [activeUnit, setActiveUnit] = useState<QueueUnit | null>(null);
   const [grade, setGrade] = useState<string>('A');
+
+  // Muayene adımlarındaki bulgulardan derece kilidi (sunucu da aynı kuralı uygular).
+  const stepFindings = useMemo<QcStepFindings>(() => {
+    const vals = Object.values(schemaPartStatuses);
+    return {
+      boxStatus,
+      boxDamage: boxDamageLevel,
+      scratch: vals.includes('SCRATCH') ? scratchLevel : 'NONE',
+      damaged: vals.includes('DAMAGED') || vals.includes('CRACKED'),
+      damageBlocksFunction: qcTree.damageBlocksFunction,
+      missing: vals.includes('MISSING') || missingSchemaPartIds.length > 0,
+      missingBlocksFunction: qcTree.missingBlocksFunction,
+      powersOn: qcTree.powersOn,
+      functionsProperly: qcTree.functionsProperly,
+      e4Scrap: isE4Scrap,
+    };
+  }, [schemaPartStatuses, boxStatus, boxDamageLevel, scratchLevel, qcTree, missingSchemaPartIds, isE4Scrap]);
+  const gradeLock = useMemo(() => computeQcGradeLock(stepFindings), [stepFindings]);
+  const handleGradeChange = (next: string) => {
+    if (!isGradeAllowedByLock(gradeLock, next)) {
+      setError(gradeLockMessage(gradeLock));
+      return;
+    }
+    setGrade(next);
+  };
   const [notes, setNotes] = useState('');
   const [gradeChangeReason, setGradeChangeReason] = useState('');
   const [warrantyNumber, setWarrantyNumber] = useState('');
@@ -1173,6 +1213,7 @@ export function QualityControl({ me }: { me: Me }) {
         method: 'POST',
         body: JSON.stringify({
           grade,
+          stepFindings,
           notes: trimmedNotes,
           ...(Boolean(activeUnit.qcGrade) && grade !== activeUnit.qcGrade
             ? { gradeChangeReason: gradeChangeReason.trim() }
@@ -1584,11 +1625,6 @@ export function QualityControl({ me }: { me: Me }) {
               </span>
             )}
           </button>
-          {canManageQc && (
-            <button className={tab === 'analytics' ? 'primary' : ''} onClick={() => setTab('analytics')}>
-              6. 📊 Performans &amp; Süre Takibi
-            </button>
-          )}
           <button className={tab === 'spare-parts' ? 'primary' : ''} onClick={() => setTab('spare-parts')}>
             8. ♻️ Sarf Parça &amp; Eksik Bekleyenler
           </button>
@@ -3021,7 +3057,7 @@ export function QualityControl({ me }: { me: Me }) {
                         >
                           <strong style={{ fontSize: 13.5, color: '#0f172a' }}>3. ⚡ Fonksiyon Testi &amp; Kalite Derecesi</strong>
                           <span className="badge ACTIVE" style={{ fontSize: 11 }}>
-                            Önerilen Derece: {grade}
+                            {gradeLock.mode === 'EXACT' ? `🔒 Kilitli Derece: ${grade}` : `Önerilen Derece: ${grade}`}
                           </span>
                         </button>
                         {qcStep === 3 && (
@@ -3056,8 +3092,14 @@ export function QualityControl({ me }: { me: Me }) {
                   );
                 })()}
 
+                {gradeLock.mode !== 'NONE' && (
+                  <div className={gradeLock.mode === 'EXACT' ? 'error' : 'info-banner'} role="status" style={{ marginBottom: 10, fontSize: 13 }}>
+                    {gradeLock.mode === 'EXACT' ? '🔒 ' : ''}
+                    {gradeLockMessage(gradeLock)}
+                  </div>
+                )}
                 <div className="row">
-                  <QcGradeFields value={grade} onChange={setGrade} idPrefix="qc-inspect" />
+                  <QcGradeFields value={grade} onChange={handleGradeChange} idPrefix="qc-inspect" lock={gradeLock} />
                   <div className="field" style={{ flex: 2 }}>
                     <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <span>Açıklama * (Zorunlu, en fazla {QC_NOTE_MAX_CHARS} karakter)</span>
@@ -4651,10 +4693,6 @@ export function QualityControl({ me }: { me: Me }) {
             </div>
           </div>
         </div>
-      )}
-
-      {tab === 'analytics' && canManageQc && (
-        <QcPerformanceDashboard onOpenUnitCard={(serial) => setSelectedCardSerial(serial)} />
       )}
 
       {/* KK Yöneticisi Kayıt Güncelleme Modalı */}

@@ -60,7 +60,7 @@ function renderComponentByPattern(pattern: string, isActive: boolean, me: Me) {
     case '/kalite-kontrol':
       return <QualityControl me={me} />;
     case '/kk-personel-takip':
-      return <QcStaffTracking />;
+      return <QcStaffTracking me={me} />;
     case '/teknik-servis':
       return <ServiceTickets />;
     case '/depolar':

@@ -151,14 +151,12 @@ const outlineBtnStyle: React.CSSProperties = {
 export function MarketplaceCatalogView({
   accounts,
   canManage,
-  canApproveDGrade = false,
   onNavigateTab,
   onNotice,
   onError,
 }: {
   accounts: CatalogAccountItem[];
   canManage: boolean;
-  canApproveDGrade?: boolean;
   onNavigateTab?: (tab: 'overview' | 'products' | 'orders' | 'returns' | 'settings') => void;
   onNotice: (msg: string) => void;
   onError: (msg: string) => void;
@@ -1292,7 +1290,6 @@ export function MarketplaceCatalogView({
       <ListingEditDrawer
         listingId={drawerListingId}
         canManage={canManage}
-        canApproveDGrade={canApproveDGrade}
         onClose={() => setDrawerListingId(null)}
         onNotice={onNotice}
         onError={onError}

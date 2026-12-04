@@ -43,7 +43,7 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
       qcInspection: {
         create: jest.fn(),
         update: jest.fn(),
-        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       },
       qcRelease: {
         create: jest.fn(),
@@ -291,6 +291,26 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
         }),
       }),
     );
+  });
+
+  it('Derece kilidi: kullanıma engel eksik parça (E3) bulgusuyla başka derece kaydedilemez, eksik parça E3 değilse D3 altı seçilemez', async () => {
+    const { prisma, audit } = makePrismaMock();
+    const svc = new QcService(prisma, audit as any);
+    await expect(
+      svc.completeQc(qcStaff, ctx, 'unit-1', {
+        grade: 'D3',
+        notes: 'Pil kapağı yok',
+        stepFindings: { missing: true, missingBlocksFunction: true },
+      }),
+    ).rejects.toThrow('E3 olarak kilitlendi');
+    await expect(
+      svc.completeQc(qcStaff, ctx, 'unit-1', {
+        grade: 'C',
+        notes: 'Kapak yok',
+        missingSchemaPartIds: ['00000000-0000-4000-8000-000000000001'],
+      }),
+    ).rejects.toThrow('en az D3');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
   it('Düzeltmede derece değişiyorsa gerekçe zorunludur', async () => {
@@ -980,8 +1000,9 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
         where: { id: { in: ['u-1', 'u-2'] }, status: { in: ['QC_PENDING', 'QC_IN_PROGRESS'] } },
         data: { status: 'STAGING', qcStartedAt: null, qcStartedById: null },
       });
-      expect(tx.qcInspection.deleteMany).toHaveBeenCalledWith({
-        where: { unitId: { in: ['u-1', 'u-2'] }, completedAt: null },
+      expect(tx.qcInspection.updateMany).toHaveBeenCalledWith({
+        where: { unitId: { in: ['u-1', 'u-2'] }, completedAt: null, cancelledAt: null },
+        data: expect.objectContaining({ cancelReason: 'EOD_RETURN' }),
       });
       expect(tx.processEvent.create).toHaveBeenCalledWith(
         expect.objectContaining({

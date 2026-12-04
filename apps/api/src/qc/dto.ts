@@ -4,7 +4,9 @@ import {
   IsArray,
   IsBoolean,
   IsEnum,
+  IsIn,
   IsInt,
+  IsObject,
   IsOptional,
   IsString,
   IsUUID,
@@ -14,7 +16,16 @@ import {
   MinLength,
   ValidateNested,
 } from 'class-validator';
-import { ConditionTag, LocationType, QcGrade, QcReleaseDecision, ServiceTicketStatus } from '@prisma/client';
+import {
+  ConditionTag,
+  LocationType,
+  QcGrade,
+  QcReleaseDecision,
+  QcResponsibilityType,
+  QcReworkReason,
+  QcReworkVerification,
+  ServiceTicketStatus,
+} from '@prisma/client';
 
 export class CreateQcTransferDto {
   @IsUUID()
@@ -36,9 +47,57 @@ export class ScanQcUnitDto {
   erpSerial: string;
 }
 
+/** Muayene adımlarının bulguları; sunucu derece kilidini bunlardan yeniden hesaplar. */
+export class QcStepFindingsDto {
+  @IsOptional()
+  @IsIn(['INTACT', 'DAMAGED', 'MISSING'])
+  boxStatus?: 'INTACT' | 'DAMAGED' | 'MISSING' | null;
+
+  @IsOptional()
+  @IsIn(['MINIMAL', 'MODERATE', 'HEAVY'])
+  boxDamage?: 'MINIMAL' | 'MODERATE' | 'HEAVY' | null;
+
+  @IsOptional()
+  @IsIn(['NONE', 'LIGHT', 'DEEP'])
+  scratch?: 'NONE' | 'LIGHT' | 'DEEP';
+
+  @IsOptional()
+  @IsBoolean()
+  damaged?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  damageBlocksFunction?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  missing?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  missingBlocksFunction?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  powersOn?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  functionsProperly?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  e4Scrap?: boolean;
+}
+
 export class CompleteQcDto {
   @IsEnum(QcGrade)
   grade: QcGrade;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => QcStepFindingsDto)
+  stepFindings?: QcStepFindingsDto;
 
   @IsString()
   notes: string;
@@ -452,3 +511,62 @@ export class UpdateCategoryQcTargetDto {
   qcTargetMinutes?: number | null;
 }
 
+export class UpdateQcShiftScheduleDto {
+  /** "0".."6" (0 = Pazar) → { start: "09:00", end: "18:05", breaks: [{ start, end, label }] } | null */
+  @IsObject()
+  week!: Record<string, unknown>;
+
+  /** Geçerlilik başlangıcı (YYYY-MM-DD, İstanbul). Boşsa bugün. Geçmiş tarih kabul edilmez. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(10)
+  effectiveFrom?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  note?: string;
+}
+
+export class CreateQcReworkDto {
+  @IsString()
+  @MinLength(1)
+  @MaxLength(64)
+  erpSerial!: string;
+
+  @IsEnum(QcReworkReason)
+  reason!: QcReworkReason;
+
+  @IsOptional()
+  @IsEnum(QcResponsibilityType)
+  responsibilityType?: QcResponsibilityType;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  note?: string;
+}
+
+export class UpdateQcReworkDto {
+  @IsOptional()
+  @IsEnum(QcReworkReason)
+  reason?: QcReworkReason;
+
+  @IsOptional()
+  @IsEnum(QcResponsibilityType)
+  responsibilityType?: QcResponsibilityType;
+
+  @IsOptional()
+  @IsEnum(QcReworkVerification)
+  verification?: QcReworkVerification;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  outcome?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  note?: string;
+}

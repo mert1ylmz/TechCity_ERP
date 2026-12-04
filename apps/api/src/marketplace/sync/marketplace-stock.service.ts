@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { marketplaceSellableGrades } from '../core/grade-policy';
 import { LocationType, MarketplaceListingStatus, QcGrade, UnitStatus } from '@prisma/client';
 import { AuditContext, AuditService } from '../../audit/audit.service';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -37,8 +38,9 @@ export class MarketplaceStockService {
       throw new NotFoundException(`Listeleme bulunamadı: ${listingId}`);
     }
 
-    const allowedGrades: QcGrade[] =
-      listing.allowedGrades.length > 0 ? listing.allowedGrades : ['A', 'B'];
+    const allowedGrades: QcGrade[] = marketplaceSellableGrades(
+      listing.allowedGrades.length > 0 ? listing.allowedGrades : ['A', 'B'],
+    );
 
     const physicalPoolQty = await this.prisma.unit.count({
       where: {

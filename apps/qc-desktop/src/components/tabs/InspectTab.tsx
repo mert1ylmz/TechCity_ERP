@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { computeQcGradeLock, gradeLockMessage, isGradeAllowedByLock, QcStepFindings } from '../../qcGradeLock';
 import { api, AuthMe } from '../../api';
 import { useUiFeedback } from '../../context/UiFeedbackContext';
 import {
@@ -100,6 +101,32 @@ export function InspectTab({
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   const activeUnitId = activeUnit?.id ?? null;
+
+  // Muayene adımlarındaki bulgulardan derece kilidi (sunucu da aynı kuralı uygular).
+  const stepFindings = useMemo<QcStepFindings>(() => {
+    const vals = Object.values(schemaPartStatuses);
+    return {
+      boxStatus,
+      boxDamage: boxDamageLevel,
+      scratch: vals.includes('SCRATCH') ? scratchLevel : 'NONE',
+      damaged: vals.includes('DAMAGED') || vals.includes('CRACKED'),
+      damageBlocksFunction: qcTree.damageBlocksFunction,
+      missing: vals.includes('MISSING') || missingSchemaPartIds.length > 0,
+      missingBlocksFunction: qcTree.missingBlocksFunction,
+      powersOn: qcTree.powersOn,
+      functionsProperly: qcTree.functionsProperly,
+      e4Scrap: isE4Scrap,
+    };
+  }, [schemaPartStatuses, boxStatus, boxDamageLevel, scratchLevel, qcTree, missingSchemaPartIds, isE4Scrap]);
+  const gradeLock = useMemo(() => computeQcGradeLock(stepFindings), [stepFindings]);
+
+  const handleGradeChange = (next: string) => {
+    if (!isGradeAllowedByLock(gradeLock, next)) {
+      toast(gradeLockMessage(gradeLock), 'error');
+      return;
+    }
+    setGrade(next);
+  };
 
   useEffect(() => {
     if (!activeUnit) {
@@ -389,6 +416,7 @@ export function InspectTab({
         method: 'POST',
         body: JSON.stringify({
           grade,
+          stepFindings,
           notes: trimmedNotes,
           ...(activeUnit.qcGrade && grade !== activeUnit.qcGrade ? { gradeChangeReason: trimmedGradeReason } : {}),
           warrantyNumber: warrantyNumber.trim() || undefined,
@@ -542,7 +570,8 @@ export function InspectTab({
           isE4Scrap={isE4Scrap}
           onToggleE4Scrap={handleToggleE4Scrap}
           grade={grade}
-          onGradeChange={setGrade}
+          onGradeChange={handleGradeChange}
+          gradeLock={gradeLock}
           notes={notes}
           onNotesChange={setNotes}
           gradeChangeReason={gradeChangeReason}

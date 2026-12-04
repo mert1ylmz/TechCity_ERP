@@ -556,6 +556,7 @@ model Unit {
   inboundPackage      InboundPackage? @relation(fields: [inboundPackageId], references: [id])
   movements           StockMovement[]
   inspections         QcInspection[]
+  qcReworks           QcRework[]
   serviceTickets      ServiceTicket[]
   qcTransferItems     QcTransferItem[]
   qcReleaseItems      QcReleaseItem[]
@@ -596,6 +597,9 @@ model QcInspection {
   isReinspection       Boolean                  @default(false) // Daha önce derecelendirilmiş ürünün yeniden muayenesi (servis dönüşü vb.)
   previousGrade        QcGrade? // Muayene başlarken ürünün mevcut kalite derecesi
   gradeChangeReason    String? // Derece önceki dereceden farklıysa zorunlu gerekçe
+  categoryId           String? // Muayene anındaki ürün kategorisi (performans raporları için anlık görüntü)
+  cancelledAt          DateTime? // Tamamlanmadan kapatıldı (ör. gün sonu depoya iade); süre zaman çizelgesine yazılır, istatistiğe girmez
+  cancelReason         String? // EOD_RETURN vb.
   createdAt            DateTime                 @default(now())
   unit                 Unit                     @relation(fields: [unitId], references: [id], onDelete: Cascade)
   checkpoints          QcInspectionCheckpoint[]
@@ -603,6 +607,90 @@ model QcInspection {
   @@index([unitId, createdAt])
   @@index([inspectorId, completedAt])
   @@index([completedAt])
+  @@index([inspectorId, startedAt])
+}
+
+/// KK ortak mesai / mola takvimi (sürümlü). Raporlar her günü kendi tarihindeki sürümle hesaplar.
+model QcShiftSchedule {
+  id            String   @id @default(uuid())
+  effectiveFrom DateTime
+  week          Json // { "0".."6": { start: "09:00", end: "18:05", breaks: [{ start, end, label }] } | null } (0 = Pazar)
+  note          String?
+  createdById   String?
+  createdAt     DateTime @default(now())
+
+  @@index([effectiveFrom])
+}
+
+/// Kategori hedef KK süresi geçmişi. Tamamlanan muayene, tamamlandığı andaki hedefle değerlendirilir.
+model QcCategoryTargetHistory {
+  id            String    @id @default(uuid())
+  categoryId    String
+  targetMinutes Int? // null = hedef kaldırıldı
+  durationType  String    @default("ACTIVE") // ACTIVE (aktif işlem süresi)
+  effectiveFrom DateTime
+  effectiveTo   DateTime?
+  updatedById   String?
+  createdAt     DateTime  @default(now())
+
+  @@index([categoryId, effectiveFrom])
+}
+
+enum QcReworkSource {
+  MARKETPLACE_RETURN // Pazaryeri / müşteri iadesi
+  CORRECTION // KK derece düzeltmesi
+  MANUAL // Yönetici tarafından elle açılan tekrar işlem
+}
+
+enum QcReworkReason {
+  CUSTOMER_PREFERENCE // Müşteri beğenmedi / vazgeçti
+  NEW_FAULT // Sonradan oluşan yeni arıza
+  MISSING_PART // Eksik parça / aksesuar
+  WRONG_PRODUCT_INFO // Yanlış ürün bilgisi / eşleştirme
+  WRONG_GRADE // Hatalı kalite derecesi
+  UNREPORTED_DEFECT // Satışta belirtilmeyen kusur
+  OTHER
+}
+
+enum QcResponsibilityType {
+  STAFF // KK personeli
+  CUSTOMER
+  PRODUCT // Ürün / üretici kaynaklı
+  PART_WAREHOUSE // Parça / depo süreci
+  UNDETERMINED
+}
+
+enum QcReworkVerification {
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+/// Tekrar işlem / iade sorumluluk kaydı. Personel hatası yalnızca VERIFIED + STAFF ise personele yazılır.
+model QcRework {
+  id                 String                @id @default(uuid())
+  unitId             String
+  inspectionId       String? // Tekrar işleme konu olan ilk (orijinal) muayene
+  reworkInspectionId String? // Yeniden kontrol / düzeltme muayenesi
+  source             QcReworkSource
+  reason             QcReworkReason        @default(OTHER)
+  responsibilityType QcResponsibilityType  @default(UNDETERMINED)
+  responsibleUserId  String? // Orijinal muayeneyi yapan personel (aday); sadece doğrulanırsa hataya sayılır
+  verification       QcReworkVerification  @default(PENDING)
+  verifiedById       String?
+  verifiedAt         DateTime?
+  outcome            String?
+  note               String?
+  reworkAt           DateTime              @default(now())
+  createdById        String?
+  createdAt          DateTime              @default(now())
+  updatedAt          DateTime              @updatedAt
+  unit               Unit                  @relation(fields: [unitId], references: [id], onDelete: Cascade)
+
+  @@index([unitId])
+  @@index([inspectionId])
+  @@index([responsibleUserId, verification])
+  @@index([reworkAt])
 }
 
 model QcCheckpointTemplate {

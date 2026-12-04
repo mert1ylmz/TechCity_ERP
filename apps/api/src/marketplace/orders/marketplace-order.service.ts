@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { marketplaceSellableGrades } from '../core/grade-policy';
 import {
   LocationType,
   MarketplaceOrderStatus,
@@ -206,10 +207,11 @@ export class MarketplaceOrderService {
         const needed = Math.max(0, item.quantity - item.cancelledQty - item.allocations.length);
         if (needed === 0) continue;
 
-        const allowedGrades: QcGrade[] =
+        const allowedGrades: QcGrade[] = marketplaceSellableGrades(
           item.listing?.allowedGrades && item.listing.allowedGrades.length > 0
             ? item.listing.allowedGrades
-            : (order.account.defaultAllowedGrades as QcGrade[]);
+            : (order.account.defaultAllowedGrades as QcGrade[]),
+        );
         const gradeStrings = allowedGrades.length > 0 ? allowedGrades : ['A', 'B'];
 
         const eqGroupId = item.listing?.equivalenceGroupId ?? null;
@@ -419,10 +421,11 @@ export class MarketplaceOrderService {
     for (const item of order.items) {
       const matchAlloc = item.allocations.find((a) => a.unitId === scannedUnit.id && !a.pickedAt);
       if (matchAlloc) {
-        const allowedGrades =
+        const allowedGrades = marketplaceSellableGrades(
           item.listing?.allowedGrades && item.listing.allowedGrades.length > 0
             ? item.listing.allowedGrades
-            : (order.account.defaultAllowedGrades as QcGrade[]);
+            : (order.account.defaultAllowedGrades as QcGrade[]),
+        );
         if (scannedUnit.qcGrade && !allowedGrades.includes(scannedUnit.qcGrade)) {
           throw new BadRequestException(
             `Kalite kontrol engeli: ${cleanSerial} (${scannedUnit.qcGrade}) bu listelemenin izin verdiği derecelerde (${allowedGrades.join(', ')}) değil.`,
@@ -474,10 +477,11 @@ export class MarketplaceOrderService {
       );
     }
 
-    const allowedGrades =
+    const allowedGrades = marketplaceSellableGrades(
       candidateItem.listing?.allowedGrades && candidateItem.listing.allowedGrades.length > 0
         ? candidateItem.listing.allowedGrades
-        : (order.account.defaultAllowedGrades as QcGrade[]);
+        : (order.account.defaultAllowedGrades as QcGrade[]),
+    );
     if (!scannedUnit.qcGrade || !allowedGrades.includes(scannedUnit.qcGrade)) {
       throw new BadRequestException(
         `Kalite kontrol engeli: ${cleanSerial} (${scannedUnit.qcGrade ?? 'Yok'}) izin verilen derecelerde (${allowedGrades.join(', ')}) değil.`,

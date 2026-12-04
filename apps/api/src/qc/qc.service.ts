@@ -7,6 +7,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { computeQcGradeLock, gradeLockMessage, isGradeAllowedByLock, QcStepFindings } from '@techcity/shared';
 import { normalizeBarcode } from '@techcity/shared';
 import { randomBytes } from 'crypto';
 import {
@@ -14,6 +15,8 @@ import {
   Prisma,
   QcReleaseDecision,
   QcRequestStatus,
+  QcResponsibilityType,
+  QcReworkReason,
   ServiceDispatchStatus,
   ServiceTicketStatus,
   UnitStatus,
@@ -23,6 +26,7 @@ import { AuthUser } from '../auth/decorators';
 import { loadCategoryPathMap } from '../catalog/category-path';
 import { MarketplaceStockService } from '../marketplace/sync/marketplace-stock.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { createQcRework } from './qc-analytics.service';
 import {
   GEMINI_SCHEMA_RESPONSE_SCHEMA,
   GEMINI_SCHEMA_SYSTEM_PROMPT,
@@ -1108,6 +1112,7 @@ export class QcService {
             startedAt: now,
             isReinspection: unit.qcGrade !== null,
             previousGrade: unit.qcGrade,
+            categoryId: unit.variant.product.categoryId,
           },
         });
         const updated = await tx.unit.update({
@@ -1224,6 +1229,15 @@ export class QcService {
   /** KK Elemanı Kalite Derecesi + Zorunlu QC Yorumu (max 30 kelime) + gereken ürünlerde Garanti Numarası girer ve etiket basar. */
   async completeQc(user: AuthUser, ctx: AuditContext, unitId: string, dto: CompleteQcDto) {
     const notes = validateQcNotes(dto.notes);
+    // Derece kilidi: muayene bulguları dereceyi belirler; son adımda bulguyla çelişen derece seçilemez.
+    const stepFindings: QcStepFindings = {
+      ...(dto.stepFindings ?? {}),
+      ...((dto.missingSchemaPartIds?.length ?? 0) > 0 ? { missing: true } : {}),
+    };
+    const gradeLock = computeQcGradeLock(stepFindings);
+    if (!isGradeAllowedByLock(gradeLock, dto.grade)) {
+      throw new BadRequestException(gradeLockMessage(gradeLock));
+    }
     return this.prisma.$transaction(async (tx) => {
       const [unit, categoryPaths] = await Promise.all([
         tx.unit.findUnique({
@@ -1244,7 +1258,7 @@ export class QcService {
               },
             },
             inspections: {
-              where: { completedAt: null },
+              where: { completedAt: null, cancelledAt: null },
               orderBy: { startedAt: 'desc' },
               take: 1,
             },
@@ -1296,9 +1310,11 @@ export class QcService {
             relabelRequired: true,
             completedAt: now,
             durationSeconds,
+            categoryId: unit.variant.product.categoryId,
             isReinspection: previousGrade !== null,
             previousGrade,
             gradeChangeReason: previousGrade && previousGrade !== dto.grade ? gradeChangeReason : null,
+            checklist: { stepFindings, gradeLock } as unknown as Prisma.InputJsonValue,
           },
         });
       } else {
@@ -1313,9 +1329,11 @@ export class QcService {
             startedAt,
             completedAt: now,
             durationSeconds,
+            categoryId: unit.variant.product.categoryId,
             isReinspection: previousGrade !== null,
             previousGrade,
             gradeChangeReason: previousGrade && previousGrade !== dto.grade ? gradeChangeReason : null,
+            checklist: { stepFindings, gradeLock } as unknown as Prisma.InputJsonValue,
           },
         });
         inspectionId = createdInsp.id;
@@ -1629,10 +1647,11 @@ export class QcService {
         );
       }
 
-      await tx.qcInspection.create({
+      const correction = await tx.qcInspection.create({
         data: {
           unitId: unit.id,
           inspectorId: user.id,
+          categoryId: unit.variant.product.categoryId,
           grade: dto.grade,
           notes,
           passed: true,
@@ -1646,6 +1665,18 @@ export class QcService {
           gradeChangeReason: gradeChanged ? reason : null,
         },
       });
+
+      // Derece değiştiyse hatalı sınıflandırma tekrar işlem kaydı açılır (sorumluluk yönetici onayı bekler)
+      if (gradeChanged && (tx as any).qcRework?.create) {
+        await createQcRework(tx, {
+          unitId: unit.id,
+          source: 'CORRECTION',
+          reason: 'WRONG_GRADE',
+          reworkInspectionId: correction?.id ?? null,
+          note: `${unit.qcGrade ?? '—'} → ${dto.grade}: ${reason}`,
+          createdById: user.id,
+        });
+      }
 
       const updated = await tx.unit.update({
         where: { id: unit.id },
@@ -4379,6 +4410,37 @@ Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 boun
         data: { unitId, type: 'RETURN_IN', note },
       });
     }
+    const reworkData = {
+      reason: (dto.blameType === 'QC_OVERSIGHT'
+        ? 'UNREPORTED_DEFECT'
+        : dto.blameType === 'CUSTOMER_PREFERENCE'
+          ? 'CUSTOMER_PREFERENCE'
+          : 'OTHER') as QcReworkReason,
+      responsibilityType: (dto.blameType === 'QC_OVERSIGHT'
+        ? 'STAFF'
+        : dto.blameType === 'CUSTOMER_PREFERENCE'
+          ? 'CUSTOMER'
+          : 'UNDETERMINED') as QcResponsibilityType,
+    };
+    const existingRework = await this.prisma.qcRework.findFirst({
+      where: { unitId, source: 'MARKETPLACE_RETURN' },
+      orderBy: { reworkAt: 'desc' },
+    });
+    if (existingRework) {
+      // Sınıflandırma değişince personel sorumluluğu yeniden doğrulanmalıdır
+      await this.prisma.qcRework.update({
+        where: { id: existingRework.id },
+        data: { ...reworkData, note, verification: 'PENDING', verifiedById: null, verifiedAt: null },
+      });
+    } else {
+      await createQcRework(this.prisma, {
+        unitId,
+        source: 'MARKETPLACE_RETURN',
+        ...reworkData,
+        note,
+        createdById: user.id,
+      });
+    }
     await this.audit.log(ctx, 'QC_RETURN_CLASSIFIED', 'Unit', unitId, undefined, { blameType: dto.blameType, note });
     return { ok: true, blameType: dto.blameType, note };
   }
@@ -4639,11 +4701,11 @@ Görseldeki tüm parça/aksesuar ve dış kasa açısı hücrelerini 0-1000 boun
         where: { id: { in: unitIds }, status: { in: ['QC_PENDING', 'QC_IN_PROGRESS'] } },
         data: { status: 'STAGING', qcStartedAt: null, qcStartedById: null },
       });
-      if (typeof (tx as any).qcInspection?.deleteMany === 'function') {
-        await tx.qcInspection.deleteMany({
-          where: { unitId: { in: unitIds }, completedAt: null },
-        });
-      }
+      // Açık muayeneler silinmez: iade fişinin oluşturulduğu anda kapatılır (çalışma süresi zaman çizelgesinde kalır)
+      await tx.qcInspection.updateMany({
+        where: { unitId: { in: unitIds }, completedAt: null, cancelledAt: null },
+        data: { cancelledAt: transfer.createdAt ?? now, cancelReason: 'EOD_RETURN' },
+      });
       await this.event(tx, {
         actorId: user.id,
         eventType: 'QC_RETURN_ACCEPTED',
