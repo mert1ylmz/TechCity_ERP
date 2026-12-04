@@ -33,6 +33,12 @@ export const PERMISSIONS = {
   STORE_SELL: 'store.sell',
   STORE_DISCOUNT_REQUEST: 'store.discount_request',
   STORE_DISCOUNT_APPROVE: 'store.discount_approve',
+  STORE_SERVICE_REQUEST: 'store.service_request',
+  STORE_STOCK_REQUEST: 'store.stock_request',
+  STORE_COUNT: 'store.count',
+  STORE_COUNT_MANAGE: 'store.count_manage',
+  STORE_TRANSFER: 'store.transfer',
+  STORE_CARRY: 'store.carry',
 } as const;
 
 export type Permission = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];
@@ -70,6 +76,12 @@ export const PERMISSION_META: Record<Permission, { group: string; label: string 
   'store.sell': { group: 'Fiziksel Mağaza', label: 'Fiziksel mağaza kasasından onaylı fiyattan satış yapma' },
   'store.discount_request': { group: 'Fiziksel Mağaza', label: 'Fiziksel mağazada indirim talebi oluşturma' },
   'store.discount_approve': { group: 'Fiziksel Mağaza', label: 'Fiziksel mağaza ürün fiyatı belirleme ve indirim taleplerini onaylama' },
+  'store.service_request': { group: 'Fiziksel Mağaza', label: 'Mağaza stoğundaki ürün için servis kaydı açma' },
+  'store.stock_request': { group: 'Fiziksel Mağaza', label: 'Mağaza ↔ TechCity deposu ürün talebi oluşturma ve karşılama' },
+  'store.count': { group: 'Fiziksel Mağaza', label: 'Mağaza stok sayımı yapma (atanan sayımlarda ürün okutma)' },
+  'store.count_manage': { group: 'Fiziksel Mağaza', label: 'Mağaza stok sayımı planlama, personel atama ve sayımı kapatma' },
+  'store.transfer': { group: 'Fiziksel Mağaza', label: 'Mağaza tarafında sevkiyat hazırlama (okutma) ve gelen sevkiyatı okutarak teslim alma' },
+  'store.carry': { group: 'Fiziksel Mağaza', label: 'Mağaza sevkiyatını taşıma: ürünleri okutup teslim alma, yola çıkış ve varış bildirme' },
 };
 
 export const DEFAULT_ROLES: Record<string, Permission[]> = {
@@ -107,8 +119,12 @@ export const DEFAULT_ROLES: Record<string, Permission[]> = {
     'marketplace.fulfill',
     'store.read',
     'store.manage',
+    'store.stock_request',
+    'store.count_manage',
+    'store.carry',
   ],
-  'Depo Elemanı': ['catalog.read', 'receiving.read', 'goods_receipt.write', 'qc.read', 'document.read'],
+  'Depo Elemanı': ['catalog.read', 'receiving.read', 'goods_receipt.write', 'qc.read', 'document.read', 'store.read', 'store.carry'],
+  'Sevkiyat Personeli': ['store.read', 'store.carry'],
   Depo: [
     'catalog.read',
     'receiving.read',
@@ -131,7 +147,24 @@ export const DEFAULT_ROLES: Record<string, Permission[]> = {
   'KK Elemanı': ['catalog.read', 'receiving.read', 'qc.read', 'qc.write', 'service.read'],
   'Kalite Kontrol': ['catalog.read', 'receiving.read', 'qc.read', 'qc.write', 'service.read'],
   'Teknik Servis': ['catalog.read', 'receiving.read', 'qc.read', 'service.read', 'service.write'],
-  'Mağaza Personeli': ['store.read', 'store.sell', 'store.discount_request'],
-  'Mağaza Sorumlusu': ['store.read', 'store.sell', 'store.discount_request'],
+  'Mağaza Personeli': [
+    'store.read',
+    'store.sell',
+    'store.discount_request',
+    'store.service_request',
+    'store.stock_request',
+    'store.count',
+    'store.transfer',
+  ],
+  'Mağaza Sorumlusu': [
+    'store.read',
+    'store.sell',
+    'store.discount_request',
+    'store.service_request',
+    'store.stock_request',
+    'store.count',
+    'store.count_manage',
+    'store.transfer',
+  ],
   Denetçi: ['catalog.read', 'receiving.read', 'qc.read', 'service.read', 'audit.read', 'document.read'],
 };

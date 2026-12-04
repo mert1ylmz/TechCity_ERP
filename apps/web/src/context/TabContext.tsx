@@ -47,7 +47,7 @@ export const ERP_ROUTES: RouteDefinition[] = [
   { pattern: '/kk-personel-takip', title: 'KK Personel Takip', icon: '👥', closable: true },
   { pattern: '/teknik-servis', title: 'Teknik Servis', icon: '🛠️', closable: true },
   { pattern: '/depolar', title: 'Depolar & Raflar', icon: '🏢', closable: true },
-  { pattern: '/fiziksel-magaza', title: 'Fiziksel Mağaza', icon: '🏪', closable: true },
+  { pattern: '/fiziksel-magaza', title: 'Hepsi Vitrin', icon: '🏪', closable: true },
   { pattern: '/pazaryeri', title: 'Pazaryeri Entegrasyonu', icon: '🛒', closable: true },
   { pattern: '/yonetim', title: 'Yönetim Paneli', icon: '⚙️', closable: true },
   { pattern: '/gorevlerim', title: 'Görevlerim', icon: '✓', closable: false },

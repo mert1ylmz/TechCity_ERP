@@ -55,6 +55,12 @@ export class CompleteQcDto {
   @IsArray()
   @IsUUID('4', { each: true })
   missingSchemaPartIds?: string[];
+
+  /** Ürünün derecesi önceki muayenedekinden farklıysa zorunlu (service tarafında doğrulanır) */
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  gradeChangeReason?: string;
 }
 
 export class CorrectQcDto {
@@ -70,6 +76,7 @@ export class CorrectQcDto {
 
   @IsOptional()
   @IsString()
+  @MaxLength(500)
   correctionReason?: string;
 }
 

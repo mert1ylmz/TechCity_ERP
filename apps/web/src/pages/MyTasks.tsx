@@ -1,3 +1,5 @@
+import { CountTaskBanner } from '../components/StoreOperations';
+import { CarrierTaskBanner } from '../components/StoreTransfers';
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -451,6 +453,10 @@ export function MyTasks({ me: propMe }: { me?: Me }) {
       </div>
 
       {error && <div className="error">{error}</div>}
+
+      <CarrierTaskBanner canCarry={Boolean(currentMe?.permissions?.includes('store.carry'))} onOpen={() => nav('/fiziksel-magaza')} />
+
+      <CountTaskBanner canCount={Boolean(currentMe?.permissions?.includes('store.count'))} onOpen={() => nav('/fiziksel-magaza')} />
 
       <UrgentClearanceBanner
         canWithdraw={Boolean(currentMe?.permissions?.includes('catalog.write') || currentMe?.permissions?.includes('user.manage'))}

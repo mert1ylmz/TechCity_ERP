@@ -37,6 +37,9 @@ export interface InspectionHistoryItem {
   completedAt: string | null;
   isCorrection: boolean;
   correctionReason: string | null;
+  isReinspection: boolean;
+  previousGrade: string | null;
+  gradeChangeReason: string | null;
 }
 
 export interface QcCardData {
@@ -426,14 +429,19 @@ export function QcCardModal({ identifier, onClose }: QcCardModalProps) {
                           <td>
                             {ins.isCorrection ? (
                               <span className="badge DRAFT">Yönetici Düzeltmesi</span>
+                            ) : ins.isReinspection ? (
+                              <span className="badge DRAFT">Yeniden Muayene</span>
                             ) : (
                               <span className="badge ACTIVE">İlk Muayene</span>
                             )}
+                            {ins.previousGrade && ins.grade !== ins.previousGrade && (
+                              <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>Önceki: Derece {ins.previousGrade}</div>
+                            )}
                           </td>
                           <td style={{ fontSize: 12.5 }}>
-                            {ins.correctionReason && (
+                            {(ins.gradeChangeReason ?? ins.correctionReason) && (
                               <div style={{ color: 'var(--warn)', fontWeight: 600, marginBottom: 2 }}>
-                                Gerekçe: {ins.correctionReason}
+                                Gerekçe: {ins.gradeChangeReason ?? ins.correctionReason}
                               </div>
                             )}
                             <div>{ins.notes || <span className="muted">—</span>}</div>

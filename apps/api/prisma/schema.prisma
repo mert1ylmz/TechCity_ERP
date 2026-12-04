@@ -271,6 +271,7 @@ model Variant {
   qcRequests            QcRequest[]
   marketplaceListings   MarketplaceListing[]
   marketplaceOrderItems MarketplaceOrderItem[]
+  storeRequestItems     StoreStockRequestItem[]
 
   @@index([sku2])
   @@index([supplierCode])
@@ -565,6 +566,7 @@ model Unit {
   storeTransferItems     StoreTransferItem[]
   storeSales             StoreSale[]
   storeDiscountRequests  StoreDiscountRequest[]
+  storeCountEntries      StoreStockCountEntry[]
 
   @@index([variantId, manufacturerSerial])
   @@index([status])
@@ -572,6 +574,7 @@ model Unit {
   @@index([preAcceptTripId])
   @@index([lpn])
   @@index([inboundPackageId])
+  storeRequestItems StoreStockRequestItem[]
 }
 
 model QcInspection {
@@ -590,6 +593,9 @@ model QcInspection {
   isCorrection         Boolean      @default(false)
   previousInspectionId String?
   correctionReason     String?
+  isReinspection       Boolean                  @default(false) // Daha önce derecelendirilmiş ürünün yeniden muayenesi (servis dönüşü vb.)
+  previousGrade        QcGrade? // Muayene başlarken ürünün mevcut kalite derecesi
+  gradeChangeReason    String? // Derece önceki dereceden farklıysa zorunlu gerekçe
   createdAt            DateTime                 @default(now())
   unit                 Unit                     @relation(fields: [unitId], references: [id], onDelete: Cascade)
   checkpoints          QcInspectionCheckpoint[]
@@ -772,13 +778,16 @@ model ServiceTicket {
   vendorId         String?
   resolutionNotes  String?
   createdById      String?
+  sourceStoreId    String? // Fiziksel mağazadan açıldıysa mağaza
   createdAt        DateTime               @default(now())
   updatedAt        DateTime               @updatedAt
   closedAt         DateTime?
   unit             Unit                   @relation(fields: [unitId], references: [id], onDelete: Cascade)
   vendor           AuthorizedVendor?      @relation(fields: [vendorId], references: [id])
+  sourceStore      PhysicalStore?        @relation(fields: [sourceStoreId], references: [id])
   dispatchItems    ServiceDispatchItem[]
 
+  @@index([sourceStoreId])
   @@index([status])
   @@index([unitId])
   @@index([ticketNo])
@@ -1689,6 +1698,8 @@ model SchemaPart {
   parentPartId       String?
   sequenceOrder      Int                       @default(0)
   partCode           String                    // Örn: A, A1, A2, B1, C01
+  partNo             String                    @unique @default(dbgenerated("('PRC-'::text || lpad((nextval('schema_part_no_seq'::regclass))::text, 6, '0'::text))")) // Benzersiz, değişmez parça ID
+  currentPartNo      String?                   // Birleştirme sonrası geçerli ortak ID (null = kendi partNo)
   partName           String                    // Örn: Su Haznesi, Pil Kapağı
   partType           String                    @default("SPARE_PART") // CHASSIS_ANGLE | ACCESSORY_CONSUMABLE | SPARE_PART
   consumableSubType  String?
@@ -1712,6 +1723,7 @@ model SchemaPart {
   compatibilities    SchemaPartCompatibility[]
   stocks             SparePartInventory[]
   deficiencies       UnitPartDeficiency[]
+  mergeMemberships   PartIdMergeMember[]
   transactions       SparePartTransaction[]
 
   @@unique([schemaId, partCode])
@@ -1723,6 +1735,36 @@ model PartCompatibilityGroup {
   groupName String
   createdAt DateTime                  @default(now())
   parts     SchemaPartCompatibility[]
+  idMerges  PartIdMerge[]
+}
+
+/// Farklı ürünlerin birbirinin yerine kullanılabilen parçalarının ID birleştirmesi (ayrılabilir).
+model PartIdMerge {
+  id           String                  @id @default(uuid())
+  mergedPartNo String                  @unique // Ortak yeni ID (PRC-M-000001)
+  status       String                  @default("ACTIVE") // ACTIVE | SPLIT
+  note         String?
+  groupId      String? // Eksik parça eşleştirmesi için kurulan uyumluluk grubu
+  createdById  String?
+  createdAt    DateTime                @default(now())
+  splitById    String?
+  splitAt      DateTime?
+  splitReason  String?
+  group        PartCompatibilityGroup? @relation(fields: [groupId], references: [id], onDelete: SetNull)
+  members      PartIdMergeMember[]
+
+  @@index([status])
+}
+
+model PartIdMergeMember {
+  mergeId        String
+  schemaPartId   String
+  previousPartNo String // Birleştirme öncesi geçerli ID
+  merge          PartIdMerge @relation(fields: [mergeId], references: [id], onDelete: Cascade)
+  schemaPart     SchemaPart  @relation(fields: [schemaPartId], references: [id], onDelete: Cascade)
+
+  @@id([mergeId, schemaPartId])
+  @@index([schemaPartId])
 }
 
 model SchemaPartCompatibility {
@@ -1824,7 +1866,12 @@ model ConsumableTransaction {
 // ───────── Fiziksel Mağaza Yönetimi ─────────
 enum StoreTransferStatus {
   DRAFT
-  DISPATCHED
+  PREPARING // Çıkış tarafı ürünleri okutuyor
+  READY // Sevkiyata hazır
+  HANDOVER_PENDING // Taşıyacak personele teslim edildi, personel okutuyor
+  CARRIER_ACCEPTED // Personel tüm ürünleri okutup teslim aldı
+  DISPATCHED // Yolda
+  ARRIVED // Varış noktasına ulaştı, teslim alınmayı bekliyor
   PARTIALLY_RECEIVED
   RECEIVED
   CANCELLED
@@ -1857,6 +1904,9 @@ model PhysicalStore {
   transfers        StoreTransfer[]
   sales            StoreSale[]
   discountRequests StoreDiscountRequest[]
+  stockRequests    StoreStockRequest[]
+  stockCounts      StoreStockCount[]
+  serviceTickets   ServiceTicket[]
 }
 
 model StoreTransfer {
@@ -1866,16 +1916,44 @@ model StoreTransfer {
   direction      StoreTransferDirection @default(HQ_TO_STORE)
   status         StoreTransferStatus    @default(DISPATCHED)
   note           String?
-  dispatchedById String?
-  dispatchedAt   DateTime?
+  dispatchedById String? // Yola çıkışı işaretleyen (taşıyıcı personel)
+  dispatchedAt   DateTime? // Yola çıkış
   receivedById   String?
   receivedAt     DateTime?
+  requestId         String?
+  createdById       String?
+  preparedById      String? // Sevkiyata hazır işaretleyen
+  preparedAt        DateTime?
+  handedOverById    String? // Çıkış tarafında personele teslim eden
+  handedOverAt      DateTime?
+  carrierId         String? // Ürünleri götürecek personel
+  carrierAcceptedAt DateTime? // Personelin ürünleri okutup teslim aldığı an
+  arrivedAt         DateTime? // Varış
   createdAt      DateTime               @default(now())
   updatedAt      DateTime               @updatedAt
   store          PhysicalStore          @relation(fields: [storeId], references: [id])
+  request        StoreStockRequest?     @relation(fields: [requestId], references: [id])
   items          StoreTransferItem[]
+  events         StoreTransferEvent[]
 
   @@index([storeId, createdAt])
+  @@index([carrierId, status])
+  @@index([requestId])
+}
+
+/// Sevkiyat teslim al/ver olay defteri: kim, ne zaman, hangi ürünü okuttu / hangi adımı tamamladı.
+model StoreTransferEvent {
+  id         BigInt        @id @default(autoincrement())
+  transferId String
+  at         DateTime      @default(now())
+  actorId    String?
+  eventType  String
+  unitId     String?
+  note       String?
+  data       Json?
+  transfer   StoreTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+
+  @@index([transferId, at])
 }
 
 model StoreTransferItem {
@@ -1886,6 +1964,13 @@ model StoreTransferItem {
   toLocationId   String?
   receivedAt     DateTime?
   receivedById   String?
+  requestItemId      String?
+  preparedAt         DateTime?
+  preparedById       String?
+  carrierScannedAt   DateTime?
+  carrierScannedById String?
+  receiveScannedAt   DateTime?
+  receiveScannedById String?
   transfer       StoreTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
   unit           Unit          @relation(fields: [unitId], references: [id])
 
@@ -1941,4 +2026,115 @@ model StoreDiscountRequest {
 
   @@index([storeId, status])
   @@index([unitId])
+}
+
+enum StoreStockRequestStatus {
+  OPEN
+  IN_PROGRESS // Talepten sevkiyat oluşturuldu
+  FULFILLED
+  REJECTED
+  CANCELLED
+}
+
+/// Mağaza ↔ TechCity deposu ürün talebi. direction = ürünün akış yönü
+/// (HQ_TO_STORE: mağaza depodan ister, STORE_TO_HQ: depo mağazadan ister).
+model StoreStockRequest {
+  id            String                  @id @default(uuid())
+  requestNo     String                  @unique
+  storeId       String
+  direction     StoreTransferDirection
+  status        StoreStockRequestStatus @default(OPEN)
+  note          String?
+  requestedById String?
+  respondedById String?
+  respondedAt   DateTime?
+  responseNote  String?
+  transferId    String?
+  createdAt     DateTime                @default(now())
+  updatedAt     DateTime                @updatedAt
+  store         PhysicalStore           @relation(fields: [storeId], references: [id])
+  items         StoreStockRequestItem[]
+  transfers     StoreTransfer[]
+
+  @@index([storeId, status])
+  @@index([status, createdAt])
+}
+
+model StoreStockRequestItem {
+  id          String            @id @default(uuid())
+  requestId   String
+  variantId   String?
+  ean         String? // Talep EAN barkodu ile yapıldıysa
+  unitId      String? // Talep ERP seri numarası ile yapıldıysa
+  description String // Ürün adı (otomatik)
+  quantity    Int               @default(1)
+  request     StoreStockRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  variant     Variant?          @relation(fields: [variantId], references: [id])
+  unit        Unit?             @relation(fields: [unitId], references: [id])
+
+  @@index([requestId])
+  @@index([variantId])
+}
+
+enum StoreStockCountStatus {
+  SCHEDULED
+  CLOSED
+  CANCELLED
+}
+
+/// Yöneticinin belirlediği zaman aralığında mağaza personelinin yapacağı stok sayımı.
+model StoreStockCount {
+  id            String                 @id @default(uuid())
+  countNo       String                 @unique
+  storeId       String
+  title         String
+  startsAt      DateTime
+  endsAt        DateTime
+  status        StoreStockCountStatus  @default(SCHEDULED)
+  assigneeIds   String[]               @default([])
+  note          String?
+  createdById   String?
+  closedById    String?
+  closedAt      DateTime?
+  expectedCount Int?
+  missingCount  Int?
+  extraCount    Int?
+  missingUnitIds String[]             @default([])
+  createdAt     DateTime               @default(now())
+  updatedAt     DateTime               @updatedAt
+  store         PhysicalStore          @relation(fields: [storeId], references: [id])
+  entries       StoreStockCountEntry[]
+  scans         StoreStockCountScan[]
+
+  @@index([storeId, status])
+  @@index([startsAt])
+}
+
+model StoreStockCountEntry {
+  id          String          @id @default(uuid())
+  countId     String
+  unitId      String
+  locationId  String?
+  isExpected  Boolean         @default(true)
+  scannedById String?
+  scannedAt   DateTime        @default(now())
+  count       StoreStockCount @relation(fields: [countId], references: [id], onDelete: Cascade)
+  unit        Unit            @relation(fields: [unitId], references: [id])
+
+  @@unique([countId, unitId])
+  @@index([unitId])
+}
+
+/// Sayım okutma kaydı: her okutma denemesi (sayıldı / fazla / tekrar / bulunamadı) kim ve ne zaman ile tutulur.
+model StoreStockCountScan {
+  id      BigInt          @id @default(autoincrement())
+  countId String
+  at      DateTime        @default(now())
+  actorId String?
+  code    String
+  unitId  String?
+  result  String // COUNTED | EXTRA | DUPLICATE | NOT_FOUND
+  count   StoreStockCount @relation(fields: [countId], references: [id], onDelete: Cascade)
+
+  @@index([countId, at])
 }

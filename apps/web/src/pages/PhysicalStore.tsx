@@ -4,9 +4,12 @@ import { api } from '../api';
 import { Me } from '../App';
 import { Modal } from '../components/Modal';
 import { useUiFeedback } from '../context/UiFeedbackContext';
+import { EanStockResponse, EanStockTable } from '../components/EanStockTable';
+import { CarrierTaskBanner, StoreTransfersPanel } from '../components/StoreTransfers';
+import { CountTaskBanner, StoreCountPanel, StoreRequestsPanel, StoreServicePanel } from '../components/StoreOperations';
 import { LOCATION_TYPE_TR } from '../types';
 
-type StoreTab = 'inventory' | 'lookup' | 'pos' | 'discounts' | 'transfers' | 'locations';
+type StoreTab = 'inventory' | 'lookup' | 'pos' | 'discounts' | 'requests' | 'service' | 'counts' | 'transfers' | 'locations';
 
 interface StoreLocation {
   id: string;
@@ -64,86 +67,6 @@ interface StoreInventoryUnit {
   };
 }
 
-interface LookupUnit {
-  id: string;
-  erpSerial: string;
-  barcodeCode: string | null;
-  originalBarcodeCode?: string | null;
-  qcGrade: string | null;
-  qcNotes: string | null;
-  effectivePrice: number | null;
-  location: {
-    id: string;
-    code: string;
-    type?: string;
-    warehouse: { id: string; code: string | null; name: string };
-  } | null;
-  variant: {
-    sku: string;
-    product: { id: string; name: string };
-  };
-}
-
-interface StockLookupResponse {
-  query: string;
-  storeUnits: LookupUnit[];
-  hqUnits: LookupUnit[];
-  storeCount: number;
-  hqCount: number;
-}
-
-interface HqAvailableUnit {
-  id: string;
-  erpSerial: string;
-  barcodeCode: string | null;
-  qcGrade: string | null;
-  qcNotes: string | null;
-  effectivePrice: number | null;
-  location: {
-    id: string;
-    code: string;
-    warehouse: { id: string; code: string | null; name: string };
-  } | null;
-  variant: {
-    sku: string;
-    product: { id: string; name: string };
-  };
-}
-
-interface HqLocationOption {
-  id: string;
-  code: string;
-  warehouse: { id: string; code: string | null; name: string };
-}
-
-interface StoreTransferRecord {
-  id: string;
-  transferNo: string;
-  direction: 'HQ_TO_STORE' | 'STORE_TO_HQ';
-  status: 'DRAFT' | 'DISPATCHED' | 'PARTIALLY_RECEIVED' | 'RECEIVED' | 'CANCELLED';
-  note: string | null;
-  dispatchedAt: string | null;
-  receivedAt: string | null;
-  createdAt: string;
-  items: Array<{
-    id: string;
-    unitId: string;
-    receivedAt: string | null;
-    unit: {
-      id: string;
-      erpSerial: string;
-      barcodeCode: string | null;
-      qcGrade: string | null;
-      qcNotes: string | null;
-      status: string;
-      variant: {
-        sku: string;
-        product: { id: string; name: string };
-      };
-    };
-  }>;
-}
-
 interface StoreDiscountRequestRecord {
   id: string;
   requestNo: string;
@@ -191,14 +114,6 @@ interface StoreSaleRecord {
   };
 }
 
-const TRANSFER_STATUS_TR: Record<StoreTransferRecord['status'], string> = {
-  DRAFT: 'Taslak',
-  DISPATCHED: 'Yolda (Sevk Edildi)',
-  PARTIALLY_RECEIVED: 'Kısmi Teslim Alındı',
-  RECEIVED: 'Teslim Alındı',
-  CANCELLED: 'İptal Edildi',
-};
-
 const DISCOUNT_STATUS_TR: Record<StoreDiscountRequestRecord['status'], string> = {
   PENDING: 'Onay Bekliyor',
   APPROVED: 'Onaylandı',
@@ -235,6 +150,13 @@ export function PhysicalStore({ me }: { me: Me }) {
   const canApproveDiscount = perms.has('store.discount_approve') || perms.has('user.manage');
   const canRequestDiscount = perms.has('store.discount_request') || perms.has('store.sell') || perms.has('user.manage');
   const canSell = perms.has('store.sell') || perms.has('user.manage');
+  const canRequestStock = perms.has('store.stock_request') || perms.has('user.manage');
+  const canOpenService = perms.has('store.service_request') || perms.has('user.manage');
+  const canCount = perms.has('store.count') || perms.has('store.count_manage') || perms.has('user.manage');
+  const canManageCount = perms.has('store.count_manage') || perms.has('user.manage');
+  const [focusCountId, setFocusCountId] = useState<string | null>(null);
+  const [focusTransferId, setFocusTransferId] = useState<string | null>(null);
+  const canCarry = perms.has('store.carry') || perms.has('user.manage');
 
   const [selectedStoreId, setSelectedStoreId] = useState('');
   const [activeTab, setActiveTab] = useState<StoreTab>('inventory');
@@ -251,26 +173,7 @@ export function PhysicalStore({ me }: { me: Me }) {
   const [hqBrowseSearch, setHqBrowseSearch] = useState('');
   const [hqBrowseGrade, setHqBrowseGrade] = useState('');
 
-  // Create store modal
-  const [showCreateStoreModal, setShowCreateStoreModal] = useState(false);
-  const [newStoreCode, setNewStoreCode] = useState('');
-  const [newStoreName, setNewStoreName] = useState('');
-  const [newStoreAddress, setNewStoreAddress] = useState('');
-  const [newStorePhone, setNewStorePhone] = useState('');
-
-  // Transfer creation state
-  const [transferDirection, setTransferDirection] = useState<'HQ_TO_STORE' | 'STORE_TO_HQ'>('HQ_TO_STORE');
-  const [serialInput, setSerialInput] = useState('');
-  const [transferSerials, setTransferSerials] = useState<string[]>([]);
-  const [transferNote, setTransferNote] = useState('');
-  const [hqSearch, setHqSearch] = useState('');
-
-  // Receive modal state
-  const [receiveTargetTransfer, setReceiveTargetTransfer] = useState<StoreTransferRecord | null>(null);
-  const [receiveLocationId, setReceiveLocationId] = useState('');
-  const [receiveNote, setReceiveNote] = useState('');
-
-  // Discount request modal state
+    // Discount request modal state
   const [discountModalUnit, setDiscountModalUnit] = useState<StoreInventoryUnit | null>(null);
   const [discountRequestedPrice, setDiscountRequestedPrice] = useState('');
   const [discountReason, setDiscountReason] = useState('');
@@ -334,22 +237,22 @@ export function PhysicalStore({ me }: { me: Me }) {
   });
 
   const lookupQ = useQuery({
-    queryKey: ['store-stock-lookup', activeStore?.id, submittedLookup],
+    queryKey: ['store-ean-stock', activeStore?.id, 'BOTH', submittedLookup.trim(), ''],
     enabled: Boolean(activeStore?.id && submittedLookup.trim()),
     queryFn: () =>
-      api<StockLookupResponse>(
-        `/stores/${activeStore!.id}/stock-lookup?q=${encodeURIComponent(submittedLookup.trim())}`,
+      api<EanStockResponse>(
+        `/stores/${activeStore!.id}/ean-stock?side=BOTH&search=${encodeURIComponent(submittedLookup.trim())}`,
       ),
   });
 
   const hqStockQ = useQuery({
-    queryKey: ['store-hq-stock', hqBrowseSearch, hqBrowseGrade],
-    enabled: activeTab === 'lookup',
+    queryKey: ['store-ean-stock', activeStore?.id, 'HQ', hqBrowseSearch.trim(), hqBrowseGrade],
+    enabled: activeTab === 'lookup' && Boolean(activeStore?.id),
     queryFn: () => {
-      const qs = new URLSearchParams();
+      const qs = new URLSearchParams({ side: 'HQ' });
       if (hqBrowseSearch.trim()) qs.set('search', hqBrowseSearch.trim());
       if (hqBrowseGrade) qs.set('grade', hqBrowseGrade);
-      return api<LookupUnit[]>(`/stores/hq-stock?${qs.toString()}`);
+      return api<EanStockResponse>(`/stores/${activeStore!.id}/ean-stock?${qs.toString()}`);
     },
   });
 
@@ -359,33 +262,10 @@ export function PhysicalStore({ me }: { me: Me }) {
     queryFn: () => api<StoreDiscountRequestRecord[]>(`/stores/${activeStore!.id}/discount-requests`),
   });
 
-  const transfersQ = useQuery({
-    queryKey: ['store-transfers', activeStore?.id],
-    enabled: Boolean(activeStore?.id && canDispatch),
-    queryFn: () => api<StoreTransferRecord[]>(`/stores/${activeStore!.id}/transfers`),
-  });
-
   const salesQ = useQuery({
     queryKey: ['store-sales', activeStore?.id],
     enabled: Boolean(activeStore?.id),
     queryFn: () => api<StoreSaleRecord[]>(`/stores/${activeStore!.id}/sales`),
-  });
-
-  const hqAvailableQ = useQuery({
-    queryKey: ['store-hq-available', activeStore?.id, hqSearch],
-    enabled: activeTab === 'transfers' && transferDirection === 'HQ_TO_STORE' && canDispatch && Boolean(activeStore?.id),
-    queryFn: () => {
-      const qs = new URLSearchParams();
-      if (activeStore?.id) qs.set('storeId', activeStore.id);
-      if (hqSearch.trim()) qs.set('search', hqSearch.trim());
-      return api<HqAvailableUnit[]>(`/stores/hq-available?${qs.toString()}`);
-    },
-  });
-
-  const hqLocationsQ = useQuery({
-    queryKey: ['store-hq-locations'],
-    enabled: Boolean(receiveTargetTransfer && receiveTargetTransfer.direction === 'STORE_TO_HQ' && canDispatch),
-    queryFn: () => api<HqLocationOption[]>('/stores/hq-locations'),
   });
 
   // Match typed POS serial against store inventory so staff immediately sees locked approved price
@@ -405,39 +285,11 @@ export function PhysicalStore({ me }: { me: Me }) {
     qc.invalidateQueries({ queryKey: ['physical-stores'] });
     qc.invalidateQueries({ queryKey: ['store-inventory'] });
     qc.invalidateQueries({ queryKey: ['store-inventory-all'] });
-    qc.invalidateQueries({ queryKey: ['store-transfers'] });
+    qc.invalidateQueries({ queryKey: ['store-flow-transfers'] });
     qc.invalidateQueries({ queryKey: ['store-sales'] });
-    qc.invalidateQueries({ queryKey: ['store-hq-available'] });
-    qc.invalidateQueries({ queryKey: ['store-hq-stock'] });
-    qc.invalidateQueries({ queryKey: ['store-stock-lookup'] });
+    qc.invalidateQueries({ queryKey: ['store-ean-stock'] });
     qc.invalidateQueries({ queryKey: ['store-discount-requests'] });
   };
-
-  const createStoreMut = useMutation({
-    mutationFn: () =>
-      api<PhysicalStoreRecord>('/stores', {
-        method: 'POST',
-        body: JSON.stringify({
-          code: newStoreCode.trim(),
-          name: newStoreName.trim(),
-          address: newStoreAddress.trim() || undefined,
-          phone: newStorePhone.trim() || undefined,
-        }),
-      }),
-    onSuccess: (created) => {
-      invalidateAllStoreQueries();
-      setSelectedStoreId(created.id);
-      setShowCreateStoreModal(false);
-      setNewStoreCode('');
-      setNewStoreName('');
-      setNewStoreAddress('');
-      setNewStorePhone('');
-      setFormErr('');
-      setModalErr('');
-      toast(`${created.name} mağazası ve özel deposu oluşturuldu.`, 'success');
-    },
-    onError: (e: Error) => setModalErr(e.message),
-  });
 
   const moveUnitMut = useMutation({
     mutationFn: (payload: { unitId: string; targetLocationId: string; note?: string }) =>
@@ -454,58 +306,6 @@ export function PhysicalStore({ me }: { me: Me }) {
       setFormErr(e.message);
       toast(e.message, 'error');
     },
-  });
-
-  const createTransferMut = useMutation({
-    mutationFn: (serialsOverride?: string[]) =>
-      api<StoreTransferRecord>(`/stores/${activeStore!.id}/transfers`, {
-        method: 'POST',
-        body: JSON.stringify({
-          direction: transferDirection,
-          erpSerials: serialsOverride ?? transferSerials,
-          note: transferNote.trim() || undefined,
-        }),
-      }),
-    onSuccess: (trf) => {
-      invalidateAllStoreQueries();
-      setTransferSerials([]);
-      setSerialInput('');
-      setTransferNote('');
-      setFormErr('');
-      toast(`Sevkiyat başlatıldı (${trf.transferNo}).`, 'success');
-    },
-    onError: (e: Error) => setFormErr(e.message),
-  });
-
-  const receiveTransferMut = useMutation({
-    mutationFn: () =>
-      api(`/stores/transfers/${receiveTargetTransfer!.id}/receive`, {
-        method: 'POST',
-        body: JSON.stringify({
-          targetLocationId: receiveLocationId,
-          note: receiveNote.trim() || undefined,
-        }),
-      }),
-    onSuccess: () => {
-      invalidateAllStoreQueries();
-      setReceiveTargetTransfer(null);
-      setReceiveLocationId('');
-      setReceiveNote('');
-      setFormErr('');
-      setModalErr('');
-      toast('Sevkiyat teslim alındı ve mağaza stoğuna eklendi.', 'success');
-    },
-    onError: (e: Error) => setModalErr(e.message),
-  });
-
-  const cancelTransferMut = useMutation({
-    mutationFn: (transferId: string) =>
-      api(`/stores/transfers/${transferId}/cancel`, { method: 'POST' }),
-    onSuccess: () => {
-      invalidateAllStoreQueries();
-      toast('Sevkiyat iptal edildi; cihazlar önceki rafına iade edildi.', 'success');
-    },
-    onError: (e: Error) => toast(e.message, 'error'),
   });
 
   const setUnitPriceMut = useMutation({
@@ -616,38 +416,6 @@ export function PhysicalStore({ me }: { me: Me }) {
     onError: (e: Error) => setFormErr(e.message),
   });
 
-  const addSerialChips = (raw: string) => {
-    const parts = raw
-      .split(/[\s,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (parts.length === 0) return;
-    setTransferSerials((prev) => Array.from(new Set([...prev, ...parts])));
-    setSerialInput('');
-    setFormErr('');
-  };
-
-  const handleDispatchSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    setFormErr('');
-    const pendingParts = serialInput.trim()
-      ? serialInput
-          .split(/[\s,;]+/)
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
-    const merged = Array.from(new Set([...transferSerials, ...pendingParts]));
-    if (pendingParts.length > 0) {
-      setTransferSerials(merged);
-      setSerialInput('');
-    }
-    if (merged.length === 0) {
-      setFormErr('Sevkiyat için en az bir ERP seri numarası ekleyin.');
-      return;
-    }
-    createTransferMut.mutate(merged);
-  };
-
   const handleSaleSubmit = (e: FormEvent) => {
     e.preventDefault();
     setFormErr('');
@@ -668,32 +436,6 @@ export function PhysicalStore({ me }: { me: Me }) {
     createSaleMut.mutate();
   };
 
-  const openReceiveModal = (trf: StoreTransferRecord) => {
-    setFormErr('');
-    setModalErr('');
-    setReceiveNote('');
-    if (trf.direction === 'HQ_TO_STORE' && activeStore) {
-      const defaultLoc =
-        activeStore.warehouse.locations.find((l) => l.type === 'STORE_BACKROOM') ??
-        activeStore.warehouse.locations[0];
-      setReceiveLocationId(defaultLoc?.id ?? '');
-    } else {
-      setReceiveLocationId('');
-    }
-    setReceiveTargetTransfer(trf);
-  };
-
-  useEffect(() => {
-    if (
-      receiveTargetTransfer?.direction === 'STORE_TO_HQ' &&
-      !receiveLocationId &&
-      hqLocationsQ.data &&
-      hqLocationsQ.data.length > 0
-    ) {
-      setReceiveLocationId(hqLocationsQ.data[0].id);
-    }
-  }, [receiveTargetTransfer, receiveLocationId, hqLocationsQ.data]);
-
   const visibleTabs = useMemo(() => {
     const base: Array<{ id: StoreTab; label: string }> = [
       { id: 'inventory', label: `Mağaza Stoğu (${activeStore?.metrics.totalStock ?? 0})` },
@@ -704,11 +446,14 @@ export function PhysicalStore({ me }: { me: Me }) {
         label: `İndirim Talepleri${activeStore?.metrics.pendingDiscountCount ? ` (${activeStore.metrics.pendingDiscountCount})` : ''}`,
       },
     ];
+    base.push(
+      { id: 'requests', label: 'Ürün Talepleri' },
+      { id: 'transfers', label: `Sevkiyatlar (${activeStore?.metrics.inTransitTransferCount ?? 0} aktif)` },
+      { id: 'service', label: 'Servis Kayıtları' },
+      { id: 'counts', label: 'Stok Sayımı' },
+    );
     if (canDispatch) {
-      base.push(
-        { id: 'transfers', label: `Sevkiyatlar (${activeStore?.metrics.inTransitTransferCount ?? 0} yolda)` },
-        { id: 'locations', label: `Depo & Raflar (${activeStore?.warehouse.locations.length ?? 0})` },
-      );
+      base.push({ id: 'locations', label: `Depo & Raflar (${activeStore?.warehouse.locations.length ?? 0})` });
     }
     return base;
   }, [activeStore, canDispatch]);
@@ -759,19 +504,6 @@ export function PhysicalStore({ me }: { me: Me }) {
             </div>
           )}
 
-          {canDispatch && (
-            <button
-              type="button"
-              className="primary"
-              onClick={() => {
-                setFormErr('');
-                setModalErr('');
-                setShowCreateStoreModal(true);
-              }}
-            >
-              Yeni Mağaza Ekle
-            </button>
-          )}
         </div>
       </div>
 
@@ -788,11 +520,6 @@ export function PhysicalStore({ me }: { me: Me }) {
           <p style={{ margin: '0 0 12px', fontWeight: 500, color: 'var(--text)' }}>
             Henüz tanımlı fiziksel mağaza bulunmuyor.
           </p>
-          {canDispatch && (
-            <button type="button" className="primary" onClick={() => setShowCreateStoreModal(true)}>
-              İlk Mağazayı Oluştur
-            </button>
-          )}
         </div>
       )}
 
@@ -821,6 +548,24 @@ export function PhysicalStore({ me }: { me: Me }) {
               <div className="store-kpi-sub">{activeStore.metrics.todaySalesCount} adet işlem</div>
             </div>
           </div>
+
+          <CarrierTaskBanner
+            canCarry={canCarry}
+            onOpen={(t) => {
+              setSelectedStoreId(t.store.id);
+              setFocusTransferId(t.id);
+              setActiveTab('transfers');
+            }}
+          />
+
+          <CountTaskBanner
+            canCount={canCount}
+            onOpen={(t) => {
+              setSelectedStoreId(t.store.id);
+              setFocusCountId(t.id);
+              setActiveTab('counts');
+            }}
+          />
 
           {/* Sekmeler */}
           <div
@@ -1091,88 +836,20 @@ export function PhysicalStore({ me }: { me: Me }) {
                   <div className="store-dual-grid" style={{ marginTop: 16 }}>
                     <div className="card" style={{ marginBottom: 0 }}>
                       <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>
-                        Fiziksel Mağaza Deposu ({lookupQ.data.storeCount})
+                        Fiziksel Mağaza Deposu ({lookupQ.data.store?.unitCount ?? 0})
                       </h3>
-                      {lookupQ.data.storeUnits.length === 0 ? (
-                        <div className="store-empty">Mağaza deposunda eşleşen ürün bulunamadı.</div>
-                      ) : (
-                        <div className="table-wrap">
-                          <table>
-                            <thead>
-                              <tr>
-                                <th>Seri / Ürün</th>
-                                <th>Kalite &amp; Not</th>
-                                <th>Raf</th>
-                                <th style={{ textAlign: 'right' }}>Fiyat</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {lookupQ.data.storeUnits.map((u) => (
-                                <tr key={u.id}>
-                                  <td>
-                                    <span className="code-pill">{u.erpSerial}</span>
-                                    <div style={{ fontWeight: 500, marginTop: 3 }}>{u.variant.product.name}</div>
-                                  </td>
-                                  <td>
-                                    <span className="badge">{u.qcGrade ?? '—'}</span>
-                                    <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
-                                      {u.qcNotes || 'KK notu yok'}
-                                    </div>
-                                  </td>
-                                  <td>{u.location?.code ?? '—'}</td>
-                                  <td className="store-num" style={{ textAlign: 'right', fontWeight: 600 }}>
-                                    {formatTry(u.effectivePrice)}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      )}
+                      <EanStockTable side={lookupQ.data.store} emptyText="Mağaza deposunda eşleşen ürün bulunamadı." />
                     </div>
 
                     <div className="card" style={{ marginBottom: 0 }}>
                       <h3 style={{ margin: '0 0 8px', fontSize: 14 }}>
-                        TechCity Ana Depo ({lookupQ.data.hqCount})
+                        TechCity Ana Depo ({lookupQ.data.hq?.unitCount ?? 0})
                       </h3>
-                      {lookupQ.data.hqUnits.length === 0 ? (
-                        <div className="store-empty">TechCity ana depoda eşleşen satılabilir ürün yok.</div>
-                      ) : (
-                        <div className="table-wrap">
-                          <table>
-                            <thead>
-                              <tr>
-                                <th>Seri / Ürün</th>
-                                <th>Kalite &amp; Not</th>
-                                <th>Depo / Raf</th>
-                                <th style={{ textAlign: 'right' }}>Fiyat</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {lookupQ.data.hqUnits.map((u) => (
-                                <tr key={u.id}>
-                                  <td>
-                                    <span className="code-pill">{u.erpSerial}</span>
-                                    <div style={{ fontWeight: 500, marginTop: 3 }}>{u.variant.product.name}</div>
-                                  </td>
-                                  <td>
-                                    <span className="badge">{u.qcGrade ?? '—'}</span>
-                                    <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
-                                      {u.qcNotes || 'KK notu yok'}
-                                    </div>
-                                  </td>
-                                  <td>
-                                    {u.location?.warehouse.name} · {u.location?.code}
-                                  </td>
-                                  <td className="store-num" style={{ textAlign: 'right', fontWeight: 600 }}>
-                                    {formatTry(u.effectivePrice)}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      )}
+                      <EanStockTable
+                        side={lookupQ.data.hq}
+                        showWarehouse
+                        emptyText="TechCity ana depoda eşleşen satılabilir ürün yok."
+                      />
                     </div>
                   </div>
                 )}
@@ -1218,53 +895,12 @@ export function PhysicalStore({ me }: { me: Me }) {
                   </div>
                 </div>
 
-                {hqStockQ.isLoading ? (
-                  <p className="muted">TechCity depo stoğu yükleniyor...</p>
-                ) : (hqStockQ.data?.length ?? 0) === 0 ? (
-                  <div className="store-empty">TechCity depoda eşleşen satılabilir ürün bulunamadı.</div>
-                ) : (
-                  <div className="table-wrap">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>ERP Seri</th>
-                          <th>Ürün / SKU</th>
-                          <th>Kalite &amp; KK Notu</th>
-                          <th>Depo / Raf</th>
-                          <th style={{ textAlign: 'right' }}>Fiyat</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {hqStockQ.data!.map((u) => (
-                          <tr key={u.id}>
-                            <td>
-                              <span className="code-pill">{u.erpSerial}</span>
-                            </td>
-                            <td>
-                              <div style={{ fontWeight: 500 }}>{u.variant.product.name}</div>
-                              <div className="muted" style={{ fontSize: 12 }}>
-                                SKU: {u.variant.sku}
-                                {u.barcodeCode ? ` · Barkod: ${u.barcodeCode}` : ''}
-                              </div>
-                            </td>
-                            <td>
-                              <span className="badge">{u.qcGrade ?? '—'}</span>
-                              <div className="muted" style={{ fontSize: 12, marginTop: 3 }}>
-                                {u.qcNotes || 'KK notu yok'}
-                              </div>
-                            </td>
-                            <td>
-                              {u.location?.warehouse.name ?? '—'} · {u.location?.code ?? '—'}
-                            </td>
-                            <td className="store-num" style={{ textAlign: 'right', fontWeight: 600 }}>
-                              {formatTry(u.effectivePrice)}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
+                <EanStockTable
+                  side={hqStockQ.data?.hq}
+                  loading={hqStockQ.isLoading}
+                  showWarehouse
+                  emptyText="TechCity depoda eşleşen satılabilir ürün bulunamadı."
+                />
               </div>
             </section>
           )}
@@ -1554,230 +1190,37 @@ export function PhysicalStore({ me }: { me: Me }) {
             </section>
           )}
 
-          {/* 5. Sekme: Sevkiyatlar (Sadece Yetkili Depo/Yönetim Rollerine Görünür) */}
-          {canDispatch && activeTab === 'transfers' && (
-            <section id="store-panel-transfers" role="tabpanel" aria-labelledby="store-tab-transfers">
-              <div className="info-banner" style={{ marginBottom: 14 }}>
-                <span>
-                  <strong>Kalite Derecesi Kısıtı:</strong> Fiziksel mağazaya yalnızca <strong>{allowedGradesText}</strong> kalite derecelerindeki ürünler sevk edilebilir (A/B/E dereceli ürünler engellenir).
-                </span>
-              </div>
+          {activeTab === 'requests' && (
+            <StoreRequestsPanel
+              store={activeStore}
+              me={me}
+              canRequest={canRequestStock}
+              canDispatch={canDispatch}
+              onOpenTransfer={(id) => {
+                setFocusTransferId(id);
+                setActiveTab('transfers');
+              }}
+            />
+          )}
+          {activeTab === 'service' && <StoreServicePanel storeId={activeStore.id} canCreate={canOpenService} />}
+          {activeTab === 'counts' && (
+            <StoreCountPanel
+              key={`${activeStore.id}:${focusCountId ?? ''}`}
+              storeId={activeStore.id}
+              canCount={canCount}
+              canManage={canManageCount}
+              focusCountId={focusCountId}
+            />
+          )}
 
-              <div className="store-split-grid">
-                <form className="card" onSubmit={handleDispatchSubmit}>
-                  <h2 style={{ marginBottom: 12 }}>Yeni Sevkiyat Başlat</h2>
-
-                  <div className="field">
-                    <label htmlFor="trf-direction">Sevkiyat Yönü</label>
-                    <select
-                      id="trf-direction"
-                      value={transferDirection}
-                      onChange={(e) => {
-                        setTransferDirection(e.target.value as 'HQ_TO_STORE' | 'STORE_TO_HQ');
-                        setTransferSerials([]);
-                        setFormErr('');
-                      }}
-                    >
-                      <option value="HQ_TO_STORE">TechCity Ana Depo → {activeStore.name}</option>
-                      <option value="STORE_TO_HQ">{activeStore.name} → TechCity Ana Depo (İade)</option>
-                    </select>
-                  </div>
-
-                  {transferDirection === 'HQ_TO_STORE' && (
-                    <div className="field">
-                      <label htmlFor="hq-quick-pick">TechCity Depodan Hızlı Seç (Uygun Kalite: {allowedGradesText})</label>
-                      <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
-                        <input
-                          id="hq-quick-pick"
-                          type="search"
-                          placeholder="Ana depoda ara (seri, ürün, SKU)..."
-                          value={hqSearch}
-                          onChange={(e) => setHqSearch(e.target.value)}
-                        />
-                      </div>
-                      <select
-                        aria-label="Ana depodan sevke hazır ürün seç"
-                        value=""
-                        onChange={(e) => {
-                          if (e.target.value) addSerialChips(e.target.value);
-                        }}
-                      >
-                        <option value="">
-                          {hqAvailableQ.isLoading
-                            ? 'Ana depo listesi yükleniyor...'
-                            : `Listeden cihaz ekle (${hqAvailableQ.data?.length ?? 0} uygun cihaz)`}
-                        </option>
-                        {(hqAvailableQ.data ?? []).map((u) => (
-                          <option key={u.id} value={u.erpSerial}>
-                            {u.erpSerial} · [{u.qcGrade}] {u.variant.product.name} ({u.location?.code ?? 'Raf'})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-
-                  <div className="field">
-                    <label htmlFor="trf-serial-input">ERP Seri Numarası Okut / Gir</label>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <input
-                        id="trf-serial-input"
-                        type="text"
-                        placeholder="Seri no okutun veya virgülle yapıştırın"
-                        value={serialInput}
-                        onChange={(e) => setSerialInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            addSerialChips(serialInput);
-                          }
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="secondary"
-                        onClick={() => addSerialChips(serialInput)}
-                      >
-                        Ekle
-                      </button>
-                    </div>
-                    {transferSerials.length > 0 && (
-                      <div className="store-chip-list" aria-label="Sevkiyata eklenen seriler">
-                        {transferSerials.map((s) => (
-                          <span key={s} className="store-chip">
-                            {s}
-                            <button
-                              type="button"
-                              aria-label={`${s} serisini listeden çıkar`}
-                              onClick={() => setTransferSerials((prev) => prev.filter((x) => x !== s))}
-                            >
-                              ×
-                            </button>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="field">
-                    <label htmlFor="trf-note">Sevkiyat Notu</label>
-                    <input
-                      id="trf-note"
-                      type="text"
-                      placeholder="İsteğe bağlı irsaliye / kurye notu"
-                      value={transferNote}
-                      onChange={(e) => setTransferNote(e.target.value)}
-                    />
-                  </div>
-
-                  <button
-                    type="submit"
-                    className="primary"
-                    style={{ width: '100%' }}
-                    disabled={createTransferMut.isPending}
-                  >
-                    {createTransferMut.isPending ? 'Sevkiyat Oluşturuluyor...' : 'Sevkiyatı Başlat'}
-                  </button>
-                </form>
-
-                <div className="card">
-                  <h2 style={{ marginBottom: 12 }}>Sevkiyat Geçmişi</h2>
-                  {transfersQ.isLoading ? (
-                    <p className="muted">Sevkiyatlar yükleniyor...</p>
-                  ) : (transfersQ.data?.length ?? 0) === 0 ? (
-                    <div className="store-empty">Bu mağaza için henüz sevkiyat kaydı bulunmuyor.</div>
-                  ) : (
-                    <div className="table-wrap">
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>Sevkiyat No</th>
-                            <th>Yön</th>
-                            <th>Durum</th>
-                            <th>Kalemler &amp; Kalite</th>
-                            <th>Tarih</th>
-                            <th style={{ textAlign: 'right' }}>İşlemler</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {transfersQ.data!.map((trf) => {
-                            const receivedCount = trf.items.filter((i) => i.receivedAt).length;
-                            const totalCount = trf.items.length;
-                            const canReceive = trf.status === 'DISPATCHED' || trf.status === 'PARTIALLY_RECEIVED';
-                            const canCancel = trf.status === 'DISPATCHED' && receivedCount === 0;
-                            const statusClass =
-                              trf.status === 'RECEIVED'
-                                ? 'ACTIVE'
-                                : trf.status === 'CANCELLED'
-                                  ? 'ARCHIVED'
-                                  : 'DRAFT';
-                            return (
-                              <tr key={trf.id}>
-                                <td>
-                                  <span className="code-pill">{trf.transferNo}</span>
-                                  {trf.note && (
-                                    <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>
-                                      {trf.note}
-                                    </div>
-                                  )}
-                                </td>
-                                <td>
-                                  {trf.direction === 'HQ_TO_STORE' ? 'Merkez → Mağaza' : 'Mağaza → Merkez'}
-                                </td>
-                                <td>
-                                  <span className={`badge ${statusClass}`}>{TRANSFER_STATUS_TR[trf.status]}</span>
-                                </td>
-                                <td className="store-num">
-                                  <strong>
-                                    {receivedCount}/{totalCount}
-                                  </strong>{' '}
-                                  teslim
-                                  <div className="muted" style={{ fontSize: 11.5 }}>
-                                    {trf.items
-                                      .slice(0, 3)
-                                      .map((i) => `${i.unit.erpSerial} (${i.unit.qcGrade ?? '-'})`)
-                                      .join(', ')}
-                                    {trf.items.length > 3 ? ` +${trf.items.length - 3}` : ''}
-                                  </div>
-                                </td>
-                                <td className="store-num">{formatDateTime(trf.dispatchedAt ?? trf.createdAt)}</td>
-                                <td style={{ textAlign: 'right' }}>
-                                  <div style={{ display: 'inline-flex', gap: 6 }}>
-                                    {canReceive && (
-                                      <button
-                                        type="button"
-                                        className="primary sm"
-                                        onClick={() => openReceiveModal(trf)}
-                                      >
-                                        Teslim Al
-                                      </button>
-                                    )}
-                                    {canCancel && (
-                                      <button
-                                        type="button"
-                                        className="danger sm"
-                                        disabled={cancelTransferMut.isPending}
-                                        onClick={async () => {
-                                          const ok = await confirm(
-                                            `${trf.transferNo} sevkiyatı iptal edilsin mi? Cihazlar önceki raflarına dönecek.`,
-                                          );
-                                          if (ok) cancelTransferMut.mutate(trf.id);
-                                        }}
-                                      >
-                                        İptal Et
-                                      </button>
-                                    )}
-                                  </div>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </section>
+          {/* 5. Sekme: Okutmalı sevkiyat süreci */}
+          {activeTab === 'transfers' && (
+            <StoreTransfersPanel
+              store={activeStore}
+              me={me}
+              focusTransferId={focusTransferId}
+              onFocusTransfer={setFocusTransferId}
+            />
           )}
 
           {/* 6. Sekme: Mağaza Depo & Raflar (Sadece Yetkili Depo/Yönetim Rollerine Görünür) */}
@@ -1884,168 +1327,6 @@ export function PhysicalStore({ me }: { me: Me }) {
             </section>
           )}
         </>
-      )}
-
-      {/* Yeni Mağaza Modalı */}
-      {showCreateStoreModal && canDispatch && (
-        <Modal
-          title="Yeni Fiziksel Mağaza Oluştur"
-          subtitle="Mağaza ile birlikte özel deposu, Arka Depo ve Vitrin rafları otomatik açılır."
-          onClose={() => {
-            setModalErr('');
-            setShowCreateStoreModal(false);
-          }}
-          maxWidth={480}
-        >
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              setModalErr('');
-              if (!newStoreCode.trim() || !newStoreName.trim()) {
-                setModalErr('Mağaza kodu ve mağaza adı zorunludur.');
-                return;
-              }
-              createStoreMut.mutate();
-            }}
-          >
-            {modalErr && (
-              <div className="error" role="alert" style={{ marginBottom: 12 }}>
-                {modalErr}
-              </div>
-            )}
-            <div className="field">
-              <label htmlFor="new-store-code">Mağaza Kodu</label>
-              <input
-                id="new-store-code"
-                type="text"
-                autoFocus
-                placeholder="Örn: MAG-02"
-                value={newStoreCode}
-                onChange={(e) => setNewStoreCode(e.target.value)}
-              />
-            </div>
-
-            <div className="field">
-              <label htmlFor="new-store-name">Mağaza Adı</label>
-              <input
-                id="new-store-name"
-                type="text"
-                placeholder="Örn: Kadıköy Şube"
-                value={newStoreName}
-                onChange={(e) => setNewStoreName(e.target.value)}
-              />
-            </div>
-
-            <div className="field">
-              <label htmlFor="new-store-phone">Telefon</label>
-              <input
-                id="new-store-phone"
-                type="tel"
-                placeholder="İsteğe bağlı"
-                value={newStorePhone}
-                onChange={(e) => setNewStorePhone(e.target.value)}
-              />
-            </div>
-
-            <div className="field">
-              <label htmlFor="new-store-address">Adres</label>
-              <textarea
-                id="new-store-address"
-                rows={2}
-                placeholder="İsteğe bağlı şube adresi"
-                value={newStoreAddress}
-                onChange={(e) => setNewStoreAddress(e.target.value)}
-              />
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
-              <button type="button" className="secondary" onClick={() => setShowCreateStoreModal(false)}>
-                Vazgeç
-              </button>
-              <button type="submit" className="primary" disabled={createStoreMut.isPending}>
-                {createStoreMut.isPending ? 'Oluşturuluyor...' : 'Mağazayı Oluştur'}
-              </button>
-            </div>
-          </form>
-        </Modal>
-      )}
-
-      {/* Sevkiyat Teslim Alma Modalı */}
-      {receiveTargetTransfer && activeStore && canDispatch && (
-        <Modal
-          title={`Sevkiyat Teslim Al · ${receiveTargetTransfer.transferNo}`}
-          subtitle={
-            receiveTargetTransfer.direction === 'HQ_TO_STORE'
-              ? 'Gelen ürünleri mağaza deposunda yerleştirilecek rafa kabul edin.'
-              : 'İade edilen ürünleri TechCity ana depo satılabilir rafına kabul edin.'
-          }
-          onClose={() => {
-            setModalErr('');
-            setReceiveTargetTransfer(null);
-          }}
-          maxWidth={480}
-        >
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              setModalErr('');
-              if (!receiveLocationId) {
-                setModalErr('Hedef raf seçmelisiniz.');
-                return;
-              }
-              receiveTransferMut.mutate();
-            }}
-          >
-            {modalErr && (
-              <div className="error" role="alert" style={{ marginBottom: 12 }}>
-                {modalErr}
-              </div>
-            )}
-            <div className="field">
-              <label htmlFor="receive-target-loc">Hedef Raf / Alan</label>
-              <select
-                id="receive-target-loc"
-                autoFocus
-                value={receiveLocationId}
-                onChange={(e) => setReceiveLocationId(e.target.value)}
-              >
-                {receiveTargetTransfer.direction === 'HQ_TO_STORE' ? (
-                  activeStore.warehouse.locations.map((l) => (
-                    <option key={l.id} value={l.id}>
-                      {l.code} ({LOCATION_TYPE_TR[l.type] ?? l.type})
-                    </option>
-                  ))
-                ) : (
-                  (hqLocationsQ.data ?? []).map((l) => (
-                    <option key={l.id} value={l.id}>
-                      {l.warehouse.name} — {l.code}
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
-
-            <div className="field">
-              <label htmlFor="receive-note">Teslim Alma Notu</label>
-              <input
-                id="receive-note"
-                type="text"
-                placeholder="İsteğe bağlı kontrol notu"
-                value={receiveNote}
-                onChange={(e) => setReceiveNote(e.target.value)}
-              />
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
-              <button type="button" className="secondary" onClick={() => setReceiveTargetTransfer(null)}>
-                Vazgeç
-              </button>
-              <button type="submit" className="primary" disabled={receiveTransferMut.isPending}>
-                {receiveTransferMut.isPending ? 'Onaylanıyor...' : 'Teslim Almayı Onayla'}
-              </button>
-            </div>
-          </form>
-        </Modal>
       )}
 
       {/* İndirim Talebi Modalı */}

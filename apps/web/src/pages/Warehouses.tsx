@@ -1,6 +1,7 @@
 import { FormEvent, Fragment, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { PartIdMergePanel, SparePartStockByProduct } from '../components/SparePartStock';
 import { api } from '../api';
 import { Me } from '../App';
 import { useUiFeedback } from '../context/UiFeedbackContext';
@@ -347,6 +348,7 @@ export function Warehouses({ me }: { me: Me }) {
       setSuccess(`${res.salvagedCount} parça E4 üründen ayrılıp ${vars.warehouseLocation || 'SARF-GENEL'} rafına eklendi.${matchMsg}`);
       void qc.invalidateQueries({ queryKey: ['qc-e4-units'] });
       void qc.invalidateQueries({ queryKey: ['qc-spare-parts'] });
+      void qc.invalidateQueries({ queryKey: ['qc-spare-parts-by-product'] });
     },
     onError: (e: Error) => {
       playTone('error');
@@ -372,6 +374,7 @@ export function Warehouses({ me }: { me: Me }) {
           : 'Eksik parça tamamlandı.',
       );
       void qc.invalidateQueries({ queryKey: ['qc-spare-parts'] });
+      void qc.invalidateQueries({ queryKey: ['qc-spare-parts-by-product'] });
       void qc.invalidateQueries({ queryKey: ['qc-warehouses'] });
     },
     onError: (e: Error) => {
@@ -1511,42 +1514,9 @@ export function Warehouses({ me }: { me: Me }) {
             )}
           </div>
 
-          {/* 3) Sarf Malzeme Stok Özeti */}
-          <div className="card">
-            <h2 style={{ marginTop: 0 }}>📦 Raflardaki Sarf Malzeme Stoğu</h2>
-            {(sparePartsQ.data?.stocks.length ?? 0) === 0 ? (
-              <div className="muted">Henüz sarf stoğu kaydı yok.</div>
-            ) : (
-              <div style={{ overflowX: 'auto' }}>
-                <table className="table">
-                  <thead>
-                    <tr>
-                      <th>Ürün</th>
-                      <th>Parça</th>
-                      <th>Depo / Raf</th>
-                      <th>Müsait Adet</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(sparePartsQ.data?.stocks ?? []).map((st) => (
-                      <tr key={st.id}>
-                        <td>{st.schemaPart.schema.product.name}</td>
-                        <td>
-                          <strong>{st.schemaPart.partCode}</strong> — {st.schemaPart.partName}
-                        </td>
-                        <td className="mono">{st.warehouseLocation}</td>
-                        <td>
-                          <span className={`badge ${st.quantityAvailable > 0 ? 'ACTIVE' : 'neutral'}`}>
-                            {st.quantityAvailable} adet
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+          {/* 3) Sarf Malzeme Stoğu (ürün bazlı) ve uyumlu parça ID birleştirme */}
+          <SparePartStockByProduct />
+          <PartIdMergePanel canMerge={perms.has('warehouse.manage') || perms.has('qc.manage') || perms.has('user.manage')} />
         </div>
       )}
 

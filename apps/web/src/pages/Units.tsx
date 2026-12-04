@@ -6,6 +6,8 @@ import { BulkActionBar } from '../components/BulkActionBar';
 import { CategoryPath } from '../components/CategoryPath';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { QcCardModal } from '../components/QcCardModal';
+import { ReQcHandoverPanel } from '../components/ReQcHandoverPanel';
+import type { Me } from '../App';
 import { UNIT_STATUS_TR, SUPPLIER_CHANNEL_TR } from '../types';
 import { useDebounce } from '../utils/useDebounce';
 
@@ -38,13 +40,16 @@ interface UnitsRes {
   pageSize: number;
 }
 
-export function Units() {
+export function Units({ me }: { me: Me }) {
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('');
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<string[]>([]);
   const [printLabels, setPrintLabels] = useState<PrintableLabel[] | null>(null);
   const [selectedCardSerial, setSelectedCardSerial] = useState<string | null>(null);
+  const [notice, setNotice] = useState('');
+
+  const canHandover = me.permissions.includes('warehouse.handover') || me.permissions.includes('user.manage');
 
   const debouncedSearch = useDebounce(search, 350);
 
@@ -85,6 +90,7 @@ export function Units() {
     if (chosen.length > 0) setPrintLabels(chosen);
   };
 
+
   return (
     <>
       <div className="page-header">
@@ -108,6 +114,14 @@ export function Units() {
           </Link>
         </div>
       </div>
+
+      {canHandover && <ReQcHandoverPanel onSent={setNotice} />}
+
+      {notice && (
+        <div className="success" onClick={() => setNotice('')}>
+          {notice}
+        </div>
+      )}
 
       <div className="card" style={{ padding: '12px 16px' }}>
         <div className="toolbar" style={{ marginBottom: 0 }}>
@@ -302,6 +316,8 @@ export function Units() {
           🏷️ Seçilenlere Etiket Yazdır ({selected.length})
         </button>
       </BulkActionBar>
+
+
 
       {printLabels && <LabelPrintModal labels={printLabels} onClose={() => setPrintLabels(null)} />}
       {selectedCardSerial && (

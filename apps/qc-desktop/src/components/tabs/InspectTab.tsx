@@ -78,6 +78,7 @@ export function InspectTab({
   const [isE4Scrap, setIsE4Scrap] = useState(false);
   const [grade, setGrade] = useState<string>('A');
   const [notes, setNotes] = useState('');
+  const [gradeChangeReason, setGradeChangeReason] = useState('');
   const [warrantyNumber, setWarrantyNumber] = useState('');
 
   // Stale closure önlemek için adım verilerinin anlık ref kopyaları
@@ -113,6 +114,7 @@ export function InspectTab({
       setIsE4Scrap(false);
       setGrade('A');
       setNotes('');
+      setGradeChangeReason('');
       setWarrantyNumber('');
       setInlineError(null);
       onDirtyChange(false);
@@ -130,6 +132,7 @@ export function InspectTab({
     setIsE4Scrap(activeUnit.qcGrade === 'E4');
     setGrade(activeUnit.qcGrade || 'A');
     setNotes(activeUnit.qcNotes ?? '');
+    setGradeChangeReason('');
     setWarrantyNumber(activeUnit.warrantyNumber ?? '');
     setInlineError(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -315,6 +318,11 @@ export function InspectTab({
       setInlineError('Açıklama girilmesi zorunludur.');
       return;
     }
+    const trimmedGradeReason = gradeChangeReason.trim();
+    if (activeUnit.qcGrade && grade !== activeUnit.qcGrade && !trimmedGradeReason) {
+      setInlineError(`Derece ${activeUnit.qcGrade} → ${grade} olarak değiştiriliyor. Derece değişikliği gerekçesini girin.`);
+      return;
+    }
     if (trimmedNotes.length > QC_NOTE_MAX_CHARS) {
       setInlineError(`Açıklama en fazla ${QC_NOTE_MAX_CHARS} karakter olabilir (şu an: ${trimmedNotes.length} karakter).`);
       return;
@@ -382,6 +390,7 @@ export function InspectTab({
         body: JSON.stringify({
           grade,
           notes: trimmedNotes,
+          ...(activeUnit.qcGrade && grade !== activeUnit.qcGrade ? { gradeChangeReason: trimmedGradeReason } : {}),
           warrantyNumber: warrantyNumber.trim() || undefined,
           checkpoints: [...treeCheckpoints, ...matchingCheckpoints],
           ...(missingSchemaPartIds.length > 0 ? { missingSchemaPartIds } : {}),
@@ -536,6 +545,8 @@ export function InspectTab({
           onGradeChange={setGrade}
           notes={notes}
           onNotesChange={setNotes}
+          gradeChangeReason={gradeChangeReason}
+          onGradeChangeReasonChange={setGradeChangeReason}
           warrantyNumber={warrantyNumber}
           onWarrantyChange={setWarrantyNumber}
           onNotice={(m) => toast(m, 'success')}

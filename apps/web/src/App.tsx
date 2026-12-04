@@ -167,7 +167,7 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
 
   const isManager = has('user.manage') || has('batch.assign');
   const taskCount = tasksQ.data?.length ?? 0;
-  const pageName = isStoreOnlyUser ? 'Fiziksel Mağaza' : activeTab?.title ?? 'Görevlerim';
+  const pageName = isStoreOnlyUser ? 'Hepsi Vitrin' : activeTab?.title ?? 'Görevlerim';
 
   const primaryRole = me.roles?.[0] || 'Kullanıcı';
   const activeDemo = DEMO_ACCOUNTS.find((a) => a.email === me.email || a.role === primaryRole);
@@ -306,28 +306,7 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
                 )}
                 {has('service.read') && <NavLink to="/teknik-servis">Teknik Servis</NavLink>}
                 {(has('warehouse.manage') || has('warehouse.handover') || has('goods_receipt.write')) && (
-                  <NavLink
-                    to="/depolar"
-                    className={() =>
-                      location.pathname === '/depolar' && new URLSearchParams(location.search).get('tab') !== 'salvage'
-                        ? 'active'
-                        : ''
-                    }
-                  >
-                    Depolar &amp; Raflar
-                  </NavLink>
-                )}
-                {(has('warehouse.manage') || has('warehouse.handover') || has('user.manage')) && (
-                  <NavLink
-                    to="/depolar?tab=salvage"
-                    className={() =>
-                      location.pathname === '/depolar' && new URLSearchParams(location.search).get('tab') === 'salvage'
-                        ? 'active'
-                        : ''
-                    }
-                  >
-                    E4 Ayırma &amp; Eksik Parçalılar
-                  </NavLink>
+                  <NavLink to="/depolar">Depolar &amp; Raflar</NavLink>
                 )}
               </nav>
             )}
@@ -354,7 +333,7 @@ function AppShell({ me, logout }: { me: Me; logout: () => void }) {
             {(openSections.sales ?? true) && (
               <nav className="nav">
                 {(has('store.read') || has('store.manage') || has('store.sell') || has('warehouse.manage') || has('user.manage')) && (
-                  <NavLink to="/fiziksel-magaza">Fiziksel Mağaza</NavLink>
+                  <NavLink to="/fiziksel-magaza">Hepsi Vitrin</NavLink>
                 )}
                 {(has('marketplace.read') || has('marketplace.manage') || has('user.manage')) && (
                   <div>

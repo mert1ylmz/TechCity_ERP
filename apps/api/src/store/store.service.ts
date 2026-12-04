@@ -65,7 +65,7 @@ export class StoreService {
     return `${prefix}-${ymd}-${String(seq).padStart(3, '0')}${rand.slice(0, 2)}`;
   }
 
-  private async ensureTransitLocation(tx: Prisma.TransactionClient) {
+  async ensureTransitLocation(tx: Prisma.TransactionClient) {
     const existing = await tx.location.findFirst({
       where: { type: LocationType.IN_TRANSIT, isActive: true },
       orderBy: { code: 'asc' },
@@ -123,7 +123,7 @@ export class StoreService {
           this.prisma.storeTransfer.count({
             where: {
               storeId: store.id,
-              status: { in: [StoreTransferStatus.DISPATCHED, StoreTransferStatus.PARTIALLY_RECEIVED] },
+              status: { notIn: [StoreTransferStatus.DRAFT, StoreTransferStatus.RECEIVED, StoreTransferStatus.CANCELLED] },
             },
           }),
           this.prisma.storeSale.aggregate({

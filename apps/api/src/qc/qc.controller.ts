@@ -27,6 +27,8 @@ import {
   UpdateLocationDto,
   UpdateServiceTicketDto,
 } from './dto';
+import { MergePartIdsDto, SplitPartIdMergeDto } from './spare-part-ids.dto';
+import { SparePartIdsService } from './spare-part-ids.service';
 import { QcAnalyticsService } from './qc-analytics.service';
 import { QcService } from './qc.service';
 
@@ -35,6 +37,7 @@ export class QcController {
   constructor(
     private svc: QcService,
     private analytics: QcAnalyticsService,
+    private partIds: SparePartIdsService,
   ) {}
 
   @RequirePermissions('qc.read')
@@ -70,6 +73,12 @@ export class QcController {
   @Get('transfers/candidates')
   listHandoverCandidates() {
     return this.svc.listHandoverCandidates();
+  }
+
+  @RequirePermissions('warehouse.handover')
+  @Get('transfers/lookup-unit')
+  lookupUnitForHandover(@Query('code') code: string) {
+    return this.svc.lookupUnitForHandover(code);
   }
 
   @RequirePermissions('qc.read')
@@ -310,6 +319,31 @@ export class QcController {
   @Get('spare-parts')
   listSparePartsAndDeficiencies(@CurrentUser() user: AuthUser) {
     return this.svc.listSparePartsAndDeficiencies(user);
+  }
+
+  @Get('spare-parts/by-product')
+  sparePartStockByProduct(@CurrentUser() user: AuthUser) {
+    return this.partIds.stockByProduct(user);
+  }
+
+  @Get('part-id-merges')
+  listPartIdMerges(@CurrentUser() user: AuthUser) {
+    return this.partIds.listMerges(user);
+  }
+
+  @Post('part-id-merges')
+  mergePartIds(@CurrentUser() user: AuthUser, @AuditCtx() ctx: AuditContext, @Body() body: MergePartIdsDto) {
+    return this.partIds.merge(user, ctx, body);
+  }
+
+  @Post('part-id-merges/:mergeId/split')
+  splitPartIdMerge(
+    @CurrentUser() user: AuthUser,
+    @AuditCtx() ctx: AuditContext,
+    @Param('mergeId', ParseUUIDPipe) mergeId: string,
+    @Body() body: SplitPartIdMergeDto,
+  ) {
+    return this.partIds.split(user, ctx, mergeId, body);
   }
 
   @Get('e4-units')

@@ -2740,3 +2740,230 @@ button:disabled {
     grid-template-columns: 1fr;
   }
 }
+/* EAN gruplu stok tablosu (Mağaza → Ürün Talepleri / Stok Sorgula) */
+.ean-stock-table .ean-row:hover td {
+  background: var(--surface-subtle);
+}
+.ean-stock-table .ean-row.open td {
+  background: var(--surface-subtle);
+  border-bottom-color: transparent;
+}
+.ean-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+.ean-stock-table .badge,
+.ean-stock-table button.sm,
+.ean-stock-table .code-pill {
+  white-space: nowrap;
+}
+.ean-chevron {
+  display: inline-block;
+  font-size: 13px;
+  width: 12px;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+.ean-toggle[aria-expanded='true'] .ean-chevron {
+  transform: rotate(90deg);
+}
+.ean-detail-row > td {
+  background: var(--surface-subtle);
+}
+.ean-serial-table {
+  width: 100%;
+  margin: 0 0 8px;
+  font-size: 12.5px;
+}
+.ean-serial-table th,
+.ean-serial-table td {
+  padding: 5px 10px;
+}
+.ean-serial-table th:first-child,
+.ean-serial-table td:first-child {
+  padding-left: 28px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ean-chevron {
+    transition: none;
+  }
+}
+
+/* Okutma kutusu (sevkiyat / sayım) */
+.scan-box {
+  display: grid;
+  gap: 6px;
+  max-width: 640px;
+}
+.scan-feedback {
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  font-size: 13px;
+  font-weight: 500;
+  border: 1px solid var(--border);
+}
+.scan-feedback.ok {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+.scan-feedback.warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+.scan-feedback.error {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+/* Sevkiyat süreci adımları */
+.flow-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+  padding: 0;
+  margin: 8px 0 14px;
+  counter-reset: flow;
+}
+.flow-steps li {
+  counter-increment: flow;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--muted);
+  background: var(--surface-subtle);
+}
+.flow-steps li::before {
+  content: counter(flow);
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--border);
+  color: var(--text);
+}
+.flow-steps li.done {
+  color: var(--ok);
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+}
+.flow-steps li.done::before {
+  content: '✓';
+  background: var(--ok);
+  color: #fff;
+}
+.flow-steps li.current {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+.flow-steps li.current::before {
+  background: var(--accent);
+  color: #fff;
+}
+.flow-action {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+  margin-bottom: 16px;
+}
+.flow-action p {
+  margin: 0;
+}
+.flow-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.flow-h3 {
+  font-size: 14.5px;
+  margin: 18px 0 8px;
+}
+
+/* Görev bandı (taşıma görevleri) */
+.task-banner {
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border-radius: 10px;
+  border: 1.5px solid var(--accent);
+  background: var(--accent-soft);
+}
+.task-banner-list {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+.task-banner-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+/* Servis kaydı süreç adımları */
+.service-timeline {
+  list-style: none;
+  margin: 4px 0 8px;
+  padding: 0 0 0 28px;
+  display: grid;
+  gap: 8px;
+}
+.service-timeline li {
+  position: relative;
+  padding-left: 18px;
+}
+.service-timeline li::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 5px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 2px solid var(--border);
+  background: var(--surface);
+}
+.service-timeline li.done::before {
+  border-color: var(--ok);
+  background: var(--ok);
+}
+
+.count-progress {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+  margin-top: 6px;
+}
+.count-progress > span {
+  display: block;
+  height: 100%;
+  background: var(--ok);
+}

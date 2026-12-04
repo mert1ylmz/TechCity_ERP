@@ -526,6 +526,57 @@ export class QcService {
   }
 
   // ── 1. Depo Yöneticisi → KK Yöneticisi Teslim Fişi (Giriş) ──
+  /**
+   * Raftaki (satış / karantina / mal kabul) bir cihazı barkod veya ERP seri no ile bulur.
+   * Yeniden KK'ye gönderme listesine eklenmeden önce uygunluğunu doğrular.
+   */
+  async lookupUnitForHandover(code: string) {
+    const clean = (code ?? '').trim();
+    if (!clean) throw new BadRequestException('Barkod veya ERP seri numarası girin');
+
+    const units = await this.prisma.unit.findMany({
+      where: {
+        OR: [{ erpSerial: clean }, { barcodeCode: clean }, { originalBarcodeCode: clean }],
+      },
+      take: 2,
+      include: {
+        variant: { include: { product: { select: { name: true } } } },
+        location: { select: { code: true } },
+      },
+    });
+    if (units.length === 0) throw new NotFoundException(`${clean} ile eşleşen cihaz bulunamadı`);
+    if (units.length > 1) {
+      throw new BadRequestException(`${clean} birden fazla cihazla eşleşti. ERP seri numarasını okutun`);
+    }
+
+    const unit = units[0];
+    if (!canHandoverToQc(unit.status)) {
+      throw new BadRequestException(
+        `${unit.erpSerial.trim()} KK'ye gönderilemez (Durum: ${unit.status}). Sadece raftaki, karantinadaki veya İç Kabul cihazları gönderilebilir.`,
+      );
+    }
+
+    const pendingItem = await this.prisma.qcTransferItem.findFirst({
+      where: {
+        unitId: unit.id,
+        transfer: { status: 'PENDING_ACCEPTANCE', transferNo: { not: { startsWith: 'IADE-' } } },
+      },
+    });
+    if (pendingItem) {
+      throw new BadRequestException(`${unit.erpSerial.trim()} zaten onay bekleyen bir KK teslim fişinde`);
+    }
+
+    return {
+      id: unit.id,
+      erpSerial: unit.erpSerial.trim(),
+      barcodeCode: unit.originalBarcodeCode ?? unit.barcodeCode,
+      status: unit.status,
+      qcGrade: unit.qcGrade,
+      productName: unit.variant.product.name,
+      locationCode: unit.location?.code ?? null,
+    };
+  }
+
   async listHandoverCandidates() {
     const [units, categoryPaths] = await Promise.all([
       this.prisma.unit.findMany({
@@ -1055,6 +1106,8 @@ export class QcService {
             unitId: unit.id,
             inspectorId: user.id,
             startedAt: now,
+            isReinspection: unit.qcGrade !== null,
+            previousGrade: unit.qcGrade,
           },
         });
         const updated = await tx.unit.update({
@@ -1217,6 +1270,14 @@ export class QcService {
         );
       }
 
+      const previousGrade = unit.qcGrade ?? null;
+      const gradeChangeReason = dto.gradeChangeReason?.trim() || null;
+      if (previousGrade && previousGrade !== dto.grade && !gradeChangeReason) {
+        throw new BadRequestException(
+          `Kalite derecesi ${previousGrade} → ${dto.grade} olarak değiştiriliyor. Değişiklik gerekçesini girmelisiniz.`,
+        );
+      }
+
       const now = new Date();
       const openInspection = unit.inspections[0];
       const startedAt = openInspection?.startedAt ?? unit.qcStartedAt ?? now;
@@ -1235,6 +1296,9 @@ export class QcService {
             relabelRequired: true,
             completedAt: now,
             durationSeconds,
+            isReinspection: previousGrade !== null,
+            previousGrade,
+            gradeChangeReason: previousGrade && previousGrade !== dto.grade ? gradeChangeReason : null,
           },
         });
       } else {
@@ -1249,6 +1313,9 @@ export class QcService {
             startedAt,
             completedAt: now,
             durationSeconds,
+            isReinspection: previousGrade !== null,
+            previousGrade,
+            gradeChangeReason: previousGrade && previousGrade !== dto.grade ? gradeChangeReason : null,
           },
         });
         inspectionId = createdInsp.id;
@@ -1554,8 +1621,13 @@ export class QcService {
 
       const prev = unit.inspections[0];
       const now = new Date();
-      const reason = dto.correctionReason?.trim() || 'KK yöneticisi güncellemesi';
       const gradeChanged = unit.qcGrade !== dto.grade;
+      const reason = dto.correctionReason?.trim() || '';
+      if (gradeChanged && !reason) {
+        throw new BadRequestException(
+          `Kalite derecesi ${unit.qcGrade ?? '—'} → ${dto.grade} olarak değiştiriliyor. Düzeltme gerekçesini girmelisiniz.`,
+        );
+      }
 
       await tx.qcInspection.create({
         data: {
@@ -1569,7 +1641,9 @@ export class QcService {
           completedAt: now,
           isCorrection: true,
           previousInspectionId: prev?.id ?? null,
-          correctionReason: reason,
+          correctionReason: reason || null,
+          previousGrade: unit.qcGrade,
+          gradeChangeReason: gradeChanged ? reason : null,
         },
       });
 

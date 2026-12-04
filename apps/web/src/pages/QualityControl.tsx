@@ -447,6 +447,7 @@ export function QualityControl({ me }: { me: Me }) {
   const [activeUnit, setActiveUnit] = useState<QueueUnit | null>(null);
   const [grade, setGrade] = useState<string>('A');
   const [notes, setNotes] = useState('');
+  const [gradeChangeReason, setGradeChangeReason] = useState('');
   const [warrantyNumber, setWarrantyNumber] = useState('');
 
   // Tab 2: ERP Seri → Ürün / EAN / SKU Değiştirme Modalı
@@ -1062,6 +1063,7 @@ export function QualityControl({ me }: { me: Me }) {
       });
       setGrade(unit.qcGrade || 'A');
       setNotes(unit.qcNotes || '');
+      setGradeChangeReason('');
       setWarrantyNumber(unit.warrantyNumber || '');
       setScanSerial('');
       invalidateAll();
@@ -1103,6 +1105,11 @@ export function QualityControl({ me }: { me: Me }) {
     }
     if (trimmedNotes.length > QC_NOTE_MAX_CHARS) {
       setError(`Açıklama en fazla ${QC_NOTE_MAX_CHARS} karakter olabilir (şu an: ${trimmedNotes.length} karakter).`);
+      return;
+    }
+    const gradeChanged = Boolean(activeUnit.qcGrade) && grade !== activeUnit.qcGrade;
+    if (gradeChanged && !gradeChangeReason.trim()) {
+      setError(`Derece ${activeUnit.qcGrade} → ${grade} olarak değiştiriliyor. Derece değişikliği gerekçesini girin.`);
       return;
     }
     const wReq = checkUnitWarrantyRequired(activeUnit);
@@ -1167,6 +1174,9 @@ export function QualityControl({ me }: { me: Me }) {
         body: JSON.stringify({
           grade,
           notes: trimmedNotes,
+          ...(Boolean(activeUnit.qcGrade) && grade !== activeUnit.qcGrade
+            ? { gradeChangeReason: gradeChangeReason.trim() }
+            : {}),
           warrantyNumber: warrantyNumber.trim() || undefined,
           missingSchemaPartIds: missingSchemaPartIds.length > 0 ? missingSchemaPartIds : undefined,
           checkpoints: [...treeCheckpoints, ...matchingCheckpoints],
@@ -1301,6 +1311,10 @@ export function QualityControl({ me }: { me: Me }) {
       setError(`Kalite kontrol yorumu en fazla ${QC_NOTE_MAX_WORDS} kelime olabilir (şu an: ${wc} kelime).`);
       return;
     }
+    if (corrGrade !== correctingUnit.qcGrade && !corrReason.trim()) {
+      setError('Derece değiştiriliyor. Düzeltme gerekçesini girmelisiniz.');
+      return;
+    }
     const wReq = checkUnitWarrantyRequired(correctingUnit);
     if (wReq && !corrWarrantyNumber.trim()) {
       setError('Bu ürün grubu için garanti numarası girilmesi zorunludur.');
@@ -1318,7 +1332,7 @@ export function QualityControl({ me }: { me: Me }) {
             grade: corrGrade,
             notes: trimmedNotes,
             warrantyNumber: corrWarrantyNumber.trim() || undefined,
-            correctionReason: corrReason || undefined,
+            correctionReason: corrReason.trim() || undefined,
           }),
         },
       );
@@ -3067,6 +3081,30 @@ export function QualityControl({ me }: { me: Me }) {
                   </div>
                 </div>
 
+                {activeUnit.qcGrade && (
+                  <div className="field" style={{ marginTop: 2 }}>
+                    {grade !== activeUnit.qcGrade ? (
+                      <>
+                        <label style={{ color: '#c2410c', fontWeight: 700 }}>
+                          Derece Değişikliği Gerekçesi * (Derece {activeUnit.qcGrade} → {grade})
+                        </label>
+                        <input
+                          required
+                          maxLength={500}
+                          value={gradeChangeReason}
+                          onChange={(e) => setGradeChangeReason(e.target.value)}
+                          placeholder="Önceki dereceden neden farklı? (ör. servis onarımı sonrası kutu ve kozmetik kontrolü)"
+                          style={{ borderColor: '#f97316', background: '#fff7ed' }}
+                        />
+                      </>
+                    ) : (
+                      <div className="muted" style={{ fontSize: 12 }}>
+                        Bu ürün daha önce Derece {activeUnit.qcGrade} olarak derecelendirilmiş (yeniden muayene).
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {(() => {
                   const warrantyReq = checkUnitWarrantyRequired(activeUnit);
                   return (
@@ -4656,8 +4694,11 @@ export function QualityControl({ me }: { me: Me }) {
               />
             </div>
             <div className="field">
-              <label>Düzeltme Gerekçesi</label>
+              <label>
+                Düzeltme Gerekçesi {corrGrade !== correctingUnit.qcGrade ? '* (Derece değişiyor)' : '(Opsiyonel)'}
+              </label>
               <input
+                required={corrGrade !== correctingUnit.qcGrade}
                 value={corrReason}
                 onChange={(e) => setCorrReason(e.target.value)}
                 placeholder="Örn. Yeniden kontrol sonrası derece B olarak güncellendi…"

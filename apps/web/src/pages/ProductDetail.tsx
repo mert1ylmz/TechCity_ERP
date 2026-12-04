@@ -6,6 +6,7 @@ import { InteractivePartSchema } from '../components/InteractivePartSchema';
 import type { Me } from '../App';
 import { buildCategorySelectOptions, formatCategorySegments, resolveCategoryPath } from '../components/CategoryPath';
 import { ImageLightbox } from '../components/ImageLightbox';
+import { Modal } from '../components/Modal';
 import { LabelPrintModal, PrintableLabel } from '../components/LabelPrintModal';
 import { DescriptionEditor, RichDescription } from '../components/RichDescription';
 import { SearchableCategorySelect } from '../components/SearchableCategorySelect';
@@ -59,6 +60,8 @@ export function ProductDetail({ me }: { me: Me }) {
   const [scanCodeModal, setScanCodeModal] = useState<string | null>(null);
   const [printLabels, setPrintLabels] = useState<PrintableLabel[] | null>(null);
   const [showEqLinkModal, setShowEqLinkModal] = useState(false);
+  const [cardInfoModal, setCardInfoModal] = useState<'alt' | 'urgent' | null>(null);
+  const [urgentNoteDraft, setUrgentNoteDraft] = useState('');
   const [showTechSchema, setShowTechSchema] = useState(false);
   const [eqLinkTab, setEqLinkTab] = useState<'existing' | 'new'>('existing');
   const [eqSearch, setEqSearch] = useState('');
@@ -740,6 +743,62 @@ export function ProductDetail({ me }: { me: Me }) {
         </div>
       )}
 
+      {/* Acil Elden Çıkarılacak Ürün Durumu & 15 Günlük Hatırlatma */}
+      <div
+        style={{
+          marginBottom: 14,
+          padding: '10px 14px',
+          borderRadius: 8,
+          border: `1.5px solid ${(p as any).isUrgentClearance ? '#fca5a5' : 'var(--border)'}`,
+          background: (p as any).isUrgentClearance ? '#fef2f2' : 'var(--surface-subtle)',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: 10,
+          flexWrap: 'wrap',
+        }}
+      >
+        {(p as any).isUrgentClearance ? (
+          <>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 13, color: '#991b1b' }}>
+                🚨 Acil Elden Çıkarılacak Ürün (15 Günlük Uyarı Aktif)
+              </div>
+              <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                İşaretlenme:{' '}
+                {(p as any).urgentClearanceMarkedAt
+                  ? new Date((p as any).urgentClearanceMarkedAt).toLocaleDateString('tr-TR')
+                  : '—'}
+                {(p as any).urgentClearanceNote ? ` · Not: ${(p as any).urgentClearanceNote}` : ''}
+              </div>
+            </div>
+            {can('catalog.write') && (
+              <button
+                type="button"
+                className="sm"
+                onClick={async () => {
+                  await run(() => api(`/catalog/products/${p.id}/urgent-clearance`, { method: 'DELETE' }));
+                  setSuccess('✓ Acil elden çıkarma işareti geri çekildi.');
+                }}
+              >
+                ↩️ İşareti Geri Çek
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <span className="muted" style={{ fontSize: 12.5 }}>
+              🚨 Acil elden çıkarma: <strong>Pasif</strong>
+            </span>
+            {can('catalog.write') && (
+              <button type="button" className="sm danger" onClick={() => setCardInfoModal('urgent')}>
+                🚨 Acil Elden Çıkarılacak İşaretle
+              </button>
+            )}
+          </>
+        )}
+      </div>
+
       {/* ── Alternatif Kod Grubu (TCH-ALT) Paneli ── */}
       {p.equivalenceDetail ? (
         <div className="card" style={{ borderLeft: '4px solid #6366f1', background: '#f8fafc' }}>
@@ -865,101 +924,15 @@ export function ProductDetail({ me }: { me: Me }) {
           }}
         >
           <span className="muted" style={{ fontSize: 12.5 }}>
-            🔗 Bu ürün şu an <strong>tekil</strong> (bir Alternatif Kod Grubuna bağlı değil). Farklı tedarikçilerden farklı EAN/SKU ile gelen aynı ürün varsa tek <strong>TCH-ALT</strong> çatısına alabilirsiniz.
+            🔗 Tekil ürün
           </span>
           {can('catalog.write') && p.variants[0] && (
-            <button
-              type="button"
-              className="sm"
-              onClick={() => {
-                setEqCanonicalName(p.name);
-                setEqSearch('');
-                setEqSelectedPartnerIds([]);
-                setShowEqLinkModal(true);
-              }}
-            >
+            <button type="button" className="sm" onClick={() => setCardInfoModal('alt')}>
               🔗 Alternatif Kod Grubuna Bağla / Oluştur
             </button>
           )}
         </div>
       )}
-
-      {/* Acil Elden Çıkarılacak Ürün Durumu & 15 Günlük Hatırlatma */}
-      <div
-        style={{
-          marginBottom: 14,
-          padding: '10px 14px',
-          borderRadius: 8,
-          border: `1.5px solid ${(p as any).isUrgentClearance ? '#fca5a5' : 'var(--border)'}`,
-          background: (p as any).isUrgentClearance ? '#fef2f2' : 'var(--surface-subtle)',
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          gap: 10,
-          flexWrap: 'wrap',
-        }}
-      >
-        {(p as any).isUrgentClearance ? (
-          <>
-            <div>
-              <div style={{ fontWeight: 700, fontSize: 13, color: '#991b1b' }}>
-                🚨 Acil Elden Çıkarılacak Ürün (15 Günlük Uyarı Aktif)
-              </div>
-              <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                İşaretlenme:{' '}
-                {(p as any).urgentClearanceMarkedAt
-                  ? new Date((p as any).urgentClearanceMarkedAt).toLocaleDateString('tr-TR')
-                  : '—'}
-                {(p as any).urgentClearanceNote ? ` · Not: ${(p as any).urgentClearanceNote}` : ''}
-              </div>
-            </div>
-            {can('catalog.write') && (
-              <button
-                type="button"
-                className="sm"
-                onClick={async () => {
-                  await run(() => api(`/catalog/products/${p.id}/urgent-clearance`, { method: 'DELETE' }));
-                  setSuccess('✓ Acil elden çıkarma işareti geri çekildi.');
-                }}
-              >
-                ↩️ İşareti Geri Çek
-              </button>
-            )}
-          </>
-        ) : (
-          <>
-            <span className="muted" style={{ fontSize: 12.5 }}>
-              🚨 Stoktaki ürünü acil elden çıkarılacak olarak işaretleyip her 15 günde bir hatırlatma alabilirsiniz.
-            </span>
-            {can('catalog.write') && (
-              <button
-                type="button"
-                className="sm danger"
-                onClick={async () => {
-                  const note = await prompt({
-                    title: '🚨 Acil Elden Çıkarılacak İşaretle',
-                    message: 'Bu ürün acil elden çıkarılacak olarak işaretlenecek ve 15 günde bir hatırlatma verilecektir. İsteğe bağlı not ekleyebilirsiniz:',
-                    placeholder: 'Örn: Sezon sonu, hızlı satış gerekli…',
-                    required: false,
-                    confirmLabel: 'İşaretle',
-                    danger: true,
-                  });
-                  if (note === null) return;
-                  await run(() =>
-                    api(`/catalog/products/${p.id}/urgent-clearance`, {
-                      method: 'POST',
-                      body: JSON.stringify({ note: note.trim() || undefined }),
-                    }),
-                  );
-                  setSuccess('✓ Ürün acil elden çıkarılacak olarak işaretlendi (15 günde bir uyarı verilecek).');
-                }}
-              >
-                🚨 Acil Elden Çıkarılacak İşaretle
-              </button>
-            )}
-          </>
-        )}
-      </div>
 
       <div style={{ marginBottom: 14 }}>
         <div
@@ -2024,6 +1997,78 @@ export function ProductDetail({ me }: { me: Me }) {
         />
       )}
       {printLabels && <LabelPrintModal labels={printLabels} onClose={() => setPrintLabels(null)} />}
+      {cardInfoModal === 'alt' && (
+        <Modal
+          onClose={() => setCardInfoModal(null)}
+          title="🔗 Alternatif Kod Grubuna Bağla"
+          maxWidth={520}
+        >
+          <p style={{ fontSize: 13.5, lineHeight: 1.5 }}>
+            Bu ürün şu an <strong>tekil</strong> (bir Alternatif Kod Grubuna bağlı değil). Farklı tedarikçilerden farklı
+            EAN/SKU ile gelen aynı ürün varsa tek <strong>TCH-ALT</strong> çatısına alabilirsiniz.
+          </p>
+          <div className="modal-actions">
+            <button type="button" onClick={() => setCardInfoModal(null)}>
+              Vazgeç
+            </button>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => {
+                setCardInfoModal(null);
+                setEqCanonicalName(p.name);
+                setEqSearch('');
+                setEqSelectedPartnerIds([]);
+                setShowEqLinkModal(true);
+              }}
+            >
+              Devam Et
+            </button>
+          </div>
+        </Modal>
+      )}
+      {cardInfoModal === 'urgent' && (
+        <Modal
+          onClose={() => setCardInfoModal(null)}
+          title="🚨 Acil Elden Çıkarılacak İşaretle"
+          maxWidth={520}
+        >
+          <p style={{ fontSize: 13.5, lineHeight: 1.5 }}>
+            Bu ürün acil elden çıkarılacak olarak işaretlenecek ve 15 günde bir hatırlatma verilecektir.
+          </p>
+          <div className="field">
+            <label>Not (Opsiyonel)</label>
+            <input
+              value={urgentNoteDraft}
+              onChange={(e) => setUrgentNoteDraft(e.target.value)}
+              placeholder="Örn: Sezon sonu, hızlı satış gerekli…"
+            />
+          </div>
+          <div className="modal-actions">
+            <button type="button" onClick={() => setCardInfoModal(null)}>
+              Vazgeç
+            </button>
+            <button
+              type="button"
+              className="danger"
+              onClick={async () => {
+                const note = urgentNoteDraft.trim();
+                setCardInfoModal(null);
+                setUrgentNoteDraft('');
+                await run(() =>
+                  api(`/catalog/products/${p.id}/urgent-clearance`, {
+                    method: 'POST',
+                    body: JSON.stringify({ note: note || undefined }),
+                  }),
+                );
+                setSuccess('✓ Ürün acil elden çıkarılacak olarak işaretlendi (15 günde bir uyarı verilecek).');
+              }}
+            >
+              İşaretle
+            </button>
+          </div>
+        </Modal>
+      )}
       {previewImage && (
         <ImageLightbox
           src={previewImage.src}

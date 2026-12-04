@@ -56,7 +56,7 @@ function renderComponentByPattern(pattern: string, isActive: boolean, me: Me) {
     case '/mal-kabul/:tripId':
       return <GoodsReceipt isActiveTab={isActive} />;
     case '/cihazlar':
-      return <Units />;
+      return <Units me={me} />;
     case '/kalite-kontrol':
       return <QualityControl me={me} />;
     case '/kk-personel-takip':

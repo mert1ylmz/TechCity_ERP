@@ -342,11 +342,11 @@ async function main() {
     }
   }
 
-  // Varsayılan Fiziksel Mağaza (MAG-01) + Özel Deposu ve Rafları
+  // Varsayılan Fiziksel Mağaza: Hepsi Vitrin (MAG-01) + Özel Deposu ve Rafları
   const storeWh = await prisma.warehouse.upsert({
-    where: { name: 'TechCity Merkez Mağaza Deposu' },
-    update: { code: 'MAG-01', category: 'PHYSICAL_STORE' },
-    create: { code: 'MAG-01', name: 'TechCity Merkez Mağaza Deposu', category: 'PHYSICAL_STORE' },
+    where: { code: 'MAG-01' },
+    update: { name: 'Hepsi Vitrin Deposu', category: 'PHYSICAL_STORE' },
+    create: { code: 'MAG-01', name: 'Hepsi Vitrin Deposu', category: 'PHYSICAL_STORE' },
   });
   await prisma.location.upsert({
     where: { warehouseId_code: { warehouseId: storeWh.id, code: 'MAG01-DEPO' } },
@@ -361,14 +361,14 @@ async function main() {
   await prisma.physicalStore.upsert({
     where: { code: 'MAG-01' },
     update: {
-      name: 'TechCity Merkez Mağaza',
+      name: 'Hepsi Vitrin',
       warehouseId: storeWh.id,
       allowedGrades: ['C', 'D', 'D1', 'D2', 'D3', 'D4', 'D5'],
       isActive: true,
     },
     create: {
       code: 'MAG-01',
-      name: 'TechCity Merkez Mağaza',
+      name: 'Hepsi Vitrin',
       address: 'TechCity Merkez Şube',
       warehouseId: storeWh.id,
       allowedGrades: ['C', 'D', 'D1', 'D2', 'D3', 'D4', 'D5'],

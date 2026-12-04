@@ -57,6 +57,8 @@ interface ActiveInspectionPanelProps {
   onGradeChange: (grade: string) => void;
   notes: string;
   onNotesChange: (notes: string) => void;
+  gradeChangeReason: string;
+  onGradeChangeReasonChange: (reason: string) => void;
   warrantyNumber: string;
   onWarrantyChange: (val: string) => void;
   onNotice: (msg: string) => void;
@@ -135,6 +137,8 @@ export function ActiveInspectionPanel({
   onGradeChange,
   notes,
   onNotesChange,
+  gradeChangeReason,
+  onGradeChangeReasonChange,
   warrantyNumber,
   onWarrantyChange,
   onNotice,
@@ -153,6 +157,8 @@ export function ActiveInspectionPanel({
   const markedCount = statusVals.length;
   const noteLength = notes.trim().length;
   const subGradeMissing = grade === 'D' || grade === 'E';
+  const gradeChanged = Boolean(unit.qcGrade) && grade !== unit.qcGrade;
+  const gradeReasonMissing = gradeChanged && !gradeChangeReason.trim();
   const warrantyReq = checkUnitWarrantyRequired(unit);
   const cellsRemaining = Math.max(0, schemaProgress.total - schemaProgress.completed);
 
@@ -642,6 +648,35 @@ export function ActiveInspectionPanel({
           </div>
         </div>
 
+        {unit.qcGrade && (
+          <div className="row" style={{ marginTop: 2 }}>
+            <div className="field">
+              <div className="muted" style={{ fontSize: 12 }}>
+                Bu ürün daha önce Derece {unit.qcGrade} olarak derecelendirilmiş (yeniden muayene).
+              </div>
+            </div>
+          </div>
+        )}
+
+        {gradeChanged && (
+          <div className="row" style={{ marginTop: 2 }}>
+            <div className="field" style={{ flex: 2 }}>
+              <label htmlFor="qc-grade-change-reason" style={{ color: 'var(--warn)', fontWeight: 700 }}>
+                Derece Değişikliği Gerekçesi * (Derece {unit.qcGrade} → {grade})
+              </label>
+              <input
+                id="qc-grade-change-reason"
+                required
+                maxLength={500}
+                value={gradeChangeReason}
+                onChange={(e) => onGradeChangeReasonChange(e.target.value)}
+                placeholder="Önceki dereceden neden farklı? (ör. servis onarımı sonrası kutu ve kozmetik kontrolü)"
+                style={{ borderColor: 'var(--warn)', background: 'var(--warn-bg)' }}
+              />
+            </div>
+          </div>
+        )}
+
         <div className="row" style={{ marginTop: 2 }}>
           <div className="field" style={{ maxWidth: 540 }}>
             <label
@@ -674,7 +709,9 @@ export function ActiveInspectionPanel({
           <button
             type="submit"
             className="btn primary"
-            disabled={busy || !schemaProgress.allDone || noteLength > QC_NOTE_MAX_CHARS || !notes.trim() || subGradeMissing}
+            disabled={
+              busy || !schemaProgress.allDone || noteLength > QC_NOTE_MAX_CHARS || !notes.trim() || subGradeMissing || gradeReasonMissing
+            }
             title={
               !schemaProgress.allDone
                 ? `Önce kalan ${cellsRemaining} hücre kontrolünü tamamlayın`

@@ -6,9 +6,7 @@ import {
   CreateStoreDto,
   CreateStoreLocationDto,
   CreateStoreSaleDto,
-  CreateStoreTransferDto,
   MoveStoreUnitDto,
-  ReceiveStoreTransferDto,
   ReviewDiscountRequestDto,
   SetUnitStorePriceDto,
 } from './dto';
@@ -88,35 +86,6 @@ export class StoreController {
   @Get(':id/transfers')
   listTransfers(@Param('id', ParseUUIDPipe) id: string) {
     return this.svc.listTransfers(id);
-  }
-
-  @RequirePermissions('store.manage')
-  @Post(':id/transfers')
-  createTransfer(
-    @AuditCtx() ctx: AuditContext,
-    @Param('id', ParseUUIDPipe) id: string,
-    @Body() dto: CreateStoreTransferDto,
-  ) {
-    return this.svc.createTransfer(id, dto, ctx);
-  }
-
-  @RequirePermissions('store.manage')
-  @Post('transfers/:transferId/receive')
-  receiveTransfer(
-    @AuditCtx() ctx: AuditContext,
-    @Param('transferId', ParseUUIDPipe) transferId: string,
-    @Body() dto: ReceiveStoreTransferDto,
-  ) {
-    return this.svc.receiveTransfer(transferId, dto, ctx);
-  }
-
-  @RequirePermissions('store.manage')
-  @Post('transfers/:transferId/cancel')
-  cancelTransfer(
-    @AuditCtx() ctx: AuditContext,
-    @Param('transferId', ParseUUIDPipe) transferId: string,
-  ) {
-    return this.svc.cancelTransfer(transferId, ctx);
   }
 
   @RequirePermissions('store.discount_approve')

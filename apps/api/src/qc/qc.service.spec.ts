@@ -234,6 +234,91 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
     expect(res.labelPayload.grade).toBe('B');
   });
 
+  it('Yeniden muayenede derece değişirse gerekçe zorunludur; gerekçeyle birlikte önceki derece kaydedilir', async () => {
+    const start = new Date('2026-12-01T09:00:00Z');
+    const completedUnit = {
+      id: 'unit-1',
+      erpSerial: '1000000001',
+      status: 'QC_DONE_AWAITING_RELEASE',
+      barcodeCode: '6942103155000',
+      qcGrade: 'B',
+      qcNotes: 'Servisten döndü',
+      variant: { product: { id: 'p1', name: 'Test PC' }, barcodes: [] },
+    };
+
+    const withoutReason = makePrismaMock();
+    withoutReason.tx.unit.findUnique.mockResolvedValue({
+      id: 'unit-1',
+      erpSerial: '1000000001',
+      status: 'QC_IN_PROGRESS',
+      qcGrade: 'D2',
+      qcStartedAt: start,
+      variant: { product: { id: 'p1', name: 'Test PC', categoryId: 'c1' }, barcodes: [] },
+      inspections: [{ id: 'ins-2', startedAt: start }],
+    });
+    const svcNoReason = new QcService(withoutReason.prisma, withoutReason.audit as any);
+    await expect(
+      svcNoReason.completeQc(qcStaff, ctx, 'unit-1', { grade: 'B', notes: 'Servisten döndü', warrantyNumber: 'GRN-PC-1' }),
+    ).rejects.toThrow('Değişiklik gerekçesini girmelisiniz');
+    expect(withoutReason.tx.qcInspection.update).not.toHaveBeenCalled();
+
+    const withReason = makePrismaMock();
+    const { tx, prisma, audit } = withReason;
+    tx.unit.findUnique.mockResolvedValue({
+      id: 'unit-1',
+      erpSerial: '1000000001',
+      status: 'QC_IN_PROGRESS',
+      qcGrade: 'D2',
+      qcStartedAt: start,
+      variant: { product: { id: 'p1', name: 'Test PC', categoryId: 'c1' }, barcodes: [] },
+      inspections: [{ id: 'ins-2', startedAt: start }],
+    });
+    tx.unit.update.mockResolvedValue(completedUnit);
+    const svc = new QcService(prisma, audit as any);
+    await svc.completeQc(qcStaff, ctx, 'unit-1', {
+      grade: 'B',
+      notes: 'Servisten döndü',
+      warrantyNumber: 'GRN-PC-1',
+      gradeChangeReason: 'Servis onarımı sonrası kutu ve çizik kontrolü yapıldı',
+    });
+    expect(tx.qcInspection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          grade: 'B',
+          isReinspection: true,
+          previousGrade: 'D2',
+          gradeChangeReason: 'Servis onarımı sonrası kutu ve çizik kontrolü yapıldı',
+        }),
+      }),
+    );
+  });
+
+  it('Düzeltmede derece değişiyorsa gerekçe zorunludur', async () => {
+    const { prisma, tx, audit } = makePrismaMock();
+    (prisma as any).category = { findMany: jest.fn().mockResolvedValue([]) };
+    tx.unit.findUnique.mockResolvedValue({
+      id: 'unit-1',
+      erpSerial: '1000000001',
+      status: 'QC_DONE_AWAITING_RELEASE',
+      qcGrade: 'D2',
+      qcNotes: 'Eski yorum',
+      qcStartedAt: new Date('2026-11-18T10:00:00Z'),
+      variant: { product: { id: 'p1', name: 'Test PC' }, barcodes: [] },
+      inspections: [{ id: 'ins-1', startedAt: new Date('2026-11-18T10:00:00Z') }],
+      qcReleaseItems: [],
+    });
+    const svc = new QcService(prisma, audit as any);
+    await expect(
+      svc.correctQc(qcManager, ctx, 'unit-1', {
+        grade: 'B',
+        notes: 'Yeni yorum',
+        warrantyNumber: 'GRN-PC-9901',
+        correctionReason: '  ',
+      }),
+    ).rejects.toThrow('Düzeltme gerekçesini girmelisiniz');
+    expect(tx.qcInspection.create).not.toHaveBeenCalled();
+  });
+
   it('Depo yöneticisi çıkışı onaylar ve depo personeli rafa yerleştirir', async () => {
     const { prisma, tx, audit } = makePrismaMock();
     tx.qcRelease.findUnique.mockResolvedValue({
@@ -983,6 +1068,53 @@ describe('QcService (teslim → muayene → düzeltme → kısmi çıkış → r
       await expect(
         svc.createReturnToWarehouse(qcStaff, ctx, { toUserId: qcManager.id, unitIds: ['u-1'] }),
       ).rejects.toThrow('Gün sonu iade ürünleri yalnızca depo elemanlarına (depoculara) teslim edilebilir.');
+    });
+  });
+
+  describe('lookupUnitForHandover', () => {
+    function makeLookupService(units: any[], pendingItem: any = null) {
+      const prisma: any = {
+        unit: { findMany: jest.fn().mockResolvedValue(units) },
+        qcTransferItem: { findFirst: jest.fn().mockResolvedValue(pendingItem) },
+      };
+      return new QcService(prisma, { log: jest.fn() } as any);
+    }
+
+    const shelfUnit = {
+      id: 'u-shelf',
+      erpSerial: '100000123 ',
+      barcodeCode: 'BC-1',
+      originalBarcodeCode: null,
+      status: 'SELLABLE',
+      qcGrade: 'B',
+      variant: { product: { name: 'Test Laptop' } },
+      location: { code: 'A01' },
+    };
+
+    it('raftaki cihazı barkod veya seri no ile bulur', async () => {
+      const svc = makeLookupService([shelfUnit]);
+
+      const result = await svc.lookupUnitForHandover(' BC-1 ');
+
+      expect(result).toMatchObject({ id: 'u-shelf', erpSerial: '100000123', qcGrade: 'B', locationCode: 'A01' });
+    });
+
+    it('birden fazla eşleşmede belirsizlik hatası verir', async () => {
+      const svc = makeLookupService([shelfUnit, { ...shelfUnit, id: 'u-2' }]);
+
+      await expect(svc.lookupUnitForHandover('BC-1')).rejects.toThrow('birden fazla cihazla eşleşti');
+    });
+
+    it('KK sürecinde olan cihazı reddeder', async () => {
+      const svc = makeLookupService([{ ...shelfUnit, status: 'QC_IN_PROGRESS' }]);
+
+      await expect(svc.lookupUnitForHandover('BC-1')).rejects.toThrow('KK\'ye gönderilemez');
+    });
+
+    it('onay bekleyen teslim fişindeki cihazı reddeder', async () => {
+      const svc = makeLookupService([shelfUnit], { id: 'ti-1' });
+
+      await expect(svc.lookupUnitForHandover('BC-1')).rejects.toThrow('onay bekleyen bir KK teslim fişinde');
     });
   });
 });
