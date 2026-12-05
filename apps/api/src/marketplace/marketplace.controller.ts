@@ -143,6 +143,12 @@ export class MarketplaceController {
     return this.listings.reconcileStoreProducts(id, ctx);
   }
 
+  @RequirePermissions('marketplace.manage')
+  @Post('accounts/:id/import-unmatched')
+  importUnmatchedStoreProducts(@Param('id', ParseUUIDPipe) id: string, @AuditCtx() ctx: AuditContext) {
+    return this.listings.importUnmatchedStoreProducts(id, ctx);
+  }
+
   @RequirePermissions('marketplace.read')
   @Get('accounts/:id/catalog-search')
   lookupCatalogMatches(

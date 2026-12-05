@@ -191,6 +191,7 @@ export function MarketplaceCatalogView({
 }) {
   const qc = useQueryClient();
   const [view, setView] = useState<string>('general');
+  const [checkingStatuses, setCheckingStatuses] = useState(false);
   const [platformMenuOpen, setPlatformMenuOpen] = useState(false);
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
   const [bulkMenuOpen, setBulkMenuOpen] = useState(false);
@@ -719,6 +720,36 @@ export function MarketplaceCatalogView({
           </div>
 
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            {!isGeneral && canManage && (
+              <button
+                type="button"
+                style={outlineBtnStyle}
+                disabled={checkingStatuses}
+                title="Bu mağazadaki ürünlerin pazaryerindeki gerçek durumunu (satışta, onay bekliyor, reddedildi) ERP'ye okur"
+                onClick={async () => {
+                  setCheckingStatuses(true);
+                  try {
+                    const res = await api<{
+                      checkedCount?: number;
+                      updatedCount?: number;
+                      summary?: { active: number; pending: number; rejected: number; paused: number };
+                    }>(`/marketplace/accounts/${view}/sync-product-statuses`, { method: 'POST' });
+                    const sm = res.summary;
+                    onNotice(
+                      `✓ ${res.checkedCount ?? 0} ürün kontrol edildi, ${res.updatedCount ?? 0} kayıt güncellendi` +
+                        (sm ? ` (satışta ${sm.active}, onay bekleyen ${sm.pending}, reddedilen ${sm.rejected}, kapalı ${sm.paused}).` : '.'),
+                    );
+                    qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
+                  } catch (err) {
+                    onError(err instanceof Error ? err.message : 'Durum kontrolü başarısız');
+                  } finally {
+                    setCheckingStatuses(false);
+                  }
+                }}
+              >
+                {checkingStatuses ? 'Kontrol ediliyor…' : '🔍 Durumları Kontrol Et'}
+              </button>
+            )}
             <button type="button" style={outlineBtnStyle} onClick={() => catalogQ.refetch()}>
               ☁️ Yenile
             </button>

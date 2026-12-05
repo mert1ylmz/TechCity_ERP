@@ -265,6 +265,7 @@ describe('MarketplaceListingService', () => {
     expect(mapRemoteListingStatus('PENDING')).toBe('PENDING_APPROVAL');
     expect(mapRemoteListingStatus('Prepared')).toBe('PENDING_APPROVAL');
     expect(mapRemoteListingStatus('CatalogRejected')).toBe('REJECTED');
+    expect(mapRemoteListingStatus('not_matched')).toBe('DRAFT'); // idefix: kataloğa eşleşmemiş, satışta değil
     expect(mapRemoteListingStatus('whatever')).toBeUndefined();
     expect(mapRemoteListingStatus(undefined)).toBeUndefined();
   });
@@ -332,5 +333,116 @@ describe('MarketplaceListingService', () => {
       data: { customPayloadJson: { description: 'Eski açıklama', keep: 1 } },
     });
     expect(updateListingContent).toHaveBeenCalledWith('l1', {});
+  });
+
+  describe('importUnmatchedStoreProducts', () => {
+    const buildImportService = () => {
+      const tx = {
+        product: { create: jest.fn().mockResolvedValue({ id: 'prod-new' }) },
+        variant: { create: jest.fn().mockResolvedValue({ id: 'var-new' }) },
+        productBarcode: { create: jest.fn().mockResolvedValue({}) },
+      };
+      const db = {
+        marketplaceAccount: {
+          findUnique: jest.fn().mockResolvedValue({ id: 'acc-1', channel: MarketplaceChannel.IDEFIX }),
+        },
+        brand: {
+          findMany: jest.fn().mockResolvedValue([{ id: 'brand-apple', name: 'Apple' }]),
+          findUnique: jest.fn().mockResolvedValue(null),
+          create: jest.fn().mockResolvedValue({ id: 'brand-fallback' }),
+        },
+        category: {
+          findFirst: jest.fn().mockResolvedValue(null),
+          create: jest.fn().mockResolvedValue({ id: 'cat-fallback' }),
+        },
+        marketplaceBrandMapping: { findMany: jest.fn().mockResolvedValue([]) },
+        marketplaceCategoryMapping: {
+          findMany: jest.fn().mockResolvedValue([{ externalCategoryId: '777', categoryId: 'cat-watch' }]),
+        },
+        variant: { findFirst: jest.fn() },
+        $transaction: jest.fn(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx)),
+      };
+      const adapter = {
+        fetchStoreProducts: jest.fn().mockResolvedValue({
+          totalCount: 4,
+          products: [
+            {
+              stockCode: 'SC-1',
+              barcode: '195949642425V',
+              title: 'Apple Watch SE 2 40mm',
+              salePrice: 200000,
+              listPrice: 200000,
+              raw: { brandId: 1000108, categoryId: 777, vatRate: 20, description: '<p>Açıklama</p>', images: ['https://img/1.jpg', 'https://img/2.jpg'] },
+            },
+            { stockCode: 'SC-2', barcode: '111', title: 'Zaten Var', raw: {} },
+            { title: 'Kodsuz ürün', raw: {} },
+            { stockCode: 'SC-4', barcode: '444', title: 'Markasız Cihaz', raw: { categoryId: 999 } },
+          ],
+        }),
+      };
+      const reg = { getAdapter: jest.fn().mockReturnValue(adapter) };
+      const svc = new MarketplaceListingService(
+        db as unknown as PrismaService,
+        reg as unknown as AdapterRegistryService,
+        stockSvc as unknown as MarketplaceStockService,
+        pricingSvc as unknown as MarketplacePricingService,
+        { log: jest.fn() } as unknown as AuditService,
+      );
+      const reconcile = jest.spyOn(svc, 'reconcileStoreProducts').mockResolvedValue({
+        fetched: 4,
+        matched: 2,
+        unmatchedCount: 0,
+        unmatched: [],
+      });
+      db.variant.findFirst.mockImplementation(async (args: { where: { OR: Array<{ sku?: { in: string[] } }> } }) =>
+        args.where.OR[0].sku?.in.includes('SC-2') ? { id: 'existing' } : null,
+      );
+      return { svc, db, tx, reconcile };
+    };
+
+    it('creates draft cards for unmatched products, skips matched/codeless ones and then reconciles', async () => {
+      const { svc, db, tx, reconcile } = buildImportService();
+      const res = await svc.importUnmatchedStoreProducts('acc-1', {});
+
+      expect(res).toEqual(
+        expect.objectContaining({ fetched: 4, imported: 2, alreadyMatched: 1, linked: 2 }),
+      );
+      expect(res.skipped).toEqual([{ title: 'Kodsuz ürün', reason: 'Barkod ve stok kodu yok' }]);
+      expect(reconcile).toHaveBeenCalledWith('acc-1', {});
+
+      const first = tx.product.create.mock.calls[0][0].data;
+      expect(first).toEqual(
+        expect.objectContaining({
+          name: 'Apple Watch SE 2 40mm',
+          brandId: 'brand-apple', // başlıktan bulunan ERP markası
+          categoryId: 'cat-watch', // kategori eşlemesi
+          status: 'DRAFT',
+          needsEnrichment: true,
+          imageUrl: 'https://img/1.jpg',
+          images: ['https://img/2.jpg'],
+          description: 'Açıklama',
+        }),
+      );
+      const second = tx.product.create.mock.calls[1][0].data;
+      expect(second.brandId).toBe('brand-fallback'); // eşleşme yoksa "Pazaryerinden Aktarılan"
+      expect(second.categoryId).toBe('cat-fallback');
+      expect(db.brand.create).toHaveBeenCalledTimes(1);
+      expect(db.category.create).toHaveBeenCalledTimes(1);
+
+      expect(tx.variant.create.mock.calls[0][0].data).toEqual(
+        expect.objectContaining({ sku: 'SC-1', status: 'DRAFT', salePrice: 200000 }),
+      );
+      expect(tx.productBarcode.create.mock.calls[0][0].data).toEqual(
+        expect.objectContaining({ code: '195949642425V', verified: false }),
+      );
+    });
+
+    it('does not reconcile when nothing was imported', async () => {
+      const { svc, db, reconcile } = buildImportService();
+      db.variant.findFirst.mockResolvedValue({ id: 'existing' });
+      const res = await svc.importUnmatchedStoreProducts('acc-1', {});
+      expect(res.imported).toBe(0);
+      expect(reconcile).not.toHaveBeenCalled();
+    });
   });
 });

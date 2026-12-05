@@ -16,6 +16,15 @@ import { MarketplaceEventsService } from '../events/marketplace-events.service';
 import { MarketplacePricingService, PriceRuleConfig } from '../sync/marketplace-pricing.service';
 import { MarketplaceStockService } from '../sync/marketplace-stock.service';
 import { pickChannelCode, pickListingBarcode, resolveMarketplaceSku } from '../core/marketplace-sku';
+import { BarcodeType } from '@prisma/client';
+import { detectBarcodeType, normalizeBarcode } from '@techcity/shared';
+import {
+  extractHttpsImages,
+  findBrandInTitle,
+  htmlToPlainText,
+  IMPORT_FALLBACK_BRAND_NAME,
+  IMPORT_FALLBACK_CATEGORY_NAME,
+} from './store-product-import';
 import { MarketplacePublishService } from './marketplace-publish.service';
 
 export type GradeQty = { grade: string; qty: number };
@@ -43,7 +52,7 @@ export function mapRemoteListingStatus(status?: string | null): MarketplaceListi
   const s = (status ?? '').trim().toUpperCase();
   if (!s) return undefined;
   // Katalogda eşleşmiş ama satış teklifi (envanter kaydı) olmayan ürün satışta değildir.
-  if (s === 'NOT_LISTED') return MarketplaceListingStatus.DRAFT;
+  if (s === 'NOT_LISTED' || /NOT[_ ]?MATCHED|UNMATCHED/.test(s)) return MarketplaceListingStatus.DRAFT;
   if (/REJECT|BANNED|BLACKLIST|PROHIBIT|REDDED/.test(s)) return MarketplaceListingStatus.REJECTED;
   if (/PENDING|WAIT|PREPAR|PROCESS|REVIEW|CREATED|BEKLE/.test(s)) return MarketplaceListingStatus.PENDING_APPROVAL;
   if (/ON_SALE|ONSALE|APPROVED|ACTIVE|MATCHED|SATI/.test(s)) return MarketplaceListingStatus.ACTIVE;
@@ -230,6 +239,173 @@ export class MarketplaceListingService {
    * İlk geçiş eşleştirmesi: Pazaryerindeki mevcut ürünleri barkod / stockCode üzerinden ERP varyant veya
    * TCH-ALT grubuna bağlar.
    */
+  /** Mağaza ürünlerinin tamamı sayfa sayfa alınır (en fazla 20 sayfa); aynı sayfa tekrar dönerse durulur. */
+  private async fetchAllRemoteProducts(
+    accountId: string,
+    adapter: ReturnType<AdapterRegistryService['getAdapter']>,
+  ) {
+    type RemoteProducts = Awaited<ReturnType<NonNullable<typeof adapter.fetchStoreProducts>>>['products'];
+    const remoteProducts: RemoteProducts = [];
+    let previousKey = '';
+    for (let page = 0; page < 20; page += 1) {
+      const res = await adapter.fetchStoreProducts!(accountId, { page, size: 100 });
+      if (res.products.length === 0) break;
+      const first = res.products[0];
+      const key = `${first.externalProductId ?? ''}|${first.barcode ?? ''}|${first.stockCode ?? ''}`;
+      if (page > 0 && key === previousKey) break;
+      previousKey = key;
+      remoteProducts.push(...res.products);
+      if (res.totalCount != null && remoteProducts.length >= res.totalCount) break;
+    }
+    return remoteProducts;
+  }
+
+  /**
+   * ERP kataloğunda karşılığı olmayan pazaryeri ürünlerini taslak ürün kartı olarak ERP'ye aktarır, ardından eşleştirir.
+   * Marka: pazaryeri marka eşlemesi → başlıktaki ERP markası → "Pazaryerinden Aktarılan"; kategori: kategori eşlemesi →
+   * "Pazaryerinden Aktarılan". Kartlar DRAFT ve zenginleştirme bekliyor işaretlidir; stok ve seri bilgisi oluşturulmaz.
+   */
+  async importUnmatchedStoreProducts(accountId: string, auditCtx: AuditContext) {
+    const account = await this.prisma.marketplaceAccount.findUnique({ where: { id: accountId } });
+    if (!account) throw new NotFoundException(`Pazaryeri hesabı bulunamadı: ${accountId}`);
+    const adapter = this.registry.getAdapter(account.channel);
+    if (!adapter.fetchStoreProducts) {
+      throw new BadRequestException(`${account.channel} adapter'ı mağaza ürün sorgulamayı desteklemiyor.`);
+    }
+
+    const remoteProducts = await this.fetchAllRemoteProducts(account.id, adapter);
+    const brands = await this.prisma.brand.findMany({ select: { id: true, name: true } });
+    const brandMappings = await this.prisma.marketplaceBrandMapping.findMany({ where: { channel: account.channel } });
+    const categoryMappings = await this.prisma.marketplaceCategoryMapping.findMany({ where: { channel: account.channel } });
+
+    let fallbackBrandId: string | undefined;
+    let fallbackCategoryId: string | undefined;
+    const getFallbackBrand = async () => {
+      if (fallbackBrandId) return fallbackBrandId;
+      const existing = await this.prisma.brand.findUnique({ where: { name: IMPORT_FALLBACK_BRAND_NAME } });
+      fallbackBrandId =
+        existing?.id ??
+        (await this.prisma.brand.create({ data: { name: IMPORT_FALLBACK_BRAND_NAME, isActive: true } })).id;
+      return fallbackBrandId;
+    };
+    const getFallbackCategory = async () => {
+      if (fallbackCategoryId) return fallbackCategoryId;
+      const existing = await this.prisma.category.findFirst({
+        where: { parentId: null, name: IMPORT_FALLBACK_CATEGORY_NAME },
+      });
+      fallbackCategoryId =
+        existing?.id ?? (await this.prisma.category.create({ data: { name: IMPORT_FALLBACK_CATEGORY_NAME } })).id;
+      return fallbackCategoryId;
+    };
+
+    const imported: Array<{ title: string; sku: string; barcode: string | null }> = [];
+    const skipped: Array<{ title: string; reason: string }> = [];
+    let alreadyMatched = 0;
+
+    for (const item of remoteProducts) {
+      const codes = [item.barcode, item.stockCode].filter((v): v is string => Boolean(v?.trim())).map((v) => v.trim());
+      if (codes.length === 0) {
+        skipped.push({ title: item.title, reason: 'Barkod ve stok kodu yok' });
+        continue;
+      }
+      const matched = await this.prisma.variant.findFirst({
+        where: {
+          OR: [
+            { sku: { in: codes } },
+            { sku2: { in: codes } },
+            { barcodes: { some: { code: { in: codes } } } },
+          ],
+        },
+        select: { id: true },
+      });
+      if (matched) {
+        alreadyMatched += 1;
+        continue;
+      }
+
+      const raw = (item.raw ?? {}) as Record<string, unknown>;
+      const externalBrandId = raw.brandId != null ? String(raw.brandId) : undefined;
+      const externalCategoryId = raw.categoryId != null ? String(raw.categoryId) : undefined;
+      const brandId =
+        (externalBrandId ? brandMappings.find((m) => m.externalBrandId === externalBrandId)?.brandId : undefined) ??
+        findBrandInTitle(item.title, brands) ??
+        (await getFallbackBrand());
+      const categoryId =
+        (externalCategoryId
+          ? categoryMappings.find((m) => m.externalCategoryId === externalCategoryId)?.categoryId
+          : undefined) ?? (await getFallbackCategory());
+
+      const sku = (item.stockCode?.trim() || item.barcode?.trim() || '').slice(0, 100);
+      const barcode = item.barcode?.trim() ? normalizeBarcode(item.barcode) : null;
+      const images = extractHttpsImages(raw.images);
+      const description = htmlToPlainText(typeof raw.description === 'string' ? raw.description : '');
+      const vatRate = [0, 1, 10, 20].includes(Number(raw.vatRate)) ? Number(raw.vatRate) : 20;
+
+      try {
+        await this.prisma.$transaction(async (tx) => {
+          const product = await tx.product.create({
+            data: {
+              name: item.title,
+              description: description || null,
+              imageUrl: images[0] ?? null,
+              images: images.slice(1),
+              brandId,
+              categoryId,
+              status: 'DRAFT',
+              serialPolicy: 'REQUIRED',
+              needsEnrichment: true,
+              tags: ['pazaryerinden-aktarildi', account.channel.toLowerCase()],
+            },
+          });
+          const variant = await tx.variant.create({
+            data: {
+              productId: product.id,
+              sku,
+              name: item.title,
+              status: 'DRAFT',
+              vatRate,
+              salePrice: item.salePrice && item.salePrice > 0 ? item.salePrice : undefined,
+              listPrice: item.listPrice && item.listPrice > 0 ? item.listPrice : undefined,
+            },
+          });
+          if (barcode) {
+            await tx.productBarcode.create({
+              data: {
+                variantId: variant.id,
+                code: barcode,
+                codeType: detectBarcodeType(barcode) as BarcodeType,
+                verified: false,
+                note: `${account.channel} mağazasından aktarıldı`,
+              },
+            });
+          }
+        });
+        imported.push({ title: item.title, sku, barcode });
+      } catch (err) {
+        skipped.push({ title: item.title, reason: err instanceof Error ? err.message : 'Kayıt oluşturulamadı' });
+      }
+    }
+
+    await this.audit.log(auditCtx, 'MARKETPLACE_IMPORT_UNMATCHED', 'MarketplaceAccount', account.id, undefined, {
+      fetched: remoteProducts.length,
+      imported: imported.length,
+      alreadyMatched,
+      skipped: skipped.length,
+    });
+
+    // Yeni kartlar artık eşleşir: listelemeler oluşturulur ve pazaryeri durumları yansıtılır.
+    const reconcile = imported.length > 0 ? await this.reconcileStoreProducts(accountId, auditCtx) : null;
+
+    return {
+      fetched: remoteProducts.length,
+      imported: imported.length,
+      alreadyMatched,
+      skipped,
+      importedItems: imported.slice(0, 50),
+      linked: reconcile?.matched ?? 0,
+    };
+  }
+
   async reconcileStoreProducts(accountId: string, auditCtx: AuditContext) {
     const account = await this.prisma.marketplaceAccount.findUnique({ where: { id: accountId } });
     if (!account) {
@@ -241,20 +417,7 @@ export class MarketplaceListingService {
       throw new BadRequestException(`${account.channel} adapter'ı mağaza ürün sorgulamayı desteklemiyor.`);
     }
 
-    // Mağaza ürünlerinin tamamı sayfa sayfa alınır (en fazla 20 sayfa); aynı sayfa tekrar dönerse durulur.
-    const remoteProducts: Awaited<ReturnType<NonNullable<typeof adapter.fetchStoreProducts>>>['products'] = [];
-    let previousKey = '';
-    for (let page = 0; page < 20; page += 1) {
-      const res = await adapter.fetchStoreProducts(account.id, { page, size: 100 });
-      if (res.products.length === 0) break;
-      const first = res.products[0];
-      const key = `${first.externalProductId ?? ''}|${first.barcode ?? ''}|${first.stockCode ?? ''}`;
-      if (page > 0 && key === previousKey) break;
-      previousKey = key;
-      remoteProducts.push(...res.products);
-      if (res.totalCount != null && remoteProducts.length >= res.totalCount) break;
-    }
-    const remote = { products: remoteProducts };
+    const remote = { products: await this.fetchAllRemoteProducts(account.id, adapter) };
     let matched = 0;
     const unmatched: Array<{ stockCode?: string; barcode?: string; title: string }> = [];
 

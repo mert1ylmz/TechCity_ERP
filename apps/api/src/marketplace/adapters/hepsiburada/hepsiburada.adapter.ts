@@ -5,6 +5,7 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { CredentialCryptoService } from '../../core/credential-crypto.service';
 import {
   BatchSubmissionResult,
+  ContentUpdatePayload,
   CancelLinesPayload,
   ExternalAttributeDef,
   ExternalCategoryNode,
@@ -349,7 +350,7 @@ export class HepsiburadaAdapter
     const inventory = await this.loadInventory(accountId);
     const catalog = await this.loadCatalog(accountId);
     return items.map((item) => {
-      const r = this.resolveStatus([item.externalSku, item.barcode], inventory, catalog);
+      const r = this.resolveStatus([item.externalProductId, item.externalSku, item.barcode], inventory, catalog);
       const status = r.status === 'ON_SALE' ? 'APPROVED' : r.status;
       return { barcode: item.barcode, status, ...(r.reason ? { reason: r.reason } : {}) };
     });
@@ -943,12 +944,85 @@ export class HepsiburadaAdapter
     return creds;
   }
 
+  private buildMultipart(file: { field: string; filename: string }, content: unknown): FormData {
+    const form = new FormData();
+    form.append(file.field, new Blob([JSON.stringify(content)], { type: 'application/json' }), file.filename);
+    return form;
+  }
+
+  /**
+   * Ürün güncelleme servisi (`POST /ticket-api/api/integrator/import`): JSON dosyası multipart olarak yüklenir.
+   * Hepsiburada tarafından zenginleştirilmiş içerik ezilmesin diye yalnızca başlık, açıklama ve görseller gönderilir;
+   * hbSku zorunludur ve güncellenemez. İşlem asenkrondur (trackingId).
+   */
+  async updateProductsBatch(
+    accountId: string,
+    products: ContentUpdatePayload[],
+    idempotencyKey: string,
+  ): Promise<BatchSubmissionResult> {
+    if (products.length === 0) {
+      throw new BadRequestException('İçerik güncelleme listesi boş olamaz.');
+    }
+    const creds = await this.loadCredentials(accountId);
+    const items = products.map((p) => {
+      const hbSku = p.externalProductId?.trim();
+      if (!hbSku || !HB_SKU_PATTERN.test(hbSku)) {
+        throw new BadRequestException(
+          `Hepsiburada içerik güncellemesi için Hepsiburada SKU (HBCV…) gerekli (ürün: ${p.barcode || p.externalSku}). Ürün kartına HB SKU ekleyin veya "Ürünleri Çek & Eşleştir" çalıştırın.`,
+        );
+      }
+      const images = p.images.slice(0, 10);
+      return {
+        hbSku,
+        productName: p.title.trim(),
+        ...(p.description?.trim() ? { productDescription: p.description.trim() } : {}),
+        ...Object.fromEntries(images.map((url, i) => [`image${i + 1}`, url])),
+      };
+    });
+
+    const { job } = await this.outbox.enqueue({
+      accountId,
+      jobType: 'HB_PRODUCT_UPDATE',
+      priority: 10,
+      idempotencyKey,
+      payloadSummary: { count: items.length, skus: items.slice(0, 10).map((i) => i.hbSku) },
+    });
+
+    const mpopBase = (creds.baseUrl || this.defaultMpopBase).replace(/\/$/, '');
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'POST',
+      `${mpopBase}/ticket-api/api/integrator/import?version=1`,
+      { merchantId: creds.merchantId, items },
+      job.id,
+      { field: 'file', filename: 'integrator-ticket-upload.json' },
+    );
+
+    const nested =
+      res.data?.data && typeof res.data.data === 'object' ? (res.data.data as Record<string, unknown>) : undefined;
+    const trackingId = String(nested?.trackingId ?? res.data?.trackingId ?? '');
+    const topFail = res.data && typeof res.data === 'object' && res.data.success === false;
+    if (!res.ok || topFail || !trackingId) {
+      const message =
+        (typeof res.data?.message === 'string' && res.data.message) || res.errorMessage || 'Hepsiburada ürün güncelleme isteği başarısız oldu.';
+      const nonRetryable = res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429;
+      await this.outbox.recordFailure(job.id, message, { nonRetryable: nonRetryable || Boolean(topFail) });
+      return { syncJobId: job.id, externalBatchId: '', submittedCount: items.length, status: 'FAILED', errorMessage: message };
+    }
+
+    // Güncelleme sonucu ayrı bir "talep durumu" servisinde izlenir; yoklama döngüsüne girmesin diye iş tamamlandı sayılır.
+    await this.outbox.markCompleted(job.id, { trackingId });
+    return { syncJobId: job.id, externalBatchId: trackingId, submittedCount: items.length, status: 'SUBMITTED' };
+  }
+
   private async requestJson<T>(
     accountId: string,
     method: 'GET' | 'POST' | 'PUT',
     url: string,
     body?: unknown,
     syncJobId?: string,
+    /** Verilirse istek multipart/form-data olarak, içerik JSON dosyası halinde gönderilir (ör. ürün güncelleme). */
+    multipartFile?: { field: string; filename: string },
   ): Promise<{ ok: boolean; status?: number; data?: T; errorMessage?: string }> {
     const creds = await this.loadCredentials(accountId);
     const correlationId = crypto.randomUUID();
@@ -957,7 +1031,7 @@ export class HepsiburadaAdapter
       Authorization: `Basic ${token}`,
       'User-Agent': (creds.userAgent || `${creds.merchantId} - TechCity_ERP`).trim(),
       Accept: 'application/json',
-      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(body !== undefined && !multipartFile ? { 'Content-Type': 'application/json' } : {}),
     };
 
     const startedAt = Date.now();
@@ -969,7 +1043,7 @@ export class HepsiburadaAdapter
       const response = await fetch(url, {
         method,
         headers,
-        body: body !== undefined ? JSON.stringify(body) : undefined,
+        body: multipartFile && body !== undefined ? this.buildMultipart(multipartFile, body) : body !== undefined ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(15_000),
       });
       httpStatus = response.status;

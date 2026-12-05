@@ -807,7 +807,12 @@ export class MarketplacePublishService {
       listing.accountId,
       [
         {
-          externalProductId: listing.externalProductId ?? '',
+          // Barkodla aynı olan kimlik pazaryeri kodu değildir; kartta bu pazaryeri için kod varsa (ör. HB SKU) o kullanılır.
+          externalProductId:
+            (listing.externalProductId && listing.externalProductId !== barcode ? listing.externalProductId : '') ||
+            pickChannelCode(listing.account.channel, refVariant.barcodes) ||
+            listing.externalProductId ||
+            '',
           externalSku: listing.externalSku || barcode,
           barcode,
           title,
@@ -1079,11 +1084,15 @@ export class MarketplacePublishService {
       });
 
       // Tüm listelemeler sorgulanır; platform limitleri adapter içinde (ör. Trendyol 10 sn'de 45 istek) uygulanır.
-      const queries = new Map<string, { barcode: string; externalSku?: string }>();
+      const queries = new Map<string, { barcode: string; externalSku?: string; externalProductId?: string }>();
       for (const l of listings) {
         const barcode = l.externalBarcode?.trim();
         if (barcode && !queries.has(barcode)) {
-          queries.set(barcode, { barcode, externalSku: l.externalSku?.trim() || undefined });
+          queries.set(barcode, {
+            barcode,
+            externalSku: l.externalSku?.trim() || undefined,
+            externalProductId: l.externalProductId?.trim() || undefined,
+          });
         }
       }
 
@@ -1129,7 +1138,8 @@ export class MarketplacePublishService {
             // Katalogda var ama envanterde satış teklifi yok: "satışta/bağlı" kalmamalı.
             if (
               l.listingStatus === MarketplaceListingStatus.ACTIVE ||
-              l.listingStatus === MarketplaceListingStatus.PENDING_APPROVAL
+              l.listingStatus === MarketplaceListingStatus.PENDING_APPROVAL ||
+              l.listingStatus === MarketplaceListingStatus.REJECTED // eski toplu işlem hatasından kalmış red
             ) {
               await this.prisma.marketplaceListing.update({
                 where: { id: l.id },

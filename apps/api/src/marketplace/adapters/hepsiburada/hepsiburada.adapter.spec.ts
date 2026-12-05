@@ -10,7 +10,7 @@ describe('HepsiburadaAdapter', () => {
   let cryptoSvc: CredentialCryptoService;
   let prisma: { marketplaceAccount: { findUnique: jest.Mock } };
   let logSvc: { record: jest.Mock };
-  let outbox: { enqueue: jest.Mock; markSubmitted: jest.Mock; recordFailure: jest.Mock };
+  let outbox: { enqueue: jest.Mock; markSubmitted: jest.Mock; markCompleted: jest.Mock; recordFailure: jest.Mock };
   let adapter: HepsiburadaAdapter;
   const fetchSpy = jest.spyOn(global, 'fetch');
 
@@ -38,6 +38,7 @@ describe('HepsiburadaAdapter', () => {
     outbox = {
       enqueue: jest.fn().mockResolvedValue({ job: { id: 'job-hb-1' }, deduplicated: false }),
       markSubmitted: jest.fn().mockResolvedValue(undefined),
+      markCompleted: jest.fn().mockResolvedValue(undefined),
       recordFailure: jest.fn().mockResolvedValue(undefined),
     };
     adapter = new HepsiburadaAdapter(
@@ -325,5 +326,89 @@ describe('HepsiburadaAdapter', () => {
     const priceBody = JSON.parse(String((fetchSpy.mock.calls[1] as [string, RequestInit])[1].body));
     expect(priceBody[0]).toEqual(expect.objectContaining({ hepsiburadaSku: 'HBCV000065MNN5', price: 25999 }));
     expect(priceBody[0].merchantSku).toBeUndefined();
+  });
+
+  it('finds the inventory listing through the Hepsiburada SKU even when barcode and merchant SKU differ', async () => {
+    fetchSpy.mockImplementation(async (url) => {
+      const body = String(url).includes('/listings/merchantid/')
+        ? {
+            totalCount: 1,
+            listings: [{ hepsiburadaSku: 'HBCV000065MNN5', merchantSku: 'HBCV000065MNN5', availableStock: 1, price: 25999, isSalable: true }],
+          }
+        : { totalPages: 1, data: [{ barcode: '8054945010305', merchantSku: 'B0CKBZHG18', hbSku: 'HBCV000065MNN5', status: 'MATCHED', rejectReasons: [] }] };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body) } as Response;
+    });
+    const res = await adapter.getProductStatus('acc-hb', [
+      { barcode: '8054945010305', externalSku: 'B0CKBZHG18', externalProductId: 'HBCV000065MNN5' },
+    ]);
+    expect(res[0]).toEqual({ barcode: '8054945010305', status: 'APPROVED' });
+  });
+
+  it('uploads product updates as a multipart JSON file with hbSku, name, description and numbered images', async () => {
+    fetchSpy.mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ success: true, code: 0, data: { trackingId: 'trk-update-1' } }),
+    } as Response);
+    const images = Array.from({ length: 12 }, (_, i) => `https://img.example/${i}.jpg`);
+    const res = await adapter.updateProductsBatch(
+      'acc-hb',
+      [
+        {
+          externalProductId: 'HBCV000065MNN5',
+          externalSku: 'HBCV000065MNN5',
+          barcode: '8054945010305',
+          title: ' Yeni Başlık ',
+          description: 'Yeni açıklama',
+          images,
+        },
+      ],
+      'k-upd',
+    );
+    expect(res).toEqual(expect.objectContaining({ status: 'SUBMITTED', externalBatchId: 'trk-update-1' }));
+    expect(outbox.markSubmitted).not.toHaveBeenCalled();
+    expect(outbox.markCompleted).toHaveBeenCalledWith('job-hb-1', { trackingId: 'trk-update-1' });
+
+    const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(url).toContain('/ticket-api/api/integrator/import?version=1');
+    expect((init.headers as Record<string, string>)['Content-Type']).toBeUndefined();
+    const form = init.body as FormData;
+    const file = form.get('file') as Blob;
+    const payload = JSON.parse(await file.text());
+    expect(payload.merchantId).toBe('hb-merch-1');
+    expect(payload.items).toHaveLength(1);
+    expect(payload.items[0]).toEqual(
+      expect.objectContaining({
+        hbSku: 'HBCV000065MNN5',
+        productName: 'Yeni Başlık',
+        productDescription: 'Yeni açıklama',
+        image1: 'https://img.example/0.jpg',
+        image10: 'https://img.example/9.jpg',
+      }),
+    );
+    expect(payload.items[0].image11).toBeUndefined();
+  });
+
+  it('refuses product updates without a Hepsiburada SKU and reports API failures', async () => {
+    await expect(
+      adapter.updateProductsBatch(
+        'acc-hb',
+        [{ externalProductId: '8054945010282', externalSku: 'S', barcode: 'B', title: 'T', images: [] }],
+        'k',
+      ),
+    ).rejects.toThrow(/Hepsiburada SKU/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    fetchSpy.mockResolvedValue({
+      ok: false,
+      status: 400,
+      text: async () => JSON.stringify({ success: false, code: 4001, message: 'Hb Sku Bulunamadı' }),
+    } as Response);
+    const failed = await adapter.updateProductsBatch(
+      'acc-hb',
+      [{ externalProductId: 'HBCV000065MNN5', externalSku: 'S', barcode: 'B', title: 'T', images: [] }],
+      'k2',
+    );
+    expect(failed).toEqual(expect.objectContaining({ status: 'FAILED', errorMessage: 'Hb Sku Bulunamadı' }));
   });
 });

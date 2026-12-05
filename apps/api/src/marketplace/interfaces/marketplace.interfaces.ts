@@ -105,6 +105,8 @@ export interface CancelLinesPayload {
 export interface ProductStatusQuery {
   barcode: string;
   externalSku?: string;
+  /** Pazaryerinin kendi ürün kodu (ör. Hepsiburada SKU); barkod pazaryerindekiyle farklı olduğunda eşleştirmeyi sağlar. */
+  externalProductId?: string;
 }
 
 export interface ExternalCategoryNode {

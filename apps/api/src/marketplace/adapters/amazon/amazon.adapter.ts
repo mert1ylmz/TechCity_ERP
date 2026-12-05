@@ -4,16 +4,25 @@ import * as crypto from 'crypto';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { CredentialCryptoService } from '../../core/credential-crypto.service';
 import {
+  BatchSubmissionResult,
   ExternalAttributeDef,
   ExternalCatalogMatch,
   ExternalCategoryNode,
+  ExternalProductStatus,
+  IInventoryPriceAdapter,
   ICatalogAdapter,
   IMarketplaceCoreAdapter,
   IOrderAdapter,
   MarketplaceCapabilities,
+  NormalizedOfferPayload,
   NormalizedOrder,
+  ProductStatusQuery,
 } from '../../interfaces/marketplace.interfaces';
 import { MarketplaceLogService } from '../../logging/marketplace-log.service';
+import { MarketplaceOutboxService } from '../../queues/marketplace-outbox.service';
+
+const AMAZON_ASIN_PATTERN = /^B0[A-Z0-9]{8}$/i;
+const AMAZON_CALL_GAP_MS = 220; // putListingsItem / patchListingsItem: saniyede 5 istek
 
 export interface AmazonCredentials {
   clientId: string;
@@ -21,11 +30,15 @@ export interface AmazonCredentials {
   refreshToken: string;
   marketplaceId?: string;
   endpoint?: string;
+  /** Satıcı kimliği (Seller Central → Hesap Bilgileri → "Satıcı Jetonu"/Merchant Token); Listings API yolunda zorunludur. */
+  sellerId?: string;
+  /** Teklif durumu (condition_type); varsayılan new_new. Örn. used_like_new, refurbished_refurbished. */
+  condition?: string;
 }
 
 @Injectable()
 export class AmazonAdapter
-  implements IMarketplaceCoreAdapter, IOrderAdapter, ICatalogAdapter
+  implements IMarketplaceCoreAdapter, IOrderAdapter, ICatalogAdapter, Partial<IInventoryPriceAdapter>
 {
   readonly channel = MarketplaceChannel.AMAZON;
   private readonly lwaUrl = 'https://api.amazon.com/auth/o2/token';
@@ -37,6 +50,7 @@ export class AmazonAdapter
     private readonly prisma: PrismaService,
     private readonly cryptoSvc: CredentialCryptoService,
     private readonly logSvc: MarketplaceLogService,
+    private readonly outbox: MarketplaceOutboxService,
   ) {}
 
   getCapabilities(): MarketplaceCapabilities {
@@ -203,6 +217,232 @@ export class AmazonAdapter
     return [];
   }
 
+  /** Listings Items API çağrısı: LWA tokenı, satıcı kimliği ve pazaryeri parametresiyle. */
+  private async listingsCall<T>(
+    accountId: string,
+    method: 'GET' | 'PUT' | 'PATCH',
+    sku: string,
+    extraQuery: Record<string, string>,
+    body?: unknown,
+  ): Promise<{ ok: boolean; status?: number; data?: T; errorMessage?: string }> {
+    const creds = await this.loadCredentials(accountId);
+    if (!creds.sellerId?.trim()) {
+      throw new BadRequestException(
+        'Amazon hesabında satıcı kimliği (sellerId / Merchant Token) tanımlı değil; mağaza ayarlarından ekleyin.',
+      );
+    }
+    const tokenRes = await this.getLwaAccessToken(accountId, creds);
+    if (!tokenRes.ok || !tokenRes.token) {
+      return { ok: false, errorMessage: tokenRes.errorMessage || 'Amazon LWA erişim tokenı alınamadı.' };
+    }
+    const endpoint = (creds.endpoint || this.defaultEndpoint).replace(/\/+$/, '');
+    const marketplaceId = creds.marketplaceId || this.defaultMarketplaceId;
+    const query = new URLSearchParams({ marketplaceIds: marketplaceId, issueLocale: 'tr_TR', ...extraQuery });
+    return this.spRequestJson<T>(
+      accountId,
+      creds,
+      tokenRes.token,
+      method,
+      `${endpoint}/listings/2021-08-01/items/${encodeURIComponent(creds.sellerId.trim())}/${encodeURIComponent(sku)}?${query.toString()}`,
+      body,
+    );
+  }
+
+  private issueMessages(data: unknown, onlyErrors = true): string[] {
+    const issues = (data as { issues?: Array<Record<string, unknown>> } | undefined)?.issues;
+    if (!Array.isArray(issues)) return [];
+    return issues
+      .filter((i) => !onlyErrors || String(i.severity ?? '').toUpperCase() === 'ERROR')
+      .map((i) => `${i.code ?? ''}${i.message ? `: ${i.message}` : ''}`.trim())
+      .filter(Boolean);
+  }
+
+  /**
+   * Mevcut ASIN'e teklif bağlama (putListingsItem, requirements=LISTING_OFFER_ONLY): ASIN (merchant_suggested_asin),
+   * durum (condition_type), fiyat ve stok gönderilir. Yanıt ACCEPTED ise teklif kuyruğa alınmıştır; yayında olduğu
+   * `getProductStatus` ile doğrulanır.
+   */
+  async attachOfferToCatalog(
+    accountId: string,
+    offer: NormalizedOfferPayload,
+    idempotencyKey: string,
+  ): Promise<BatchSubmissionResult> {
+    const asin = offer.externalProductId?.trim().toUpperCase();
+    if (!asin || !AMAZON_ASIN_PATTERN.test(asin)) {
+      throw new BadRequestException(
+        `Amazon teklifi için geçerli bir ASIN gerekli (ürün: ${offer.barcode || offer.externalSku}). Ürün kartına ASIN ekleyin veya "Entegrasyon Kodu" alanına yazın.`,
+      );
+    }
+    const creds = await this.loadCredentials(accountId);
+    const marketplaceId = creds.marketplaceId || this.defaultMarketplaceId;
+    const { job } = await this.outbox.enqueue({
+      accountId,
+      jobType: 'AMAZON_OFFER_ATTACH',
+      priority: 5,
+      idempotencyKey,
+      payloadSummary: { barcode: offer.barcode, sku: offer.externalSku, asin },
+    });
+
+    const res = await this.listingsCall<Record<string, unknown>>(
+      accountId,
+      'PUT',
+      offer.externalSku,
+      {},
+      {
+        productType: 'PRODUCT',
+        requirements: 'LISTING_OFFER_ONLY',
+        attributes: {
+          condition_type: [{ value: creds.condition || 'new_new', marketplace_id: marketplaceId }],
+          merchant_suggested_asin: [{ value: asin, marketplace_id: marketplaceId }],
+          purchasable_offer: [
+            {
+              currency: 'TRY',
+              marketplace_id: marketplaceId,
+              our_price: [{ schedule: [{ value_with_tax: Number(offer.salePrice.toFixed(2)) }] }],
+            },
+          ],
+          fulfillment_availability: [
+            { fulfillment_channel_code: 'DEFAULT', quantity: Math.max(0, Math.floor(offer.quantity)) },
+          ],
+        },
+      },
+    );
+
+    const accepted = res.ok && String(res.data?.status ?? '').toUpperCase() === 'ACCEPTED';
+    if (!accepted) {
+      const message =
+        this.issueMessages(res.data).join(' | ') ||
+        (res.ok ? 'Amazon teklifi kabul etmedi (INVALID).' : res.errorMessage) ||
+        'Amazon teklifi gönderilemedi.';
+      const nonRetryable = res.ok || (res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429);
+      await this.outbox.recordFailure(job.id, message, { nonRetryable });
+      return { syncJobId: job.id, externalBatchId: '', submittedCount: 1, status: 'FAILED', errorMessage: message };
+    }
+
+    // Listings API eşzamanlıdır; sonuç `getProductStatus` ile okunur, bu yüzden yoklanacak batch yoktur.
+    await this.outbox.markCompleted(job.id, { submissionId: String(res.data?.submissionId ?? '') });
+    return { syncJobId: job.id, externalBatchId: '', submittedCount: 1, status: 'SUBMITTED' };
+  }
+
+  private async patchListings(
+    accountId: string,
+    jobType: string,
+    idempotencyKey: string,
+    items: Array<{ sku: string; path: string; value: unknown }>,
+  ): Promise<BatchSubmissionResult> {
+    const { job } = await this.outbox.enqueue({
+      accountId,
+      jobType,
+      priority: 1,
+      idempotencyKey,
+      payloadSummary: { count: items.length, skus: items.slice(0, 10).map((i) => i.sku) },
+    });
+    const errors: string[] = [];
+    for (let i = 0; i < items.length; i += 1) {
+      if (i > 0) await new Promise((r) => setTimeout(r, AMAZON_CALL_GAP_MS));
+      const item = items[i];
+      const res = await this.listingsCall<Record<string, unknown>>(accountId, 'PATCH', item.sku, {}, {
+        productType: 'PRODUCT',
+        patches: [{ op: 'replace', path: item.path, value: item.value }],
+      });
+      const accepted = res.ok && String(res.data?.status ?? '').toUpperCase() === 'ACCEPTED';
+      if (!accepted) {
+        errors.push(`${item.sku}: ${this.issueMessages(res.data).join(' | ') || res.errorMessage || 'INVALID'}`);
+      }
+    }
+    if (errors.length === items.length) {
+      const message = errors.join(' | ');
+      await this.outbox.recordFailure(job.id, message, { nonRetryable: true });
+      return { syncJobId: job.id, externalBatchId: '', submittedCount: items.length, status: 'FAILED', errorMessage: message };
+    }
+    await this.outbox.markCompleted(job.id, errors.length > 0 ? { errors } : undefined, errors.length > 0);
+    return {
+      syncJobId: job.id,
+      externalBatchId: '',
+      submittedCount: items.length,
+      status: errors.length > 0 ? 'PARTIAL' : 'SUBMITTED',
+      ...(errors.length > 0 ? { errorMessage: errors.join(' | ') } : {}),
+    };
+  }
+
+  async pushStockBatch(
+    accountId: string,
+    items: Array<{ externalSku: string; barcode: string; quantity: number }>,
+    idempotencyKey: string,
+  ): Promise<BatchSubmissionResult> {
+    if (items.length === 0) throw new BadRequestException('Stok güncelleme listesi boş olamaz.');
+    return this.patchListings(
+      accountId,
+      'AMAZON_STOCK_UPDATE',
+      idempotencyKey,
+      items.map((i) => ({
+        sku: i.externalSku,
+        path: '/attributes/fulfillment_availability',
+        value: [{ fulfillment_channel_code: 'DEFAULT', quantity: Math.max(0, Math.floor(i.quantity)) }],
+      })),
+    );
+  }
+
+  async pushPriceBatch(
+    accountId: string,
+    items: Array<{ externalSku: string; barcode: string; salePrice: number; listPrice?: number; currency: 'TRY' }>,
+    idempotencyKey: string,
+  ): Promise<BatchSubmissionResult> {
+    if (items.length === 0) throw new BadRequestException('Fiyat güncelleme listesi boş olamaz.');
+    const creds = await this.loadCredentials(accountId);
+    const marketplaceId = creds.marketplaceId || this.defaultMarketplaceId;
+    return this.patchListings(
+      accountId,
+      'AMAZON_PRICE_UPDATE',
+      idempotencyKey,
+      items.map((i) => ({
+        sku: i.externalSku,
+        path: '/attributes/purchasable_offer',
+        value: [
+          {
+            currency: 'TRY',
+            marketplace_id: marketplaceId,
+            our_price: [{ schedule: [{ value_with_tax: Number(i.salePrice.toFixed(2)) }] }],
+          },
+        ],
+      })),
+    );
+  }
+
+  /** Teklifin yayın durumu (getListingsItem): BUYABLE = satışta, yalnızca DISCOVERABLE = kapalı/stoksuz, ERROR sorunları = red. */
+  async getProductStatus(accountId: string, items: ProductStatusQuery[]): Promise<ExternalProductStatus[]> {
+    const results: ExternalProductStatus[] = [];
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      const sku = item.externalSku?.trim() || item.barcode;
+      if (i > 0) await new Promise((r) => setTimeout(r, AMAZON_CALL_GAP_MS));
+      const res = await this.listingsCall<Record<string, unknown>>(accountId, 'GET', sku, {
+        includedData: 'summaries,issues',
+      });
+      if (res.status === 404) {
+        results.push({ barcode: item.barcode, status: 'UNKNOWN', reason: 'Amazon satıcı listesinde bu SKU görünmüyor' });
+        continue;
+      }
+      if (!res.ok) {
+        results.push({ barcode: item.barcode, status: 'UNKNOWN', reason: res.errorMessage || 'Amazon durum sorgusu başarısız' });
+        continue;
+      }
+      const summaries = Array.isArray(res.data?.summaries) ? (res.data.summaries as Array<Record<string, unknown>>) : [];
+      const statuses = summaries.flatMap((s) => (Array.isArray(s.status) ? (s.status as unknown[]).map(String) : []));
+      const errors = this.issueMessages(res.data);
+      if (statuses.includes('BUYABLE')) {
+        results.push({ barcode: item.barcode, status: 'APPROVED' });
+      } else if (errors.length > 0) {
+        results.push({ barcode: item.barcode, status: 'REJECTED', reason: errors.join(' | ') });
+      } else if (statuses.includes('DISCOVERABLE')) {
+        results.push({ barcode: item.barcode, status: 'PAUSED', reason: 'Amazon\'da görünür ancak satın alınamıyor (stok 0 veya pasif)' });
+      } else {
+        results.push({ barcode: item.barcode, status: 'PENDING', reason: 'Amazon teklifi işleniyor' });
+      }
+    }
+    return results;
+  }
+
   private async loadCredentials(accountId: string): Promise<AmazonCredentials> {
     const account = await this.prisma.marketplaceAccount.findUnique({ where: { id: accountId } });
     if (!account) {
@@ -296,13 +536,15 @@ export class AmazonAdapter
     accountId: string,
     _creds: AmazonCredentials,
     accessToken: string,
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH',
     url: string,
+    body?: unknown,
   ): Promise<{ ok: boolean; status?: number; data?: T; errorMessage?: string }> {
     const correlationId = crypto.randomUUID();
     const headers: Record<string, string> = {
       'x-amz-access-token': accessToken,
       Accept: 'application/json',
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     };
     const startedAt = Date.now();
     let httpStatus: number | undefined;
@@ -313,6 +555,7 @@ export class AmazonAdapter
       const response = await fetch(url, {
         method,
         headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(15_000),
       });
       httpStatus = response.status;
@@ -342,6 +585,7 @@ export class AmazonAdapter
         endpoint: url.replace(/^https?:\/\/[^/]+/, ''),
         httpStatus,
         requestHeaders: headers,
+        requestBody: body,
         responseBody: parsed,
         latencyMs: Date.now() - startedAt,
         errorCategory,

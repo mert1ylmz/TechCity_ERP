@@ -537,6 +537,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
   const [unmatchedReconcileItems, setUnmatchedReconcileItems] = useState<
     Array<{ stockCode?: string; barcode?: string; title: string }>
   >([]);
+  const [unmatchedAccountId, setUnmatchedAccountId] = useState<string | null>(null);
 
   const [returnModal, setReturnModal] = useState<{
     accountId: string;
@@ -565,6 +566,8 @@ export function MarketplacePanel({ me }: { me: Me }) {
     clientSecret: string;
     refreshToken: string;
     marketplaceId: string;
+    amazonSellerId: string;
+    amazonCondition: string;
     userAgent: string;
     defaultSafetyStock: string;
     webhookUsername: string;
@@ -760,6 +763,8 @@ export function MarketplacePanel({ me }: { me: Me }) {
         if (accountModal.clientSecret.trim()) credentials.clientSecret = accountModal.clientSecret.trim();
         if (accountModal.refreshToken.trim()) credentials.refreshToken = accountModal.refreshToken.trim();
         if (accountModal.marketplaceId.trim()) credentials.marketplaceId = accountModal.marketplaceId.trim();
+        if (accountModal.amazonSellerId.trim()) credentials.sellerId = accountModal.amazonSellerId.trim();
+        if (accountModal.amazonCondition.trim()) credentials.condition = accountModal.amazonCondition.trim();
       } else if (accountModal.channel === 'IDEFIX') {
         if (accountModal.vendorId.trim()) credentials.vendorId = accountModal.vendorId.trim();
         if (accountModal.apiKey.trim()) credentials.apiKey = accountModal.apiKey.trim();
@@ -802,6 +807,30 @@ export function MarketplacePanel({ me }: { me: Me }) {
       setAccountModal(null);
       setErr('');
       setMsg('Mağaza hesabı şifreli olarak kaydedildi.');
+    },
+    onError: (e: Error) => setErr(e.message),
+  });
+
+  const importUnmatchedMut = useMutation({
+    mutationFn: (accountId: string) =>
+      api<{
+        fetched: number;
+        imported: number;
+        alreadyMatched: number;
+        linked: number;
+        skipped: Array<{ title: string; reason: string }>;
+      }>(`/marketplace/accounts/${accountId}/import-unmatched`, { method: 'POST' }),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['mp-listings'] });
+      qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
+      qc.invalidateQueries({ queryKey: ['mp-accounts'] });
+      setUnmatchedReconcileItems([]);
+      setErr('');
+      setMsg(
+        `${res.imported} ürün ERP kataloğuna taslak olarak aktarıldı, ${res.linked} ürün pazaryeri listelemesiyle eşleşti` +
+          (res.skipped.length > 0 ? `; ${res.skipped.length} ürün atlandı (${res.skipped[0].reason}${res.skipped.length > 1 ? ', …' : ''})` : '') +
+          '. Aktarılan kartlar marka ve kategori eşleştirmesi bekliyor ("Pazaryerinden Aktarılan").',
+      );
     },
     onError: (e: Error) => setErr(e.message),
   });
@@ -851,9 +880,11 @@ export function MarketplacePanel({ me }: { me: Me }) {
         `/marketplace/accounts/${accountId}/reconcile`,
         { method: 'POST' },
       ),
-    onSuccess: (res) => {
+    onSuccess: (res, accountId) => {
       qc.invalidateQueries({ queryKey: ['mp-listings'] });
+      qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
       setErr('');
+      setUnmatchedAccountId(accountId);
       setUnmatchedReconcileItems(res.unmatched ?? []);
       setMsg(`Eşleştirme tamamlandı: ${res.fetched} üründen ${res.matched} tanesi ERP'ye bağlandı (${res.unmatchedCount} eşleşmedi).`);
     },
@@ -1386,13 +1417,33 @@ export function MarketplacePanel({ me }: { me: Me }) {
                 <strong style={{ fontSize: 13 }}>
                   Eşleşmeyen Pazaryeri Ürünleri ({unmatchedReconcileItems.length})
                 </strong>
-                <button
-                  type="button"
-                  style={{ ...pixaOutlineBtnStyle, padding: '2px 8px', fontSize: 12 }}
-                  onClick={() => setUnmatchedReconcileItems([])}
-                >
-                  Kapat
-                </button>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {canManage && unmatchedAccountId && (
+                    <button
+                      type="button"
+                      style={{ ...pixaNavyBtnStyle, padding: '3px 10px', fontSize: 12 }}
+                      disabled={importUnmatchedMut.isPending}
+                      title="Bu ürünler için ERP'de taslak ürün kartı açılır ve pazaryeri listelemesiyle eşleştirilir"
+                      onClick={async () => {
+                        const ok = await confirm({
+                          title: 'Eşleşmeyen ürünleri ERP kataloğuna aktar',
+                          message: `${unmatchedReconcileItems.length} pazaryeri ürünü için ERP'de taslak ürün kartı oluşturulsun mu? Kartlar "Pazaryerinden Aktarılan" marka/kategorisiyle açılır (marka eşlemesi veya başlıkta marka bulunursa o kullanılır); stok ve seri oluşturulmaz.`,
+                          confirmLabel: 'Aktar',
+                        });
+                        if (ok) importUnmatchedMut.mutate(unmatchedAccountId);
+                      }}
+                    >
+                      {importUnmatchedMut.isPending ? 'Aktarılıyor…' : 'ERP Kataloğuna Aktar'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    style={{ ...pixaOutlineBtnStyle, padding: '2px 8px', fontSize: 12 }}
+                    onClick={() => setUnmatchedReconcileItems([])}
+                  >
+                    Kapat
+                  </button>
+                </div>
               </div>
               <div style={{ maxHeight: 260, overflowY: 'auto' }}>
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
@@ -1497,6 +1548,8 @@ export function MarketplacePanel({ me }: { me: Me }) {
                     clientSecret: '',
                     refreshToken: '',
                     marketplaceId: 'A33AVAJ2PDY3EV',
+                    amazonSellerId: '',
+                    amazonCondition: '',
                     userAgent: '',
                     defaultSafetyStock: '0',
                     webhookUsername: '',
@@ -1659,6 +1712,8 @@ export function MarketplacePanel({ me }: { me: Me }) {
                             clientSecret: '',
                             refreshToken: '',
                             marketplaceId: '',
+                            amazonSellerId: '',
+                            amazonCondition: '',
                             userAgent: '',
                             defaultSafetyStock: String(acc.defaultSafetyStock ?? 0),
                             webhookUsername: '',
@@ -2911,6 +2966,22 @@ export function MarketplacePanel({ me }: { me: Me }) {
                       value={accountModal.marketplaceId}
                       onChange={(e) => setAccountModal({ ...accountModal, marketplaceId: e.target.value })}
                       placeholder="A33AVAJ2PDY3EV (Amazon.com.tr)"
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Satıcı Kimliği (Merchant Token) {accountModal.id ? '(Boşsa değişmez)' : '— ürün açmak için gerekli'}</label>
+                    <input
+                      value={accountModal.amazonSellerId}
+                      onChange={(e) => setAccountModal({ ...accountModal, amazonSellerId: e.target.value })}
+                      placeholder="Seller Central → Hesap Bilgileri → Satıcı Jetonu"
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Teklif Durumu (Opsiyonel)</label>
+                    <input
+                      value={accountModal.amazonCondition}
+                      onChange={(e) => setAccountModal({ ...accountModal, amazonCondition: e.target.value })}
+                      placeholder="new_new (varsayılan), used_like_new, refurbished_refurbished …"
                     />
                   </div>
                   <div className="field">
