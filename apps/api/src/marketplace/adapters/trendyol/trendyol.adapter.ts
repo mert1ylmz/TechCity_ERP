@@ -6,6 +6,7 @@ import { CredentialCryptoService } from '../../core/credential-crypto.service';
 import {
   BatchSubmissionResult,
   CancelLinesPayload,
+  ContentUpdatePayload,
   ExternalAttributeDef,
   ExternalBrand,
   ExternalCategoryNode,
@@ -134,24 +135,66 @@ export class TrendyolAdapter
     }
 
     const rawList = Array.isArray(res.data?.content) ? res.data.content : [];
-    const products: RemoteStoreProduct[] = rawList.map((entry) => {
-      const item = (entry ?? {}) as Record<string, unknown>;
-      const str = (v: unknown): string | undefined => {
-        if (typeof v === 'string' && v.trim()) return v.trim();
-        if (typeof v === 'number' && Number.isFinite(v)) return String(v);
-        return undefined;
-      };
-      return {
-        externalProductId: item.productContentId != null ? String(item.productContentId) : item.id != null ? String(item.id) : undefined,
-        stockCode: str(item.stockCode) ?? str(item.productMainId),
-        barcode: str(item.barcode),
-        title: typeof item.title === 'string' ? item.title : '(İsimsiz Ürün)',
-        salePrice: typeof item.salePrice === 'number' ? item.salePrice : Number(item.salePrice) || undefined,
-        listPrice: typeof item.listPrice === 'number' ? item.listPrice : Number(item.listPrice) || undefined,
-        quantity: typeof item.quantity === 'number' ? item.quantity : Number(item.quantity) || 0,
-        status: item.onSale ? 'ON_SALE' : item.approved ? 'APPROVED' : 'PENDING',
-        raw: item,
-      };
+    const str = (v: unknown): string | undefined => {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+      if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+      return undefined;
+    };
+    const num = (v: unknown): number | undefined => {
+      const n = typeof v === 'number' ? v : Number(v);
+      return Number.isFinite(n) ? n : undefined;
+    };
+    const obj = (v: unknown): Record<string, unknown> =>
+      v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+
+    // Güncel Trendyol yanıtı ürün (contentId) altında variants[] döner; barkod, stok kodu, fiyat ve stok her varyanttadır.
+    // Eski düz biçim (barkod doğrudan üründe) de desteklenir.
+    const products: RemoteStoreProduct[] = rawList.flatMap((entry): RemoteStoreProduct[] => {
+      const item = obj(entry);
+      const title = typeof item.title === 'string' && item.title.trim() ? item.title : '(İsimsiz Ürün)';
+      const variants = Array.isArray(item.variants) ? item.variants : [];
+
+      if (variants.length === 0) {
+        return [
+          {
+            externalProductId: str(item.productContentId) ?? str(item.contentId) ?? str(item.id),
+            stockCode: str(item.stockCode) ?? str(item.productMainId),
+            barcode: str(item.barcode),
+            title,
+            salePrice: num(item.salePrice),
+            listPrice: num(item.listPrice),
+            quantity: num(item.quantity) ?? 0,
+            status: item.onSale ? 'ON_SALE' : item.approved ? 'APPROVED' : 'PENDING',
+            raw: item,
+          },
+        ];
+      }
+
+      return variants.map((v): RemoteStoreProduct => {
+        const variant = obj(v);
+        const price = obj(variant.price);
+        const stock = obj(variant.stock);
+        const status = variant.blacklisted
+          ? 'BLACKLISTED'
+          : variant.docNeeded
+            ? 'REJECTED_DOCUMENT_NEEDED'
+            : variant.archived
+              ? 'ARCHIVED'
+              : variant.onSale
+                ? 'ON_SALE'
+                : 'APPROVED';
+        return {
+          externalProductId: str(item.contentId) ?? str(variant.variantId),
+          stockCode: str(variant.stockCode) ?? str(item.productMainId),
+          barcode: str(variant.barcode),
+          title,
+          salePrice: num(price.salePrice),
+          listPrice: num(price.listPrice),
+          quantity: num(stock.quantity) ?? 0,
+          status,
+          raw: { ...item, variants: undefined, variant },
+        };
+      });
     });
 
     const totalCount =
@@ -675,6 +718,70 @@ export class TrendyolAdapter
     return { syncJobId: job.id, externalBatchId: batchId, submittedCount: products.length, status: 'SUBMITTED' };
   }
 
+  /**
+   * Ürün v2: eski `/products?barcode=` ucu kullanımdan kalktı (426 UPGRADE_REQUIRED). Önce onaylı ürünlerde
+   * (`/products/approved`), bulunamazsa onay bekleyen/reddedilenlerde (`/products/unapproved`) barkod aranır.
+   */
+  /**
+   * Onaylı ürünün içeriğini günceller (updateContentBulk): contentId zorunlu; başlık, açıklama ve görseller (en fazla 8).
+   * Özellikler (attributes) gönderilmez; gönderilecekse tamamı gönderilmelidir. Sonuç batch kimliğiyle takip edilir.
+   */
+  async updateProductsBatch(
+    accountId: string,
+    products: ContentUpdatePayload[],
+    idempotencyKey: string,
+  ): Promise<BatchSubmissionResult> {
+    if (products.length === 0) {
+      throw new BadRequestException('İçerik güncelleme listesi boş olamaz.');
+    }
+    const creds = await this.loadCredentials(accountId);
+    const sid = encodeURIComponent(creds.supplierId);
+    const items = products.map((p) => {
+      const contentId = Number(p.externalProductId);
+      if (!Number.isInteger(contentId) || contentId <= 0) {
+        throw new BadRequestException(
+          `Trendyol içerik güncelleme için sayısal contentId gerekli (ürün: ${p.barcode || p.externalSku}). Önce "Ürünleri Çek & Eşleştir" çalıştırın.`,
+        );
+      }
+      return {
+        contentId,
+        title: p.title.trim().slice(0, 100),
+        ...(p.description?.trim() ? { description: p.description.trim() } : {}),
+        ...(p.images.length > 0 ? { images: p.images.slice(0, 8).map((url) => ({ url })) } : {}),
+      };
+    });
+
+    const { job } = await this.outbox.enqueue({
+      accountId,
+      jobType: 'TRENDYOL_CONTENT_UPDATE',
+      priority: 10,
+      idempotencyKey,
+      payloadSummary: { count: products.length, barcodes: products.slice(0, 10).map((p) => p.barcode) },
+    });
+
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'POST',
+      `/integration/product/sellers/${sid}/products/content-bulk-update`,
+      { items },
+      job.id,
+    );
+    if (!res.ok) {
+      const nonRetryable = res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429;
+      await this.outbox.recordFailure(job.id, res.errorMessage || `HTTP ${res.status}`, { nonRetryable });
+      return {
+        syncJobId: job.id,
+        externalBatchId: '',
+        submittedCount: products.length,
+        status: 'FAILED',
+        errorMessage: res.errorMessage,
+      };
+    }
+    const batchId = String(res.data?.batchRequestId ?? '');
+    await this.outbox.markSubmitted(job.id, batchId);
+    return { syncJobId: job.id, externalBatchId: batchId, submittedCount: products.length, status: 'SUBMITTED' };
+  }
+
   async getProductStatus(
     accountId: string,
     items: ProductStatusQuery[],
@@ -686,7 +793,7 @@ export class TrendyolAdapter
     let windowStart = Date.now();
     let windowCount = 0;
 
-    for (const barcode of unique) {
+    const throttle = async () => {
       if (windowCount >= TRENDYOL_REQUESTS_PER_WINDOW) {
         const waitMs = TRENDYOL_WINDOW_MS - (Date.now() - windowStart);
         if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
@@ -694,74 +801,110 @@ export class TrendyolAdapter
         windowCount = 0;
       }
       windowCount += 1;
-      const res = await this.requestJson<Record<string, unknown>>(
+    };
+    const query = async (kind: 'approved' | 'unapproved', barcode: string) => {
+      await throttle();
+      return this.requestJson<Record<string, unknown>>(
         accountId,
         'GET',
-        `/integration/product/sellers/${sid}/products?barcode=${encodeURIComponent(barcode)}`,
+        `/integration/product/sellers/${sid}/products/${kind}?barcode=${encodeURIComponent(barcode)}&page=0&size=10`,
       );
-      if (!res.ok) {
-        results.push({
-          barcode,
-          status: 'UNKNOWN',
-          reason: res.errorMessage || `Trendyol durum sorgusu başarısız (HTTP ${res.status ?? 'NETWORK'})`,
-        });
-        continue;
-      }
-
-      const content = Array.isArray(res.data?.content) ? res.data.content : [];
-      if (content.length === 0) {
-        results.push({
-          barcode,
-          status: 'UNKNOWN',
-          reason: 'Trendyol satıcı panelinde henüz görünmüyor',
-        });
-        continue;
-      }
-
-      const item = (content[0] ?? {}) as Record<string, unknown>;
-      const approved = Boolean(item.approved);
-      const onSale = Boolean(item.onSale);
-      const rejected = Boolean(item.rejected);
-      const blacklisted = Boolean(item.blacklisted);
-      const rejectDetails = Array.isArray(item.rejectReasonDetails)
-        ? (item.rejectReasonDetails as Array<Record<string, unknown>>)
+    };
+    const reasonText = (v: Record<string, unknown>): string => {
+      const details = Array.isArray(v.rejectReasonDetails)
+        ? (v.rejectReasonDetails as Array<Record<string, unknown>>)
             .map((d) => [d.rejectReason, d.rejectReasonDetail].filter(Boolean).join(': '))
             .filter(Boolean)
             .join(' | ')
         : '';
+      return details || (typeof v.rejectReason === 'string' ? v.rejectReason : '');
+    };
 
-      if (rejected) {
+    for (const barcode of unique) {
+      const approvedRes = await query('approved', barcode);
+      if (!approvedRes.ok) {
         results.push({
           barcode,
-          status: 'REJECTED',
-          reason: rejectDetails || 'Trendyol tarafından reddedildi (onay/belge gerekli olabilir)',
+          status: 'UNKNOWN',
+          reason: approvedRes.errorMessage || `Trendyol durum sorgusu başarısız (HTTP ${approvedRes.status ?? 'NETWORK'})`,
         });
-      } else if (blacklisted) {
-        results.push({
-          barcode,
-          status: 'REJECTED',
-          reason:
-            (typeof item.blacklistReason === 'string' && item.blacklistReason) ||
-            'Trendyol kara listesinde (belge/orijinallik kontrolü)',
-        });
-      } else if (approved && onSale) {
-        results.push({
-          barcode,
-          status: 'APPROVED',
-        });
-      } else if (approved && !onSale) {
-        results.push({
-          barcode,
-          status: 'PAUSED',
-          reason: 'Onaylı — Satışa Kapalı (Stok 0 veya Pasif)',
-        });
-      } else {
-        results.push({
-          barcode,
-          status: 'PENDING',
-          reason: 'Trendyol Onay / Kontrol Sürecinde (48 saat)',
-        });
+        continue;
       }
+
+      const approvedContent = Array.isArray(approvedRes.data?.content) ? approvedRes.data.content : [];
+      if (approvedContent.length > 0) {
+        const contentItem = (approvedContent[0] ?? {}) as Record<string, unknown>;
+        const variants = Array.isArray(contentItem.variants)
+          ? (contentItem.variants as Array<Record<string, unknown>>)
+          : [];
+        const variant = variants.find((v) => String(v?.barcode ?? '').trim() === barcode) ?? variants[0];
+        // Eski düz biçimde bayraklar doğrudan üründedir.
+        const item = (variant ? { ...contentItem, ...variant } : contentItem) as Record<string, unknown>;
+
+        if (item.blacklisted) {
+          results.push({
+            barcode,
+            status: 'REJECTED',
+            reason:
+              (typeof item.blacklistReason === 'string' && item.blacklistReason) ||
+              'Trendyol kara listesinde (belge/orijinallik kontrolü)',
+          });
+        } else if (item.docNeeded) {
+          results.push({
+            barcode,
+            status: 'REJECTED',
+            reason: 'Trendyol belge istiyor (docNeeded); belgeyi satıcı panelinden yükleyin',
+          });
+        } else if (item.rejected) {
+          results.push({
+            barcode,
+            status: 'REJECTED',
+            reason: reasonText(item) || 'Trendyol tarafından reddedildi (onay/belge gerekli olabilir)',
+          });
+        } else if (item.archived || (variant ? !item.onSale : Boolean(item.approved) && !item.onSale)) {
+          results.push({
+            barcode,
+            status: 'PAUSED',
+            reason: item.archived ? 'Trendyol\'da arşivlenmiş' : 'Onaylı — Satışa Kapalı (Stok 0 veya Pasif)',
+          });
+        } else {
+          results.push({ barcode, status: 'APPROVED' });
+        }
+        continue;
+      }
+
+      // Onaylı listede yok: onay bekleyen veya reddedilen ürünlerde ara.
+      const pendingRes = await query('unapproved', barcode);
+      const pendingContent = pendingRes.ok && Array.isArray(pendingRes.data?.content) ? pendingRes.data.content : [];
+      if (pendingContent.length > 0) {
+        const contentItem = (pendingContent[0] ?? {}) as Record<string, unknown>;
+        const variants = Array.isArray(contentItem.variants)
+          ? (contentItem.variants as Array<Record<string, unknown>>)
+          : [];
+        const variant = variants.find((v) => String(v?.barcode ?? '').trim() === barcode) ?? variants[0];
+        const item = (variant ? { ...contentItem, ...variant } : contentItem) as Record<string, unknown>;
+        const reason = reasonText(item);
+        if (item.rejected || reason) {
+          results.push({
+            barcode,
+            status: 'REJECTED',
+            reason: reason || 'Trendyol tarafından reddedildi (onay/belge gerekli olabilir)',
+          });
+        } else {
+          results.push({
+            barcode,
+            status: 'PENDING',
+            reason: 'Trendyol Onay / Kontrol Sürecinde (48 saat)',
+          });
+        }
+        continue;
+      }
+
+      results.push({
+        barcode,
+        status: 'UNKNOWN',
+        reason: 'Trendyol satıcı panelinde henüz görünmüyor',
+      });
     }
 
     return results;

@@ -7,6 +7,7 @@ import { AdapterRegistryService } from '../core/adapter-registry.service';
 import { MarketplaceInvoiceService } from '../invoicing/marketplace-invoice.service';
 import { MarketplacePublishService } from '../listings/marketplace-publish.service';
 import { MarketplaceOrderService } from '../orders/marketplace-order.service';
+import { MarketplaceReturnService } from '../returns/marketplace-return.service';
 import { MarketplacePricingService } from '../sync/marketplace-pricing.service';
 import { MarketplaceStockService } from '../sync/marketplace-stock.service';
 import { MarketplaceOutboxService } from './marketplace-outbox.service';
@@ -14,8 +15,12 @@ import { MarketplaceOutboxService } from './marketplace-outbox.service';
 @Injectable()
 export class MarketplaceSchedulerService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(MarketplaceSchedulerService.name);
-  private timer: NodeJS.Timeout | null = null;
+  private pushTimer: NodeJS.Timeout | null = null;
+  private fetchTimer: NodeJS.Timeout | null = null;
   private running = false;
+  private pushRunning = false;
+  private fetchRunning = false;
+  private readonly lastStatusSyncAt = new Map<string, number>();
 
   constructor(
     private readonly config: ConfigService,
@@ -27,27 +32,51 @@ export class MarketplaceSchedulerService implements OnModuleInit, OnModuleDestro
     private readonly stockSvc: MarketplaceStockService,
     private readonly pricingSvc: MarketplacePricingService,
     private readonly invoiceSvc: MarketplaceInvoiceService,
+    private readonly returnSvc: MarketplaceReturnService,
   ) { }
 
+  /** "true" / "false" metni; ayar tanımsızsa varsayılan değer döner. */
+  private flag(key: string, defaultValue: boolean): boolean {
+    const raw = this.config.get<string>(key);
+    if (raw == null || String(raw).trim() === '') return defaultValue;
+    return String(raw).trim().toLowerCase() === 'true';
+  }
+
+  private intervalSeconds(key: string): number {
+    const raw = Number(this.config.get<string>(key) ?? '60');
+    return Number.isFinite(raw) ? Math.max(30, Math.floor(raw)) : 60;
+  }
+
   onModuleInit() {
-    const enabled = (this.config.get<string>('MARKETPLACE_AUTO_SYNC_ENABLED') ?? 'false').trim().toLowerCase() === 'true';
-    if (!enabled) {
-      this.logger.log('Otomatik pazaryeri döngüsü pasif (MARKETPLACE_AUTO_SYNC_ENABLED=false).');
-      return;
+    // Pazaryerinden okuma (sipariş + iade çekme): yalnızca veri alır, pazaryerine stok/fiyat yazmaz.
+    if (this.flag('MARKETPLACE_AUTO_FETCH_ENABLED', true)) {
+      const sec = this.intervalSeconds('MARKETPLACE_FETCH_INTERVAL_SECONDS');
+      this.fetchTimer = setInterval(() => {
+        void this.runFetchCycle({ userId: undefined });
+      }, sec * 1000);
+      this.logger.log(`Otomatik sipariş/iade çekme başlatıldı (${sec} sn aralık).`);
+    } else {
+      this.logger.log('Otomatik sipariş/iade çekme pasif (MARKETPLACE_AUTO_FETCH_ENABLED=false).');
     }
-    const rawSec = Number(this.config.get<string>('MARKETPLACE_SYNC_INTERVAL_SECONDS') ?? '60');
-    const intervalSec = Number.isFinite(rawSec) ? Math.max(30, Math.floor(rawSec)) : 60;
-    this.timer = setInterval(() => {
-      void this.runCycle({ userId: undefined });
-    }, intervalSec * 1000);
-    this.logger.log(`Otomatik pazaryeri senkron döngüsü başlatıldı (${intervalSec} sn aralık).`);
+
+    // Pazaryerine yazma: kuyruktaki stok/fiyat/fatura işleri ve toplu işlem sonuç yoklaması.
+    if (this.flag('MARKETPLACE_AUTO_SYNC_ENABLED', false)) {
+      const sec = this.intervalSeconds('MARKETPLACE_SYNC_INTERVAL_SECONDS');
+      this.pushTimer = setInterval(() => {
+        void this.runPushCycle({ userId: undefined });
+      }, sec * 1000);
+      this.logger.log(`Otomatik stok/fiyat gönderim döngüsü başlatıldı (${sec} sn aralık).`);
+    } else {
+      this.logger.log('Otomatik stok/fiyat gönderim döngüsü pasif (MARKETPLACE_AUTO_SYNC_ENABLED=false).');
+    }
   }
 
   onModuleDestroy() {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
+    for (const timer of [this.pushTimer, this.fetchTimer]) {
+      if (timer) clearInterval(timer);
     }
+    this.pushTimer = null;
+    this.fetchTimer = null;
   }
 
   async drainQueuedOutboxJobs(auditCtx: AuditContext = {}) {
@@ -99,25 +128,28 @@ export class MarketplaceSchedulerService implements OnModuleInit, OnModuleDestro
     return { processed, completed, failed };
   }
 
-  async runCycle(auditCtx: AuditContext = {}) {
-    if (this.running) {
-      return { skipped: true, reason: 'Halihazırda çalışan bir döngü var.' };
-    }
-    this.running = true;
-    try {
-      const drainedOutbox = await this.drainQueuedOutboxJobs(auditCtx);
-      const batchSummary = await this.publishSvc.pollSubmittedJobs(undefined, auditCtx);
+  /** Kuyruktaki stok/fiyat/fatura işlerini gönderir ve bekleyen toplu işlem sonuçlarını yoklar. */
+  private async pushPending(auditCtx: AuditContext) {
+    const drainedOutbox = await this.drainQueuedOutboxJobs(auditCtx);
+    const polledBatches = await this.publishSvc.pollSubmittedJobs(undefined, auditCtx);
+    return { drainedOutbox, polledBatches };
+  }
 
-      const accounts = await this.prisma.marketplaceAccount.findMany({
-        where: { isActive: true, isKillSwitchOn: false, lastValidationOk: true },
-      });
+  /** Aktif ve doğrulanmış hesaplar için siparişleri ve iade taleplerini çeker. */
+  private async fetchOrdersAndReturns(auditCtx: AuditContext) {
+    const accounts = await this.prisma.marketplaceAccount.findMany({
+      where: { isActive: true, isKillSwitchOn: false, lastValidationOk: true },
+    });
 
-      const syncedAccounts: Array<{ accountId: string; channel: string; createdOrders: number }> = [];
-      const errors: Array<{ accountId: string; channel: string; error: string }> = [];
+    const syncedAccounts: Array<{ accountId: string; channel: string; createdOrders: number }> = [];
+    const syncedReturns: Array<{ accountId: string; channel: string; createdReturns: number }> = [];
+    const statusChecked: string[] = [];
+    const statusIntervalMs = this.statusIntervalMs();
+    const errors: Array<{ accountId: string; channel: string; error: string }> = [];
 
-      for (const acc of accounts) {
-        const adapter = this.registry.getAdapter(acc.channel);
-        if (!adapter.fetchOrders) continue;
+    for (const acc of accounts) {
+      const adapter = this.registry.getAdapter(acc.channel);
+      if (adapter.fetchOrders) {
         try {
           const res = await this.orderSvc.syncOrdersFromAccount(acc.id, auditCtx);
           syncedAccounts.push({
@@ -133,13 +165,97 @@ export class MarketplaceSchedulerService implements OnModuleInit, OnModuleDestro
           });
         }
       }
+      // Sipariş senkronu hata verse bile iade talepleri ayrıca denenir.
+      if (adapter.fetchReturns) {
+        try {
+          const res = await this.returnSvc.syncReturnsFromAccount(acc.id, auditCtx);
+          syncedReturns.push({
+            accountId: acc.id,
+            channel: acc.channel,
+            createdReturns: res.createdCount,
+          });
+        } catch (err) {
+          errors.push({
+            accountId: acc.id,
+            channel: acc.channel,
+            error: `İade senkronu: ${err instanceof Error ? err.message : 'Bilinmeyen hata'}`,
+          });
+        }
+      }
+    }
 
+    // Ürün durumları (onay/red/satışta) pazaryerinden okunur; yalnızca ERP kaydı güncellenir, pazaryerine yazılmaz.
+    if (statusIntervalMs > 0 && typeof this.publishSvc.syncProductStatuses === 'function') {
+      for (const acc of accounts) {
+        const last = this.lastStatusSyncAt.get(acc.id) ?? 0;
+        if (Date.now() - last < statusIntervalMs) continue;
+        this.lastStatusSyncAt.set(acc.id, Date.now());
+        try {
+          await this.publishSvc.syncProductStatuses(acc.id, auditCtx);
+          statusChecked.push(acc.id);
+        } catch (err) {
+          errors.push({
+            accountId: acc.id,
+            channel: acc.channel,
+            error: `Durum kontrolü: ${err instanceof Error ? err.message : 'Bilinmeyen hata'}`,
+          });
+        }
+      }
+    }
+
+    return { syncedAccounts, syncedReturns, statusChecked, errors };
+  }
+
+  /** Ürün durum kontrol aralığı (ms); MARKETPLACE_STATUS_INTERVAL_SECONDS, varsayılan 900 sn, 0 = kapalı, en az 300 sn. */
+  private statusIntervalMs(): number {
+    const raw = this.config.get<string>('MARKETPLACE_STATUS_INTERVAL_SECONDS');
+    if (raw == null || String(raw).trim() === '') return 900_000;
+    const sec = Number(raw);
+    if (!Number.isFinite(sec)) return 900_000;
+    if (sec <= 0) return 0;
+    return Math.max(300, Math.floor(sec)) * 1000;
+  }
+
+  /** Yalnızca okuma: sipariş ve iade çekme (otomatik zamanlayıcı bunu kullanır). */
+  async runFetchCycle(auditCtx: AuditContext = {}) {
+    if (this.fetchRunning) {
+      return { skipped: true, reason: 'Halihazırda çalışan bir çekme döngüsü var.' };
+    }
+    this.fetchRunning = true;
+    try {
+      return { skipped: false, ...(await this.fetchOrdersAndReturns(auditCtx)) };
+    } finally {
+      this.fetchRunning = false;
+    }
+  }
+
+  /** Pazaryerine yazma: kuyruktaki stok/fiyat/fatura işleri ve batch yoklama. */
+  async runPushCycle(auditCtx: AuditContext = {}) {
+    if (this.pushRunning) {
+      return { skipped: true, reason: 'Halihazırda çalışan bir gönderim döngüsü var.' };
+    }
+    this.pushRunning = true;
+    try {
+      return { skipped: false, ...(await this.pushPending(auditCtx)) };
+    } finally {
+      this.pushRunning = false;
+    }
+  }
+
+  /** Elle tetiklenen tam döngü: gönderim + çekme birlikte. */
+  async runCycle(auditCtx: AuditContext = {}) {
+    if (this.running) {
+      return { skipped: true, reason: 'Halihazırda çalışan bir döngü var.' };
+    }
+    this.running = true;
+    try {
+      const { drainedOutbox, polledBatches } = await this.pushPending(auditCtx);
+      const fetched = await this.fetchOrdersAndReturns(auditCtx);
       return {
         skipped: false,
         drainedOutbox,
-        polledBatches: batchSummary,
-        syncedAccounts,
-        errors,
+        polledBatches,
+        ...fetched,
       };
     } finally {
       this.running = false;

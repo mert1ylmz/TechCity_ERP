@@ -463,7 +463,46 @@ export class IdefixAdapter
     return { syncJobId: job.id, externalBatchId: batchId, submittedCount: items.length, status: 'SUBMITTED' };
   }
 
+  /**
+   * Hızlı ürün ekleme sonucu (`POST /pim/catalog/{vendorId}/fast-listing-result/{batchId}`): ürün başına
+   * status = completed | decline ve decline hata kodu (ör. PRODUCT_BARCODE_NOT_EXIST).
+   */
+  private async getFastListingResult(accountId: string, batchId: string) {
+    const creds = await this.loadCredentials(accountId);
+    const vid = encodeURIComponent(creds.vendorId);
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'POST',
+      `/pim/catalog/${vid}/fast-listing-result/${encodeURIComponent(batchId)}`,
+      {},
+    );
+    const items = res.ok && Array.isArray(res.data?.items) ? (res.data.items as Array<Record<string, unknown>>) : [];
+    if (items.length === 0) return null;
+
+    const pending = String(res.data?.status ?? '').toUpperCase() === 'IN_PROGRESS';
+    const itemResults = items.map((item) => {
+      const itemStatus = String(item.status ?? '').toLowerCase();
+      const code =
+        [item.errorCode, item.error, item.errorMessage, item.reason, item.declineReason]
+          .map((v) => (typeof v === 'string' ? v.trim() : ''))
+          .find(Boolean) ||
+        (Array.isArray(item.errors) ? (item.errors as unknown[]).map(String).join(' | ') : '');
+      const success = itemStatus === 'completed' || itemStatus === 'approved';
+      return {
+        barcode: String(item.barcode ?? item.vendorStockCode ?? '').trim(),
+        success,
+        ...(success
+          ? {}
+          : { errorMessage: code || (itemStatus ? `idefix hızlı listeleme durumu: ${itemStatus}` : 'idefix hızlı listeleme başarısız') }),
+      };
+    });
+    return { status: pending ? ('IN_PROGRESS' as const) : ('COMPLETED' as const), itemResults };
+  }
+
   async getBatchStatus(accountId: string, externalBatchId: string) {
+    const fastListing = await this.getFastListingResult(accountId, externalBatchId).catch(() => null);
+    if (fastListing) return fastListing;
+
     const creds = await this.loadCredentials(accountId);
     const vid = encodeURIComponent(creds.vendorId);
     const res = await this.requestJson<Record<string, unknown>>(

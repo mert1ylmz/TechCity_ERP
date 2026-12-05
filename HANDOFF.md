@@ -6,6 +6,30 @@
 
 ---
 
+## 0. Güncel Durum: Pazaryeri Entegrasyonu v1.3 (2026-12-05)
+
+Son commit `c40b6c7` kargo, iade, iptal, Hepsiburada webhook ve ürün durumu backend'ini içerir. Bu oturumda:
+
+- Migration `20261206120000_marketplace_shipment_notify` yerel veritabanına uygulandı (`prisma migrate deploy`).
+- Adapter birim testleri eklendi (Trendyol, Hepsiburada, Idefix, n11); `src/marketplace/` altında 19 suite, 88 test geçiyor.
+- `listOrders` artık paketlerle birlikte `shipment` bilgisini döner.
+- `MarketplacePanel.tsx`: kargo bildirim durumu ve "Tekrar Dene" (`notify-shipment`), Idefix takip URL alanı, iptal sebebi/açıklaması penceresi, iade ret penceresi (kanala göre zorunlu sebep/açıklama), fatura ve toplama sonrası pazaryeri bildirim mesajları, Hepsiburada webhook kullanıcı adı/şifresi (mağaza düzenleme).
+- Teknik doküman sürüm 1.3 (Trendyol Türkiye düzeltmesi, Ek C uygulama durumu).
+
+**Sonraki güncelleme (2026-12-05):**
+- Otomatik çekme ayrıldı: `MARKETPLACE_AUTO_FETCH_ENABLED` (sipariş + iade çekme, tanımsızsa açık) ve `MARKETPLACE_AUTO_SYNC_ENABLED` (stok/fiyat/fatura gönderimi, tanımsızsa kapalı); aralıklar `MARKETPLACE_FETCH_INTERVAL_SECONDS` / `MARKETPLACE_SYNC_INTERVAL_SECONDS` (en az 30 sn). Elle "Senkron döngüsü" ikisini birlikte çalıştırır.
+- SKU kuralı (`core/marketplace-sku.ts`): listelemede kayıtlı pazaryeri SKU'su varsa o, yoksa EAN barkod gönderilir; ERP varyant SKU'su ve ALT kod artık pazaryerine gitmez. Eski listelemelerde kayıtlı `externalSku` değerleri olduğu gibi kalır (ör. ERP kodu yazılmış, pazaryerinde eşleşmemiş kayıtlar için temizlik yapılmadı).
+- `reconcileStoreProducts` pazaryerindeki ürün durumunu (ON_SALE/APPROVED → ACTIVE, PENDING → PENDING_APPROVAL, reject → REJECTED) listelemeye yansıtır; durumu elle güncellemek için "Ürünleri Çek & Eşleştir" yeniden çalıştırılmalı.
+- Katalog satırı: durum etiketi gerçek duruma göre (Satışta / Onay Bekliyor / Reddedildi / Taslak), pazaryerinde canlı ama ERP'ye bağlı olmayan ürünlerde "Satışa Aç" yerine "ERP'ye Bağla", satır sığmazsa alt satıra sarar.
+
+**İçerik güncelleme (Trendyol):** `TrendyolAdapter.updateProductsBatch` → `POST /integration/product/sellers/{sid}/products/content-bulk-update` (contentId, başlık ≤100, açıklama, görsel ≤8; özellikler gönderilmez). `MarketplacePublishService.updateListingContent` ürün kartı/listeleme içeriğini gönderir; `syncListingNow(syncContent)` ve ürün kartı kaydı (`CatalogService.updateProduct` → `MARKETPLACE_CONTENT_SYNC` → `syncProductContent`) bunu çağırır. Canlı Trendyol'da henüz denenmedi; Hepsiburada/n11/Idefix içerik güncellemesi yazılmadı.
+
+**Son eklenenler:** (1) Ürün durum kontrolü otomatik: `runFetchCycle` içinde hesap başına en çok `MARKETPLACE_STATUS_INTERVAL_SECONDS` (varsayılan 900, 0=kapalı) sıklıkla `syncProductStatuses` çalışır; yalnızca ERP kaydını günceller. (2) `SHIPMENT_UPDATED` olayı canlı akış tipine eklendi. (3) Idefix `getBatchStatus` önce `POST /pim/catalog/{vid}/fast-listing-result/{batchId}` (completed/decline + hata kodu) okur, yoksa eski inventory-result. (4) n11 `updateProductsBatch`: `POST /ms/product/tasks/product-update` yalnızca açıklamayı günceller (başlık/görsel n11'e ait). İçerik güncelleme listelemesi artık yalnızca `ACTIVE` listelemeleri hedefler. Hepsiburada/Idefix içerik güncelleme, Amazon putListingsItem + iade onay/ret, Hepsiburada yeni katalog ürünü açma yazılmadı.
+
+**Bekleyenler:** değişiklikler commit edilmedi; API yeniden başlatılmalı (`npm run dev:api`); canlı hesapta doğrulama (n11 `orderLineId`/`orderItemId`, HB talep listesi cevabı, ret sebebi kodları); `SHIPMENT_UPDATED` olayının arayüzde gösterimi; Amazon `putListingsItem`; Idefix ürün durumu (`batch-result`) bağlantısı. Aşağıdaki "Henüz commit edilmemiş" bölümü eskidir.
+
+---
+
 ## 1. Mimari ve Monorepo Yapısı
 
 - **`apps/api`**: NestJS + Prisma (PostgreSQL `localhost:5433`) backend API.

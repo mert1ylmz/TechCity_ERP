@@ -46,6 +46,7 @@ import { MarketplaceWebhookController } from './webhooks/marketplace-webhook.con
     MarketplaceInvoiceService,
     MarketplaceSchedulerService,
     MarketplaceService,
+    { provide: 'MARKETPLACE_CONTENT_SYNC', useExisting: MarketplaceListingService },
   ],
   exports: [
     CredentialCryptoService,

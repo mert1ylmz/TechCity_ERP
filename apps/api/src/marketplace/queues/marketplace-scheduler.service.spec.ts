@@ -5,6 +5,7 @@ import { AdapterRegistryService } from '../core/adapter-registry.service';
 import { MarketplaceInvoiceService } from '../invoicing/marketplace-invoice.service';
 import { MarketplacePublishService } from '../listings/marketplace-publish.service';
 import { MarketplaceOrderService } from '../orders/marketplace-order.service';
+import { MarketplaceReturnService } from '../returns/marketplace-return.service';
 import { MarketplacePricingService } from '../sync/marketplace-pricing.service';
 import { MarketplaceStockService } from '../sync/marketplace-stock.service';
 import { MarketplaceOutboxService } from './marketplace-outbox.service';
@@ -20,6 +21,9 @@ describe('MarketplaceSchedulerService', () => {
   let stockSvc: { computeListingStock: jest.Mock; syncListingStock: jest.Mock };
   let pricingSvc: { computeListingPrice: jest.Mock; syncListingPrice: jest.Mock };
   let invoiceSvc: { sendInvoiceToMarketplace: jest.Mock };
+  let returnSvc: { syncReturnsFromAccount: jest.Mock };
+  let orderSvc: { syncOrdersFromAccount: jest.Mock };
+  let registry: { getAdapter: jest.Mock };
   let service: MarketplaceSchedulerService;
 
   beforeEach(() => {
@@ -43,17 +47,21 @@ describe('MarketplaceSchedulerService', () => {
     invoiceSvc = {
       sendInvoiceToMarketplace: jest.fn().mockResolvedValue({}),
     };
+    returnSvc = { syncReturnsFromAccount: jest.fn().mockResolvedValue({ createdCount: 0 }) };
+    orderSvc = { syncOrdersFromAccount: jest.fn().mockResolvedValue({ createdCount: 0 }) };
+    registry = { getAdapter: jest.fn() };
 
     service = new MarketplaceSchedulerService(
       { get: jest.fn().mockReturnValue('false') } as unknown as ConfigService,
       prisma as unknown as PrismaService,
-      { getAdapter: jest.fn() } as unknown as AdapterRegistryService,
+      registry as unknown as AdapterRegistryService,
       { pollSubmittedJobs: jest.fn().mockResolvedValue({ checked: 0, completed: 0, failed: 0, inProgress: 0 }) } as unknown as MarketplacePublishService,
-      { syncOrdersFromAccount: jest.fn() } as unknown as MarketplaceOrderService,
+      orderSvc as unknown as MarketplaceOrderService,
       outbox as unknown as MarketplaceOutboxService,
       stockSvc as unknown as MarketplaceStockService,
       pricingSvc as unknown as MarketplacePricingService,
       invoiceSvc as unknown as MarketplaceInvoiceService,
+      returnSvc as unknown as MarketplaceReturnService,
     );
   });
 
@@ -105,5 +113,115 @@ describe('MarketplaceSchedulerService', () => {
     expect(stockSvc.syncListingStock).toHaveBeenCalledWith('lst-ok', {});
     expect(outbox.markCompleted).toHaveBeenCalledWith('job-1', { drainedByScheduler: true });
     expect(outbox.recordFailure).toHaveBeenCalledWith('job-2', 'GIB timeout');
+  });
+
+  it('runCycle syncs orders and returns per account and keeps going when one fails', async () => {
+    prisma.marketplaceAccount.findMany.mockResolvedValue([
+      { id: 'acc-1', channel: MarketplaceChannel.HEPSIBURADA },
+      { id: 'acc-2', channel: MarketplaceChannel.AMAZON },
+    ]);
+    registry.getAdapter.mockImplementation((channel: MarketplaceChannel) =>
+      channel === MarketplaceChannel.AMAZON
+        ? { fetchOrders: jest.fn() }
+        : { fetchOrders: jest.fn(), fetchReturns: jest.fn() },
+    );
+    orderSvc.syncOrdersFromAccount
+      .mockRejectedValueOnce(new Error('HB sipariş hatası'))
+      .mockResolvedValueOnce({ createdCount: 2 });
+    returnSvc.syncReturnsFromAccount.mockResolvedValue({ createdCount: 3 });
+
+    const res = await service.runFetchCycle({});
+    if (!('syncedReturns' in res)) throw new Error('Döngü atlandı');
+    expect(res.skipped).toBe(false);
+    expect(stockSvc.syncListingStock).not.toHaveBeenCalled();
+    expect(outbox.markCompleted).not.toHaveBeenCalled();
+    expect(returnSvc.syncReturnsFromAccount).toHaveBeenCalledTimes(1);
+    expect(returnSvc.syncReturnsFromAccount).toHaveBeenCalledWith('acc-1', {});
+    expect(res.syncedReturns).toEqual([{ accountId: 'acc-1', channel: 'HEPSIBURADA', createdReturns: 3 }]);
+    expect(res.syncedAccounts).toEqual([{ accountId: 'acc-2', channel: 'AMAZON', createdOrders: 2 }]);
+    expect(res.errors).toEqual([{ accountId: 'acc-1', channel: 'HEPSIBURADA', error: 'HB sipariş hatası' }]);
+  });
+
+  describe('automatic timers', () => {
+    const makeService = (values: Record<string, string | undefined>) =>
+      new MarketplaceSchedulerService(
+        { get: jest.fn((key: string) => values[key]) } as unknown as ConfigService,
+        prisma as unknown as PrismaService,
+        registry as unknown as AdapterRegistryService,
+        { pollSubmittedJobs: jest.fn().mockResolvedValue({ checked: 0, completed: 0, failed: 0, inProgress: 0 }) } as unknown as MarketplacePublishService,
+        orderSvc as unknown as MarketplaceOrderService,
+        outbox as unknown as MarketplaceOutboxService,
+        stockSvc as unknown as MarketplaceStockService,
+        pricingSvc as unknown as MarketplacePricingService,
+        invoiceSvc as unknown as MarketplaceInvoiceService,
+        returnSvc as unknown as MarketplaceReturnService,
+      );
+
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it('fetches orders and returns by default without pushing stock or price', async () => {
+      const svc = makeService({});
+      const fetchSpy = jest.spyOn(svc, 'runFetchCycle').mockResolvedValue({ skipped: false } as never);
+      const pushSpy = jest.spyOn(svc, 'runPushCycle').mockResolvedValue({ skipped: false } as never);
+      svc.onModuleInit();
+      jest.advanceTimersByTime(61_000);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(pushSpy).not.toHaveBeenCalled();
+      svc.onModuleDestroy();
+    });
+
+    it('starts the push cycle only when MARKETPLACE_AUTO_SYNC_ENABLED is true', () => {
+      const svc = makeService({ MARKETPLACE_AUTO_FETCH_ENABLED: 'false', MARKETPLACE_AUTO_SYNC_ENABLED: 'true' });
+      const fetchSpy = jest.spyOn(svc, 'runFetchCycle').mockResolvedValue({ skipped: false } as never);
+      const pushSpy = jest.spyOn(svc, 'runPushCycle').mockResolvedValue({ skipped: false } as never);
+      svc.onModuleInit();
+      jest.advanceTimersByTime(61_000);
+      expect(pushSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      svc.onModuleDestroy();
+    });
+  });
+
+  describe('automatic product status check', () => {
+    const build = (values: Record<string, string | undefined>, syncProductStatuses: jest.Mock) =>
+      new MarketplaceSchedulerService(
+        { get: jest.fn((key: string) => values[key]) } as unknown as ConfigService,
+        prisma as unknown as PrismaService,
+        registry as unknown as AdapterRegistryService,
+        { pollSubmittedJobs: jest.fn(), syncProductStatuses } as unknown as MarketplacePublishService,
+        orderSvc as unknown as MarketplaceOrderService,
+        outbox as unknown as MarketplaceOutboxService,
+        stockSvc as unknown as MarketplaceStockService,
+        pricingSvc as unknown as MarketplacePricingService,
+        invoiceSvc as unknown as MarketplaceInvoiceService,
+        returnSvc as unknown as MarketplaceReturnService,
+      );
+
+    beforeEach(() => {
+      prisma.marketplaceAccount.findMany.mockResolvedValue([{ id: 'acc-1', channel: MarketplaceChannel.TRENDYOL }]);
+      registry.getAdapter.mockReturnValue({});
+    });
+
+    it('checks product statuses once per interval and only reads (no stock/price push)', async () => {
+      const syncProductStatuses = jest.fn().mockResolvedValue({});
+      const svc = build({}, syncProductStatuses);
+      await svc.runFetchCycle({});
+      await svc.runFetchCycle({});
+      expect(syncProductStatuses).toHaveBeenCalledTimes(1);
+      expect(syncProductStatuses).toHaveBeenCalledWith('acc-1', {});
+      expect(stockSvc.syncListingStock).not.toHaveBeenCalled();
+    });
+
+    it('can be switched off and reports failures without stopping the cycle', async () => {
+      const off = jest.fn();
+      await build({ MARKETPLACE_STATUS_INTERVAL_SECONDS: '0' }, off).runFetchCycle({});
+      expect(off).not.toHaveBeenCalled();
+
+      const failing = jest.fn().mockRejectedValue(new Error('Trendyol 429'));
+      const res = await build({}, failing).runFetchCycle({});
+      if (!('errors' in res)) throw new Error('Döngü atlandı');
+      expect(res.errors).toEqual([{ accountId: 'acc-1', channel: 'TRENDYOL', error: 'Durum kontrolü: Trendyol 429' }]);
+    });
   });
 });

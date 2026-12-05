@@ -1,7 +1,7 @@
 # ERP Pazaryeri Entegrasyonu
 ## Teknik Analiz, Resmî API Kuralları ve Uygulama Tasarım Dokümanı
 
-**Sürüm:** 1.2 (20 Bölümlük Yapılandırılmış Sürüm + Ek B doğrulama bulguları)  
+**Sürüm:** 1.3 (20 Bölümlük Yapılandırılmış Sürüm + Ek B doğrulama bulguları + Ek C uygulama durumu)  
 **Araştırma tarihi:** 4 Aralık 2026 · **Sürüm 1.2 doğrulaması:** 4 Aralık 2026 (resmî dokümanlar, yerleşik tarayıcı ile okundu)  
 **Kapsam:** Trendyol, Hepsiburada, Amazon Selling Partner API (SP-API), n11, idefix  
 **Hedef:** Mevcut ERP'ye merkezi, güvenilir, izlenebilir ve mümkün olduğunca otomatik çalışan pazaryeri yönetim katmanı eklemek.
@@ -420,7 +420,9 @@ Güncel ürün V2 servis listesinde örnek operasyonlar:
 - Teslimat bilgisi güncelleme: `POST /integration/product/sellers/{sellerId}/products/delivery-info-bulk-update`
 - Stok/fiyat: `POST /integration/inventory/sellers/{sellerId}/products/price-and-inventory`
 - Batch sonuç: `GET /integration/product/sellers/{sellerId}/products/batch-requests/{batchRequestId}`
-- **Kargo takip no (v3, doğrulandı):** `PUT /integration/order/sellers/{sellerId}/shipment-packages/{packageId}/tracking-details`. Header: `storeFrontCode`. Gövde: `cargoSenderNumber`, `providerCode` (zorunlu), `returnTrackingNumber` (yalnızca Avrupa). Yalnızca Picking, Invoiced, Shipped statüsünde güncellenir. v2 `update-tracking-number` ucu DEPRECATED.
+- **Paket statüsü (Türkiye, doğrulandı, sürüm 1.3 düzeltmesi):** `PUT /integration/order/sellers/{sellerId}/shipment-packages/{packageId}`. Gövde: `{lines:[{lineId,quantity}], params:{invoiceNumber?}, status:"Picking"|"Invoiced"}`. `Invoiced` için fatura numarası zorunludur. Satıcı takip numarası göndermez; gönderim `getShipmentPackages` içindeki `cargoTrackingNumber` ile yapılır.
+- **Tedarik edememe (iptal):** `PUT .../shipment-packages/{packageId}/items/unsupplied`. Gövde: `{lines:[{lineId,quantity}], reasonId}`; sebepler 500–506 (500 = stok tükendi). Paket bozulur, aynı orderNumber altında yeni paket oluşur.
+- **Not (sürüm 1.3):** Önceki sürümlerde Türkiye için yazılan `.../tracking-details` (v3) ucu uluslararası pazaryeri dokümanına aittir; Türkiye entegrasyonunda kullanılmaz. Kodda Trendyol adaptörü takip numarası göndermez.
 - **Model uyarısı:** Mayıs 2025 duyurusuna göre Aras Cargo satıcı ödemeli akışta takip no servisi kapatılmış ve `getShipmentPackages` içindeki `cargoTrackingNumber` kullanılmaya başlanmıştır. Kargo firmasına göre hangi modelin geçerli olduğu canlı hesapta doğrulanmadan kodlanmamalıdır.
 - **Seller-pays kargo kodları (doğrulandı, Avrupa):** DHL=`DHLMP`, Hermes=`HERMESMP`, DHL Express=`DHLEXPMP`, DPD=`DPDMP`. Aras Cargo bu tabloda yer almıyor. Trendyol changelog'u (08.05.2025): Aras Kargo satıcı öder modelinde `updateTrackingNumber` kapatıldı; paketler `getShipmentPackages` içindeki `cargoTrackingNumber` ile kargo firmasına teslim edilir, entegrasyon 30.06.2025 itibarıyla bu modele geçirilmelidir. Sendeo, 30.12.2024 itibarıyla Kolay Gelsin ile değiştirildi.
 - **Ek v3 uçları (doğrulandı, başlık düzeyinde):** Change Cargo Provider, Notify Deci and Box Quantity, Webhook (Shipment Packages), Getting Common Label, Rejected Package Update Tracking Number.
@@ -755,9 +757,9 @@ Bilinmeyen dış statüler kaybolmamalı; ham statü saklanmalı ve manuel incel
 
 | Pazaryeri | Kargo takip bildirimi | Sipariş/paket statü bildirimi | İptal |
 |---|---|---|---|
-| Trendyol | `PUT .../shipment-packages/{packageId}/tracking-details` (v3); modele göre değişir; providerCode: DHLMP, HERMESMP, DHLEXPMP, DPDMP | Paket statüleri `getShipmentPackages` ile okunur | Okuma |
+| Trendyol | Takip numarası gönderilmez (`cargoTrackingNumber` Trendyol'dan okunur) | `PUT .../shipment-packages/{packageId}` (Picking, Invoiced) | `PUT .../items/unsupplied` (sebep 500–506) |
 | Hepsiburada | `POST .../packages/merchantid/{id}/packagenumber/{no}/intransit` | Webhook (HB → satıcı): Packages, Intransit, Deliver, Undeliver, Unpack | Webhook (Order Cancel) + satıcı "İptal Bilgisi Gönderme" |
-| Idefix | `POST .../{shipmentId}/update-tracking-number` | `update-shipment-status` (picking, invoiced) | İptal sebep listesi var; iptal ucu doğrulanmadı |
+| Idefix | `POST .../{shipmentId}/update-tracking-number` (yalnızca satıcının kendi kargo anlaşması) | `update-shipment-status` (picking, invoiced) | `POST .../{shipmentId}/unsupplied` (`reasons/noship`, 500 = stok tükendi) |
 | n11 | Güncelleme ucu bulunamadı (yalnızca okuma) | `PUT /rest/order/v1/update` (Picking) | ClaimCancelPartial (kalem/adet bazlı) |
 | Amazon | Merchant Fulfillment (kısıtlı rol gerekli) + shipment tracking notifications | Orders "Confirm the shipment status" | Merchant Fulfillment "Cancel a shipment" |
 
@@ -1007,7 +1009,7 @@ Bu ek, sürüm 1.1'de "destekleniyor/desteklenmiyor" olarak yazılan ya da varsa
 
 | Konu | Platform | Durum | Not |
 |---|---|---|---|
-| Kargo takip güncelleme | Trendyol | Doğrulandı (v3) | v2 DEPRECATED; model/kargo firması uyarısı var |
+| Kargo takip güncelleme | Trendyol | Düzeltildi (sürüm 1.3) | Türkiye'de takip numarası gönderilmez; Picking/Invoiced statüsü bildirilir. v3 `tracking-details` uluslararası pazaryerine aittir |
 | Kargo takip bildirimi | Hepsiburada | Doğrulandı | `intransit` ucu; sürüm 1.1'deki "yok" ifadesi hatalıydı |
 | Kargo takip bildirimi | Idefix | Doğrulandı | `update-tracking-number` ve statü ucu |
 | Kargo bildirimi | n11 | Doğrulandı (takip güncelleme ucu yok) | Toplama talebi (`collectionRequest`) ile firma kodu, koli ve desi |
@@ -1028,14 +1030,31 @@ Bu ek, sürüm 1.1'de "destekleniyor/desteklenmiyor" olarak yazılan ya da varsa
 | Kargo kapsamı (Aras) | Trendyol | Doğrulandı (changelog 08.05.2025) | `updateTrackingNumber` kapalı; `cargoTrackingNumber` ile teslim |
 
 **Plan değişiklikleri (sürüm 1.2, kullanıcı onayı 4 Aralık 2026):**
-1. Kargo: HB `intransit` ve Idefix tracking ucu, Trendyol v3 ucu ile birlikte kargo bildirim adaptörü.
-2. İade: n11 ReturnService ve Idefix decline akışı ilk sprintte; HB kabul/ret doğrulanana kadar HB iade kararı panelde kalır.
+1. Kargo: HB `intransit` ve Idefix tracking ucu ile kargo bildirim adaptörü; Trendyol ve Idefix için Picking/Invoiced, n11 için Picking onayı (sürüm 1.3: Trendyol v3 ucu kapsam dışı).
+2. İade: n11 ReturnService, Idefix decline ve HB kabul/ret akışları adaptörlerde uygulandı (sürüm 1.3).
 3. İptal: HB webhook (gelen) ve n11 parçalı iptal (giden) ayrı modellenir.
 4. Sipariş: HB için webhook alıcısı; polling yedek.
 5. Amazon: onaylandı — putListingsItem ve Merchant Fulfillment değerlendirme kapsamında. Merchant Fulfillment için `Direct-to-Consumer Shipping (Restricted)` rolü başvurusu gerekir; başvuru sonucu beklenirken yalnızca ilan oluşturma ilerletilebilir.
 6. Yayın doğrulaması: n11 product-query ve Idefix durum ucu, Trendyol getProductStatus ile birlikte genel doğrulama katmanı.
 
 **Kalan belirsizlikler:** Amazon Merchant Fulfillment rol onayının süresi (resmî sayfalarda belirtilmiyor) ve Amazon'un PII veri kullanım formunun içeriği. Bu iki madde yalnızca Amazon hesabınızda başvuru yapılarak kapanır.
+
+## Ek C: Uygulama Durumu (sürüm 1.3, 5 Aralık 2026)
+
+Backend adaptörlerde uygulananlar (`apps/api/src/marketplace/adapters`):
+
+| Konu | Trendyol | Hepsiburada | Idefix | n11 |
+|---|---|---|---|---|
+| Hazırlanıyor / Faturalandı | `updatePackageStatus` | Yok | `update-shipment-status` | Yalnızca Picking (`PUT /rest/order/v1/update`) |
+| Kargo bildirimi | Yok (Trendyol takip numarasını verir) | `intransit` | `update-tracking-number` (kendi kargo) | Yok |
+| Satıcıdan iptal | `unsupplied` | `cancelbymerchant` | `unsupplied` | SOAP `ClaimCancelPartial` |
+| İade listesi | `getClaims` (`claimItems`) | `claims/merchantId` | `claim-list` | SOAP `ClaimReturnList` |
+| İade onay / ret | `approve` / `issue` | `accept` / `reject` (açıklama zorunlu) | `claim-approve` / `claim-decline-request` (sayısal sebep) | SOAP `ClaimReturnApprove` / `ClaimReturnDeny` (sayısal sebep ve açıklama zorunlu) |
+| Ürün durumu | Barkod sorgusu (10 sn'de 45 istek) | Mevcut | Henüz bağlı değil | `product-query` |
+
+Ayrıca: Hepsiburada webhook alıcısı (`/api/marketplace/webhooks/hepsiburada/:accountId`, Basic Auth), sayfalı sipariş çekme, `MarketplaceShipment.notifyError` ve `trackingUrl`, `POST /marketplace/packages/:id/notify-shipment` ve `POST /marketplace/orders/:id/push-status` uçları.
+
+**Canlı hesapta doğrulanacaklar:** n11 REST `orderLineId` ile SOAP `orderItemId` aynı değer mi; Hepsiburada talep listesi cevap yapısı (resmî örnek yok); n11 iade onayında doküman örneği `claimCancelId`, WSDL `claimReturnId` gösteriyor (kod WSDL'e göre yazıldı). Amazon `putListingsItem` ve Idefix ürün durumu bağlantısı henüz uygulanmadı.
 
 ## Ek: Resmî Dokümantasyon Referansları
 

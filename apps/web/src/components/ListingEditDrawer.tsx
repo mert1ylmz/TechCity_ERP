@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
+import { describePublishResult, PublishResponse } from '../utils/publishResult';
 import { ChannelEmblem } from './MarketplaceEmblems';
 
 interface PayloadDetail {
@@ -167,13 +168,15 @@ export function ListingEditDrawer({
     if (!listingId) return;
     setBusy(true);
     try {
-      await api(`/marketplace/listings/${listingId}/publish`, {
+      const res = await api<PublishResponse>(`/marketplace/listings/${listingId}/publish`, {
         method: 'POST',
         body: JSON.stringify({ softLaunchZeroStock: false }),
       });
       await qc.invalidateQueries({ queryKey: ['mp-listing-payload', listingId] });
       onChanged();
-      onNotice('🚀 Ürün pazaryerinde satışa açıldı.');
+      const result = describePublishResult('Ürün', res);
+      if (result.tone === 'error') onError(result.text);
+      else onNotice(result.text);
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Satışa açma başarısız');
     } finally {

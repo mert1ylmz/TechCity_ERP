@@ -48,7 +48,7 @@ export class MarketplaceOrderService {
       take,
       include: {
         account: { select: { id: true, channel: true, storeName: true } },
-        packages: true,
+        packages: { include: { shipment: true } },
         items: {
           include: {
             listing: { select: { id: true, allowedGrades: true, equivalenceGroupId: true } },

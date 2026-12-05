@@ -1,4 +1,5 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
 import { BarcodeType, Prisma, ProductStatus } from '@prisma/client';
 import { BARCODE_TYPE_TR, detectBarcodeType, isValidGs1, normalizeBarcode } from '@techcity/shared';
 import * as ExcelJS from 'exceljs';
@@ -131,7 +132,37 @@ export class CatalogService {
     private audit: AuditService,
     private hb: HepsiburadaService,
     @Optional() private equivalence?: EquivalenceService,
+    @Optional() private moduleRef?: ModuleRef,
   ) {}
+
+  private readonly logger = new Logger(CatalogService.name);
+
+  /**
+   * Ürün kartı içeriği (ad, açıklama, görseller) değişince pazaryeri listelemelerini arka planda günceller.
+   * Pazaryeri modülü kayıtlı değilse veya hata olursa kart kaydı etkilenmez.
+   */
+  private notifyMarketplaceContentChanged(
+    ctx: AuditContext,
+    productId: string,
+    changed: { title?: boolean; description?: boolean; images?: boolean },
+  ) {
+    if (process.env.NODE_ENV === 'test' || !this.moduleRef) return;
+    type ChangedContent = { title?: boolean; description?: boolean; images?: boolean };
+    let svc:
+      | { syncProductContent?: (id: string, ctx: AuditContext, changed?: ChangedContent) => Promise<unknown> }
+      | undefined;
+    try {
+      svc = this.moduleRef.get('MARKETPLACE_CONTENT_SYNC', { strict: false });
+    } catch {
+      return;
+    }
+    if (!svc?.syncProductContent) return;
+    void svc.syncProductContent(productId, ctx, changed).catch((err: unknown) => {
+      this.logger.warn(
+        `Pazaryeri içerik güncellemesi başarısız (${productId}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+  }
 
   // ── Marka / Kategori ──
   listBrands() {
@@ -1142,7 +1173,7 @@ export class CatalogService {
     const { version, serialPolicy: _ignoredSerialPolicy, ...changes } = dto;
     await this.ensureBrandAndCategory(changes.brandId, changes.categoryId);
 
-    return this.prisma.$transaction(async (tx) => {
+    const updatedProduct = await this.prisma.$transaction(async (tx) => {
       const old = await tx.product.findUnique({ where: { id }, include: productInclude });
       if (!old) throw new NotFoundException('Ürün bulunamadı');
       if (old.status === 'ARCHIVED') throw new BadRequestException('Arşivlenmiş ürün düzenlenemez');
@@ -1190,6 +1221,20 @@ export class CatalogService {
       await this.audit.log(ctx, 'UPDATE', 'Product', id, old, fresh, tx);
       return fresh;
     });
+
+    if (
+      changes.name !== undefined ||
+      changes.description !== undefined ||
+      changes.imageUrl !== undefined ||
+      changes.images !== undefined
+    ) {
+      this.notifyMarketplaceContentChanged(ctx, id, {
+        title: changes.name !== undefined,
+        description: changes.description !== undefined,
+        images: changes.imageUrl !== undefined || changes.images !== undefined,
+      });
+    }
+    return updatedProduct;
   }
 
   /** Türkçe Katalog Zekası ile doldurulan ürün kartının kullanıcı tarafından kontrol edilip onaylanmasını kaydeder. */

@@ -28,6 +28,7 @@ import {
   NormalizedCatalogPayload,
   NormalizedOfferPayload,
 } from '../interfaces/marketplace.interfaces';
+import { pickChannelCode, resolveMarketplaceSku } from '../core/marketplace-sku';
 import { MarketplaceOutboxService } from '../queues/marketplace-outbox.service';
 import { MarketplacePricingService } from '../sync/marketplace-pricing.service';
 import { MarketplaceStockService } from '../sync/marketplace-stock.service';
@@ -121,10 +122,9 @@ export class MarketplacePublishService {
 
     const verifiedBarcode = refVariant.barcodes.find((b) => b.verified)?.code;
     const effectiveBarcode = listing.externalBarcode || verifiedBarcode || refVariant.barcodes[0]?.code;
-    const effectiveSku =
-      listing.externalSku || listing.equivalenceGroup?.altCode || refVariant.sku;
+    const effectiveSku = resolveMarketplaceSku(listing, effectiveBarcode);
 
-    if (!effectiveSku) blockers.push('Pazaryeri SKU (stockCode) tanımlı değil.');
+    if (!effectiveSku) blockers.push('Pazaryeri SKU (stockCode) veya barkod tanımlı değil.');
     if (!effectiveBarcode) blockers.push('Barkod tanımlı değil.');
     if (!verifiedBarcode && !listing.externalBarcode) {
       warnings.push('Doğrulanmış (verified) barkod bulunamadı; ilk barkod kullanılacak.');
@@ -159,9 +159,22 @@ export class MarketplacePublishService {
         );
       }
 
+      // Hepsiburada'da teklifin satıcı stok kodu ERP/Amazon kodu olmaz: kayıtlı pazaryeri kodu yoksa EAN kullanılır.
+      const offerSku =
+        listing.account.channel === MarketplaceChannel.HEPSIBURADA &&
+        [refVariant.sku, listing.equivalenceGroup?.altCode].some((c) => c && c === effectiveSku)
+          ? effectiveBarcode || effectiveSku
+          : effectiveSku;
+
       const offerPreview: NormalizedOfferPayload = {
-        externalProductId: listing.externalProductId || effectiveBarcode || '',
-        externalSku: effectiveSku || '',
+        // Kart üzerinde bu pazaryeri için kod girilmişse (ör. Hepsiburada SKU) teklif o koda bağlanır.
+        externalProductId:
+          (listing.externalProductId && listing.externalProductId !== effectiveBarcode ? listing.externalProductId : '') ||
+          pickChannelCode(listing.account.channel, refVariant.barcodes) ||
+          listing.externalProductId ||
+          effectiveBarcode ||
+          '',
+        externalSku: offerSku || '',
         barcode: effectiveBarcode || '',
         title: product.name,
         salePrice: priceCalc.computedPrice,
@@ -465,6 +478,24 @@ export class MarketplacePublishService {
     const adapter = this.registry.getAdapter(listing.account.channel);
     const idempotencyKey = `publish:${listing.id}:v${listing.stockVersion}:${Date.now()}`;
 
+    // Pazaryerinde zaten satıştaki ürün yeniden oluşturulmaz (aynı barkod hatası ürünü "reddedildi" yapıyordu).
+    if (
+      listing.listingStatus === MarketplaceListingStatus.ACTIVE &&
+      listing.externalProductId &&
+      !(await this.isStaleActive(listing.id))
+    ) {
+      await this.prisma.marketplaceListing.update({ where: { id: listing.id }, data: { isEnabled: true } });
+      return {
+        listingId: listing.id,
+        publishMode: validation.publishMode,
+        alreadyLive: true,
+        listingStatus: MarketplaceListingStatus.ACTIVE,
+        statusReason: undefined as string | undefined,
+        batchResult: { syncJobId: '', externalBatchId: '', submittedCount: 0, status: 'SUBMITTED' as const },
+        warnings: [...validation.warnings, 'Ürün pazaryerinde zaten satışta; yeniden yayınlanmadı. Stok/fiyat için "Şimdi Güncelle" kullanın.'],
+      };
+    }
+
     if (validation.publishMode === MarketplacePublishMode.CATALOG_MATCH) {
       const offer = validation.offerPreview;
       if (!offer) {
@@ -512,13 +543,7 @@ export class MarketplacePublishService {
 
       if (res.status === 'FAILED') {
         const errMsg = res.errorMessage || 'Mod A teklif gönderimi başarısız oldu.';
-        await this.prisma.marketplaceListing.update({
-          where: { id: listing.id },
-          data: {
-            listingStatus: MarketplaceListingStatus.REJECTED,
-            lastError: errMsg,
-          },
-        });
+        await this.recordPublishFailure(listing, errMsg);
         throw new BadRequestException(`${errMsg} — API loglarını inceleyin.`);
       }
 
@@ -527,7 +552,10 @@ export class MarketplacePublishService {
         data: {
           isEnabled: true,
           publishMode: MarketplacePublishMode.CATALOG_MATCH,
-          listingStatus: MarketplaceListingStatus.ACTIVE,
+          // Teklif toplu işlemle iletilir; canlı olduğu pazaryerinden doğrulanana kadar onay bekliyor sayılır.
+          listingStatus: res.externalBatchId
+            ? MarketplaceListingStatus.PENDING_APPROVAL
+            : MarketplaceListingStatus.ACTIVE,
           externalProductId: offer.externalProductId || listing.externalProductId,
           externalSku: offer.externalSku,
           externalBarcode: offer.barcode,
@@ -545,6 +573,8 @@ export class MarketplacePublishService {
         syncJobId: res.syncJobId,
       });
 
+      const verified = await this.verifyListingWithPlatform(listing.id, res.externalBatchId || undefined);
+
       this.events?.emit({
         type: 'LISTING_PUBLISHED',
         channel: listing.account.channel,
@@ -561,12 +591,113 @@ export class MarketplacePublishService {
         publishMode: MarketplacePublishMode.CATALOG_MATCH,
         batchResult: res,
         warnings: validation.warnings,
+        listingStatus: verified?.listingStatus ?? (res.externalBatchId ? MarketplaceListingStatus.PENDING_APPROVAL : MarketplaceListingStatus.ACTIVE),
+        statusReason: verified?.reason,
       };
     }
 
     if (!validation.payloadPreview) {
       throw new BadRequestException(validation.blockers.join(' | '));
     }
+    // Ürün pazaryerinde zaten varsa yeniden oluşturulmaz (Trendyol: "tekrarlı ürün oluşturma isteği atılamaz").
+    // Stoğu bitip kapanan ürün yeniden açılırken yalnızca stok ve fiyat gönderilir.
+    const onPlatform = await this.fetchPlatformStatus(listing.id);
+    if (onPlatform && onPlatform.status !== 'UNKNOWN') {
+      const payload = validation.payloadPreview;
+      if (onPlatform.status === 'REJECTED') {
+        const reason = onPlatform.reason || 'Pazaryeri ürünü reddetti (belge/onay gerekli olabilir)';
+        await this.prisma.marketplaceListing.update({
+          where: { id: listing.id },
+          data: { listingStatus: MarketplaceListingStatus.REJECTED, lastError: reason },
+        });
+        throw new BadRequestException(
+          `Ürün pazaryerinde reddedilmiş durumda: ${reason}. Sorun giderilmeden yeniden gönderilemez.`,
+        );
+      }
+      if (onPlatform.status === 'PENDING') {
+        await this.prisma.marketplaceListing.update({
+          where: { id: listing.id },
+          data: {
+            isEnabled: true,
+            listingStatus: MarketplaceListingStatus.PENDING_APPROVAL,
+            lastError: onPlatform.reason ?? null,
+          },
+        });
+        return {
+          listingId: listing.id,
+          publishMode: MarketplacePublishMode.NEW_CATALOG,
+          batchResult: { syncJobId: '', externalBatchId: '', submittedCount: 0, status: 'SUBMITTED' as const },
+          warnings: [...validation.warnings, 'Ürün pazaryerinde onay sürecinde; yeniden gönderilmedi.'],
+          listingStatus: MarketplaceListingStatus.PENDING_APPROVAL,
+          statusReason: onPlatform.reason,
+        };
+      }
+      if (!adapter.pushStockBatch || !adapter.pushPriceBatch) {
+        throw new BadRequestException(
+          `${listing.account.channel} pazaryerinde ürün zaten var; adapter stok/fiyat güncellemeyi desteklemediği için yeniden açılamadı.`,
+        );
+      }
+      const stockRes = await adapter.pushStockBatch(
+        listing.accountId,
+        [{ externalSku: payload.externalSku, barcode: payload.barcode, quantity: payload.quantity }],
+        `${idempotencyKey}:stock`,
+      );
+      const priceRes = await adapter.pushPriceBatch(
+        listing.accountId,
+        [
+          {
+            externalSku: payload.externalSku,
+            barcode: payload.barcode,
+            salePrice: payload.salePrice,
+            listPrice: payload.listPrice,
+            currency: 'TRY',
+          },
+        ],
+        `${idempotencyKey}:price`,
+      );
+      if (stockRes.status === 'FAILED' || priceRes.status === 'FAILED') {
+        const errMsg = stockRes.errorMessage || priceRes.errorMessage || 'Stok/fiyat güncellemesi başarısız oldu.';
+        await this.recordPublishFailure(listing, errMsg);
+        throw new BadRequestException(`${errMsg} — API loglarını inceleyin.`);
+      }
+      await this.prisma.marketplaceListing.update({
+        where: { id: listing.id },
+        data: {
+          isEnabled: true,
+          listingStatus: MarketplaceListingStatus.ACTIVE,
+          externalSku: payload.externalSku,
+          externalBarcode: payload.barcode,
+          lastSyncedStock: payload.quantity,
+          lastSyncedPrice: payload.salePrice,
+          lastSyncedAt: new Date(),
+          lastError: null,
+        },
+      });
+      await this.audit.log(auditCtx, 'MARKETPLACE_LISTING_REOPEN', 'MarketplaceListing', listing.id, undefined, {
+        publishMode: MarketplacePublishMode.NEW_CATALOG,
+        quantity: payload.quantity,
+        syncJobIds: [stockRes.syncJobId, priceRes.syncJobId],
+      });
+      this.events?.emit({
+        type: 'LISTING_PUBLISHED',
+        channel: listing.account.channel,
+        accountId: listing.accountId,
+        storeName: listing.account.storeName,
+        listingId: listing.id,
+        remainingStock: payload.quantity,
+        title: 'Ürün Yeniden Satışa Açıldı',
+        message: `${payload.externalSku} (${listing.account.storeName} · ${listing.account.channel}) stok ve fiyat güncellenerek yeniden satışa açıldı.`,
+      });
+      return {
+        listingId: listing.id,
+        publishMode: MarketplacePublishMode.NEW_CATALOG,
+        batchResult: stockRes,
+        warnings: validation.warnings,
+        listingStatus: MarketplaceListingStatus.ACTIVE,
+        statusReason: undefined as string | undefined,
+      };
+    }
+
     if (!adapter.createProductsBatch) {
       throw new BadRequestException(`${listing.account.channel} adapter'ı ürün oluşturmayı desteklemiyor.`);
     }
@@ -579,13 +710,7 @@ export class MarketplacePublishService {
 
     if (res.status === 'FAILED') {
       const errMsg = res.errorMessage || 'Ürün oluşturma batch gönderimi başarısız oldu.';
-      await this.prisma.marketplaceListing.update({
-        where: { id: listing.id },
-        data: {
-          listingStatus: MarketplaceListingStatus.REJECTED,
-          lastError: errMsg,
-        },
-      });
+      await this.recordPublishFailure(listing, errMsg);
       throw new BadRequestException(`${errMsg} — API loglarını inceleyin.`);
     }
 
@@ -610,6 +735,8 @@ export class MarketplacePublishService {
       syncJobId: res.syncJobId,
     });
 
+    const verified = await this.verifyListingWithPlatform(listing.id, res.externalBatchId || undefined);
+
     this.events?.emit({
       type: 'LISTING_PUBLISHED',
       channel: listing.account.channel,
@@ -626,7 +753,187 @@ export class MarketplacePublishService {
       publishMode: MarketplacePublishMode.NEW_CATALOG,
       batchResult: res,
       warnings: validation.warnings,
+      listingStatus: verified?.listingStatus ?? MarketplaceListingStatus.PENDING_APPROVAL,
+      statusReason: verified?.reason,
     };
+  }
+
+  /**
+   * Ürün kartındaki (veya listeleme düzenlemesindeki) başlık, açıklama ve görselleri pazaryerindeki mevcut ürüne gönderir.
+   * Kategori eşleştirmesi/özellik gerektirmez; ürün pazaryerinde zaten var olmalıdır (externalProductId dolu).
+   */
+  async updateListingContent(listingId: string, auditCtx: AuditContext) {
+    const listing = await this.prisma.marketplaceListing.findUnique({
+      where: { id: listingId },
+      include: {
+        account: true,
+        variant: { include: { product: true, barcodes: true } },
+        equivalenceGroup: {
+          include: { variants: { include: { product: true, barcodes: true } } },
+        },
+      },
+    });
+    if (!listing) throw new NotFoundException(`Listeleme bulunamadı: ${listingId}`);
+
+    const adapter = this.registry.getAdapter(listing.account.channel);
+    if (!adapter.updateProductsBatch) {
+      throw new BadRequestException(
+        `${listing.account.channel} için içerik güncelleme henüz desteklenmiyor; içeriği satıcı panelinden güncelleyin.`,
+      );
+    }
+    const refVariant =
+      listing.variant ??
+      listing.equivalenceGroup?.variants.find((v) => v.id === listing.equivalenceGroup?.masterVariantId) ??
+      listing.equivalenceGroup?.variants[0];
+    if (!refVariant) throw new BadRequestException('Listeleme için kaynak varyant bulunamadı.');
+
+    const product = refVariant.product;
+    const custom = ((listing.customPayloadJson ?? {}) as Record<string, unknown>) || {};
+    const customTitle = typeof custom.title === 'string' ? custom.title.trim() : '';
+    const customDescription = typeof custom.description === 'string' ? custom.description.trim() : '';
+    const customImages = Array.isArray(custom.images)
+      ? custom.images.filter((u): u is string => typeof u === 'string' && Boolean(u.trim()))
+      : [];
+    const images = (customImages.length > 0 ? customImages : [product.imageUrl, ...(product.images ?? [])])
+      .filter((u): u is string => Boolean(u?.trim()))
+      .filter((u, idx, arr) => arr.indexOf(u) === idx)
+      .filter((u) => /^https:\/\//i.test(u))
+      .slice(0, 8);
+
+    const title = customTitle || product.name;
+    const barcode = listing.externalBarcode || refVariant.barcodes.find((b) => b.verified)?.code || refVariant.barcodes[0]?.code || '';
+    const idempotencyKey = `content:${listing.id}:${Date.now()}`;
+    const res = await adapter.updateProductsBatch(
+      listing.accountId,
+      [
+        {
+          externalProductId: listing.externalProductId ?? '',
+          externalSku: listing.externalSku || barcode,
+          barcode,
+          title,
+          description: customDescription || product.description || title,
+          images,
+        },
+      ],
+      idempotencyKey,
+    );
+
+    if (res.status === 'FAILED') {
+      const errMsg = res.errorMessage || 'İçerik güncelleme isteği başarısız oldu.';
+      await this.prisma.marketplaceListing.update({ where: { id: listing.id }, data: { lastError: errMsg } });
+      throw new BadRequestException(`${errMsg} — API loglarını inceleyin.`);
+    }
+
+    await this.prisma.marketplaceListing.update({
+      where: { id: listing.id },
+      data: { lastError: null, lastSyncedAt: new Date() },
+    });
+    await this.audit.log(auditCtx, 'MARKETPLACE_LISTING_CONTENT_UPDATE', 'MarketplaceListing', listing.id, undefined, {
+      channel: listing.account.channel,
+      externalBatchId: res.externalBatchId,
+      imageCount: images.length,
+    });
+    return { listingId: listing.id, batchResult: res };
+  }
+
+  /** Başarısız yayın denemesi, zaten satışta/onay bekleyen ürünü "reddedildi"ye çevirmez; yalnızca hatayı kaydeder. */
+  private async recordPublishFailure(
+    listing: { id: string; listingStatus: MarketplaceListingStatus },
+    errMsg: string,
+  ) {
+    const keepStatus =
+      listing.listingStatus === MarketplaceListingStatus.ACTIVE ||
+      listing.listingStatus === MarketplaceListingStatus.PENDING_APPROVAL;
+    await this.prisma.marketplaceListing.update({
+      where: { id: listing.id },
+      data: {
+        ...(keepStatus ? {} : { listingStatus: MarketplaceListingStatus.REJECTED }),
+        lastError: errMsg,
+      },
+    });
+  }
+
+  /** Gönderim takip sonucu hemen başarısız çıktıysa (ör. HB: barkod katalogda yok) ürün reddedildi olarak işaretlenir. */
+  private async verifyBatchResult(
+    listingId: string,
+    batchId: string,
+  ): Promise<{ listingStatus: MarketplaceListingStatus; reason?: string } | null> {
+    try {
+      const l = await this.prisma.marketplaceListing.findUnique({
+        where: { id: listingId },
+        include: { account: true },
+      });
+      if (!l) return null;
+      const adapter = this.registry.getAdapter(l.account.channel);
+      if (!adapter.getBatchStatus) return null;
+      const st = await adapter.getBatchStatus(l.accountId, batchId);
+      if (st.status !== 'COMPLETED') return null;
+      const failed = st.itemResults.find((i) => !i.success);
+      if (!failed) return null;
+      const reason = failed.errorMessage || 'Pazaryeri aktarımı başarısız oldu';
+      await this.prisma.marketplaceListing.update({
+        where: { id: listingId },
+        data: { listingStatus: MarketplaceListingStatus.REJECTED, lastError: reason },
+      });
+      return { listingStatus: MarketplaceListingStatus.REJECTED, reason };
+    } catch {
+      return null;
+    }
+  }
+
+  /** ACTIVE kaydın pazaryerinde gerçekten reddedilmiş/kapalı olup olmadığını sorar (yalnızca doğrulanabiliyorsa). */
+  private async isStaleActive(listingId: string): Promise<boolean> {
+    const status = await this.fetchPlatformStatus(listingId);
+    return status?.status === 'REJECTED' || status?.status === 'PAUSED' || status?.status === 'NOT_LISTED';
+  }
+
+  private async fetchPlatformStatus(listingId: string) {
+    try {
+      const l = await this.prisma.marketplaceListing.findUnique({
+        where: { id: listingId },
+        include: { account: true },
+      });
+      const barcode = l?.externalBarcode?.trim();
+      if (!l || !barcode) return null;
+      const adapter = this.registry.getAdapter(l.account.channel);
+      if (!adapter.getProductStatus) return null;
+      const [st] = await adapter.getProductStatus(l.accountId, [
+        { barcode, externalSku: l.externalSku?.trim() || undefined },
+      ]);
+      return st ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Yayından hemen sonra pazaryerindeki gerçek durumu sorar: onaylıysa ACTIVE, reddedilmişse (ör. belge istendi)
+   * REJECTED + sebep yazılır. Durum sorgulanamıyorsa (henüz görünmüyor) onay bekliyor olarak kalır.
+   */
+  private async verifyListingWithPlatform(
+    listingId: string,
+    batchId?: string,
+  ): Promise<{ listingStatus: MarketplaceListingStatus; reason?: string } | null> {
+    const st = await this.fetchPlatformStatus(listingId);
+    if (!st || st.status === 'UNKNOWN' || st.status === 'NOT_LISTED') {
+      return batchId ? this.verifyBatchResult(listingId, batchId) : null;
+    }
+    if (st.status === 'APPROVED') {
+      await this.prisma.marketplaceListing.update({
+        where: { id: listingId },
+        data: { listingStatus: MarketplaceListingStatus.ACTIVE, lastError: null },
+      });
+      return { listingStatus: MarketplaceListingStatus.ACTIVE };
+    }
+    if (st.status === 'REJECTED') {
+      const reason = st.reason || 'Pazaryeri tarafından reddedildi (belge/onay gerekli olabilir)';
+      await this.prisma.marketplaceListing.update({
+        where: { id: listingId },
+        data: { listingStatus: MarketplaceListingStatus.REJECTED, lastError: reason },
+      });
+      return { listingStatus: MarketplaceListingStatus.REJECTED, reason };
+    }
+    return null;
   }
 
   async pollSubmittedJobs(accountId?: string, auditCtx?: AuditContext) {
@@ -818,6 +1125,18 @@ export class MarketplacePublishService {
               },
             });
             updatedCount += 1;
+          } else if (st.status === 'NOT_LISTED') {
+            // Katalogda var ama envanterde satış teklifi yok: "satışta/bağlı" kalmamalı.
+            if (
+              l.listingStatus === MarketplaceListingStatus.ACTIVE ||
+              l.listingStatus === MarketplaceListingStatus.PENDING_APPROVAL
+            ) {
+              await this.prisma.marketplaceListing.update({
+                where: { id: l.id },
+                data: { listingStatus: MarketplaceListingStatus.DRAFT, lastError: st.reason || null },
+              });
+              updatedCount += 1;
+            }
           } else if (st.status === 'PAUSED') {
             summary.paused += 1;
             await this.prisma.marketplaceListing.update({
@@ -917,7 +1236,7 @@ export class MarketplacePublishService {
       verifiedBarcode ||
       variant.barcodes[0]?.code ||
       '';
-    const effectiveSku = existingListing?.externalSku || eqGroup?.altCode || variant.sku;
+    const effectiveSku = resolveMarketplaceSku(existingListing, effectiveBarcode);
 
     const allowedGrades: QcGrade[] = marketplaceSellableGrades(
       (existingListing?.allowedGrades?.length ?? 0) > 0
@@ -1528,7 +1847,8 @@ export class MarketplacePublishService {
       variant.barcodes[0]?.code ||
       undefined;
     const effectiveSku =
-      dto.externalSku?.trim() || existingListing?.externalSku || eqGroup?.altCode || variant.sku;
+      dto.externalSku?.trim() ||
+      resolveMarketplaceSku(existingListing, effectiveBarcode);
 
     const prevCustom = ((existingListing?.customPayloadJson ?? {}) as Record<string, unknown>) || {};
     const prevOverrides =

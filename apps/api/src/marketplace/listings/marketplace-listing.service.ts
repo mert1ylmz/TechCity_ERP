@@ -15,6 +15,7 @@ import { CreateMarketplaceListingDto, UpdateMarketplaceListingDto } from '../dto
 import { MarketplaceEventsService } from '../events/marketplace-events.service';
 import { MarketplacePricingService, PriceRuleConfig } from '../sync/marketplace-pricing.service';
 import { MarketplaceStockService } from '../sync/marketplace-stock.service';
+import { pickChannelCode, pickListingBarcode, resolveMarketplaceSku } from '../core/marketplace-sku';
 import { MarketplacePublishService } from './marketplace-publish.service';
 
 export type GradeQty = { grade: string; qty: number };
@@ -35,6 +36,18 @@ function collectGrades(breakdowns: GradeQty[][]): string[] {
   for (const list of breakdowns) for (const g of list) seen.add(g.grade);
   const order = Object.values(QcGrade) as string[];
   return Array.from(seen).sort((a, b) => order.indexOf(a) - order.indexOf(b));
+}
+
+/** Pazaryerinin ürün durumu metnini ERP listeleme durumuna çevirir; tanınmayan değer için undefined döner. */
+export function mapRemoteListingStatus(status?: string | null): MarketplaceListingStatus | undefined {
+  const s = (status ?? '').trim().toUpperCase();
+  if (!s) return undefined;
+  // Katalogda eşleşmiş ama satış teklifi (envanter kaydı) olmayan ürün satışta değildir.
+  if (s === 'NOT_LISTED') return MarketplaceListingStatus.DRAFT;
+  if (/REJECT|BANNED|BLACKLIST|PROHIBIT|REDDED/.test(s)) return MarketplaceListingStatus.REJECTED;
+  if (/PENDING|WAIT|PREPAR|PROCESS|REVIEW|CREATED|BEKLE/.test(s)) return MarketplaceListingStatus.PENDING_APPROVAL;
+  if (/ON_SALE|ONSALE|APPROVED|ACTIVE|MATCHED|SATI/.test(s)) return MarketplaceListingStatus.ACTIVE;
+  return undefined;
 }
 
 @Injectable()
@@ -194,7 +207,9 @@ export class MarketplaceListingService {
         listingStatus:
           dto.isEnabled !== undefined
             ? dto.isEnabled
-              ? MarketplaceListingStatus.ACTIVE
+              ? existing.listingStatus === MarketplaceListingStatus.PENDING_APPROVAL
+                ? MarketplaceListingStatus.PENDING_APPROVAL
+                : MarketplaceListingStatus.ACTIVE
               : MarketplaceListingStatus.PAUSED
             : undefined,
         allowedGrades: dto.allowedGrades ?? undefined,
@@ -226,7 +241,20 @@ export class MarketplaceListingService {
       throw new BadRequestException(`${account.channel} adapter'ı mağaza ürün sorgulamayı desteklemiyor.`);
     }
 
-    const remote = await adapter.fetchStoreProducts(account.id, { page: 0, size: 100 });
+    // Mağaza ürünlerinin tamamı sayfa sayfa alınır (en fazla 20 sayfa); aynı sayfa tekrar dönerse durulur.
+    const remoteProducts: Awaited<ReturnType<NonNullable<typeof adapter.fetchStoreProducts>>>['products'] = [];
+    let previousKey = '';
+    for (let page = 0; page < 20; page += 1) {
+      const res = await adapter.fetchStoreProducts(account.id, { page, size: 100 });
+      if (res.products.length === 0) break;
+      const first = res.products[0];
+      const key = `${first.externalProductId ?? ''}|${first.barcode ?? ''}|${first.stockCode ?? ''}`;
+      if (page > 0 && key === previousKey) break;
+      previousKey = key;
+      remoteProducts.push(...res.products);
+      if (res.totalCount != null && remoteProducts.length >= res.totalCount) break;
+    }
+    const remote = { products: remoteProducts };
     let matched = 0;
     const unmatched: Array<{ stockCode?: string; barcode?: string; title: string }> = [];
 
@@ -262,7 +290,12 @@ export class MarketplaceListingService {
         },
       });
 
+      const remoteStatus = mapRemoteListingStatus(item.status);
+
       if (existing) {
+        // Pazaryerinde görünen ürün ERP'de "Taslak" kalmamalı; ERP'nin bilinçli kapattığı (PAUSED) kayıt ezilmez.
+        const adoptRemoteStatus =
+          remoteStatus !== undefined && existing.listingStatus !== MarketplaceListingStatus.PAUSED;
         await this.prisma.marketplaceListing.update({
           where: { id: existing.id },
           data: {
@@ -271,6 +304,7 @@ export class MarketplaceListingService {
             externalBarcode: item.barcode ?? existing.externalBarcode,
             lastSyncedStock: item.quantity ?? existing.lastSyncedStock,
             lastSyncedPrice: item.salePrice ?? existing.lastSyncedPrice,
+            ...(adoptRemoteStatus ? { listingStatus: remoteStatus } : {}),
           },
         });
       } else {
@@ -283,7 +317,7 @@ export class MarketplaceListingService {
             externalProductId: item.externalProductId ?? null,
             externalSku: item.stockCode ?? null,
             externalBarcode: item.barcode ?? null,
-            listingStatus: MarketplaceListingStatus.DRAFT,
+            listingStatus: remoteStatus ?? MarketplaceListingStatus.DRAFT,
             isEnabled: false,
             allowedGrades: account.defaultAllowedGrades,
             safetyStock: account.defaultSafetyStock,
@@ -581,10 +615,9 @@ export class MarketplaceListingService {
           ? custom.images.filter((u): u is string => typeof u === 'string' && Boolean(u.trim()))
           : [product?.imageUrl, ...(product?.images ?? [])].filter((u): u is string => Boolean(u?.trim()));
         const isClosed = stock.publishableQty === 0 || row.listingStatus === MarketplaceListingStatus.PAUSED;
+        // Yalnızca pazaryerinde canlı doğrulanmış (ACTIVE) ürün "bağlı" sayılır; onay bekleyen/reddedilen sayılmaz.
         const isLinked =
-          stock.publishableQty > 0 &&
-          row.isEnabled &&
-          (row.listingStatus === MarketplaceListingStatus.ACTIVE || row.listingStatus === MarketplaceListingStatus.PENDING_APPROVAL);
+          stock.publishableQty > 0 && row.isEnabled && row.listingStatus === MarketplaceListingStatus.ACTIVE;
 
         return {
           id: row.id,
@@ -600,7 +633,12 @@ export class MarketplaceListingService {
           description: (typeof custom.description === 'string' && custom.description.trim()) || product?.description || '',
           imageUrl: effectiveImages[0] ?? null,
           images: effectiveImages,
-          sku: row.externalSku || row.variant?.sku || row.equivalenceGroup?.altCode || '—',
+          sku:
+            pickChannelCode(row.account?.channel, row.variant?.barcodes) ||
+            row.externalSku ||
+            row.variant?.sku ||
+            row.equivalenceGroup?.altCode ||
+            '—',
           barcode: row.externalBarcode || verifiedBarcode,
           externalProductId: row.externalProductId,
           sellableQty: stock.publishableQty,
@@ -830,7 +868,6 @@ export class MarketplaceListingService {
             data: {
               customPayloadJson: nextCustom as Prisma.InputJsonValue,
               priceRuleJson: nextPriceRule as Prisma.InputJsonValue,
-              externalSku: existing.externalSku || variant.sku,
               externalBarcode: existing.externalBarcode || verifiedBarcode,
               ...(existing.listingStatus === MarketplaceListingStatus.PAUSED
                 ? { listingStatus: MarketplaceListingStatus.DRAFT, isEnabled: false }
@@ -845,7 +882,6 @@ export class MarketplaceListingService {
               accountId: account.id,
               variantId: variant.id,
               publishMode: MarketplacePublishMode.CATALOG_MATCH,
-              externalSku: variant.sku,
               externalBarcode: verifiedBarcode,
               isEnabled: false,
               listingStatus: MarketplaceListingStatus.DRAFT,
@@ -913,12 +949,12 @@ export class MarketplaceListingService {
     for (const id of listingIds) {
       const listing = await this.prisma.marketplaceListing.findUnique({
         where: { id },
-        include: { account: true, variant: true, equivalenceGroup: true },
+        include: { account: true, variant: { include: { barcodes: true } }, equivalenceGroup: true },
       });
       if (!listing) continue;
 
-      const sku = listing.externalSku || listing.variant?.sku || listing.equivalenceGroup?.altCode;
-      const barcode = listing.externalBarcode || sku || '';
+      const barcode = pickListingBarcode(listing.externalBarcode, listing.variant?.barcodes);
+      const sku = resolveMarketplaceSku(listing, barcode);
       if (sku) {
         try {
           const adapter = this.registry.getAdapter(listing.account.channel);
@@ -1166,6 +1202,71 @@ export class MarketplaceListingService {
     return { listing: updated, autoSynced: Boolean(syncResults), syncResults };
   }
 
+  /**
+   * Ürün kartı değişince (başlık, açıklama, görsel) bu ürünün açık ve "düzenlemede otomatik güncelle" işaretli
+   * listelemelerine içerik gönderir. Bir listelemedeki hata diğerlerini ve kart kaydını etkilemez.
+   */
+  async syncProductContent(
+    productId: string,
+    auditCtx: AuditContext,
+    changed?: { title?: boolean; description?: boolean; images?: boolean },
+  ) {
+    if (!this.publishSvc) return { attempted: 0, succeeded: 0, errors: [] as string[] };
+    const listings = await this.prisma.marketplaceListing.findMany({
+      where: {
+        isEnabled: true,
+        autoSyncOnEdit: true,
+        listingStatus: MarketplaceListingStatus.ACTIVE,
+        account: { isActive: true, isKillSwitchOn: false },
+        OR: [
+          { variant: { productId } },
+          { equivalenceGroup: { variants: { some: { productId } } } },
+        ],
+      },
+      include: { account: { select: { channel: true } } },
+    });
+
+    let succeeded = 0;
+    const errors: string[] = [];
+    for (const l of listings) {
+      // Ürün kartında yeni düzenlenen alanlar, listelemede daha önce kopyalanmış eski değerlerin yerine geçer.
+      if (changed && (changed.title || changed.description || changed.images)) {
+        const custom = { ...(((l.customPayloadJson ?? {}) as Record<string, unknown>) || {}) };
+        let dirty = false;
+        for (const [flag, key] of [['title', 'title'], ['description', 'description'], ['images', 'images']] as const) {
+          if (changed[flag] && key in custom) {
+            delete custom[key];
+            dirty = true;
+          }
+        }
+        if (dirty) {
+          await this.prisma.marketplaceListing.update({
+            where: { id: l.id },
+            data: { customPayloadJson: custom as Prisma.InputJsonValue },
+          });
+        }
+      }
+      let adapter: ReturnType<AdapterRegistryService['getAdapter']>;
+      try {
+        adapter = this.registry.getAdapter(l.account.channel);
+      } catch {
+        continue;
+      }
+      if (!adapter.updateProductsBatch) continue;
+      try {
+        await this.publishSvc.updateListingContent(l.id, auditCtx);
+        succeeded += 1;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'İçerik güncelleme hatası';
+        errors.push(`${l.id}: ${msg}`);
+        await this.prisma.marketplaceListing
+          .update({ where: { id: l.id }, data: { lastError: `İçerik güncellenemedi: ${msg}` } })
+          .catch(() => undefined);
+      }
+    }
+    return { attempted: listings.length, succeeded, errors };
+  }
+
   async syncListingNow(
     listingId: string,
     opts: { syncStock?: boolean; syncPrice?: boolean; syncContent?: boolean },
@@ -1198,7 +1299,11 @@ export class MarketplaceListingService {
     }
     if (doContent && listing.isEnabled && this.publishSvc) {
       try {
-        results.content = await this.publishSvc.publishListing(listing.id, auditCtx);
+        const adapter = this.registry.getAdapter(listing.account.channel);
+        // Pazaryerinde var olan ürünün içeriği güncellenir; destek yoksa eski yayın akışı denenir.
+        results.content = adapter.updateProductsBatch
+          ? await this.publishSvc.updateListingContent(listing.id, auditCtx)
+          : await this.publishSvc.publishListing(listing.id, auditCtx);
       } catch (err) {
         results.contentError = err instanceof Error ? err.message : 'İçerik güncelleme hatası';
       }

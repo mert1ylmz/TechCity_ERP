@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { AuditContext, AuditService } from '../../audit/audit.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterRegistryService } from '../core/adapter-registry.service';
+import { pickListingBarcode, resolveMarketplaceSku } from '../core/marketplace-sku';
 
 export type PriceGuardrailStatus =
   | 'OK'
@@ -134,7 +135,7 @@ export class MarketplacePricingService {
       where: { id: listingId },
       include: {
         account: true,
-        variant: true,
+        variant: { include: { barcodes: true } },
         equivalenceGroup: true,
       },
     });
@@ -145,8 +146,8 @@ export class MarketplacePricingService {
       throw new BadRequestException('Listeleme yayına açık değil (isEnabled=false).');
     }
 
-    const sku = listing.externalSku || listing.variant?.sku || listing.equivalenceGroup?.altCode;
-    const barcode = listing.externalBarcode || sku || '';
+    const barcode = pickListingBarcode(listing.externalBarcode, listing.variant?.barcodes);
+    const sku = resolveMarketplaceSku(listing, barcode);
     if (!sku) {
       throw new BadRequestException('Pazaryeri SKU bilgisi eksik; fiyat gönderilemez.');
     }

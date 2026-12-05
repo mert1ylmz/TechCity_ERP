@@ -163,6 +163,17 @@ export interface NormalizedCatalogPayload {
   attributes: Array<{ attributeId: string; valueId?: string; customValue?: string }>;
 }
 
+/** Pazaryerinde zaten onaylı ürünün içerik güncellemesi (başlık, açıklama, görseller). */
+export interface ContentUpdatePayload {
+  /** Pazaryerinin ürün/içerik kimliği (Trendyol: contentId). */
+  externalProductId: string;
+  externalSku: string;
+  barcode: string;
+  title: string;
+  description?: string;
+  images: string[];
+}
+
 export interface ExternalProductStatus {
   barcode: string;
   status: string;
@@ -280,7 +291,7 @@ export interface ICatalogAdapter {
   ): Promise<BatchSubmissionResult>;
   updateProductsBatch?(
     accountId: string,
-    products: NormalizedCatalogPayload[],
+    products: ContentUpdatePayload[],
     idempotencyKey: string,
   ): Promise<BatchSubmissionResult>;
   getProductStatus?(accountId: string, items: ProductStatusQuery[]): Promise<ExternalProductStatus[]>;

@@ -8,6 +8,7 @@ import {
   CancelLinesPayload,
   ExternalAttributeDef,
   ExternalCategoryNode,
+  ExternalProductStatus,
   ICatalogAdapter,
   IInventoryPriceAdapter,
   IInvoiceAdapter,
@@ -18,6 +19,7 @@ import {
   NormalizedOfferPayload,
   NormalizedOrder,
   NormalizedReturn,
+  ProductStatusQuery,
   RemoteStoreProduct,
   ShipmentNotificationPayload,
 } from '../../interfaces/marketplace.interfaces';
@@ -26,6 +28,26 @@ import {
 const HB_DEFAULT_CANCEL_REASON = 83;
 
 /** HB talep servisleri tarihleri "yyyy-MM-dd HH:mm" (Türkiye saati) bekler. */
+const HB_SKU_PATTERN = /^HB[A-Z0-9]{6,}$/i;
+
+/**
+ * Hepsiburada listingi hepsiburadaSku veya merchantSku ile tanınır; ikisi birlikte gönderilip eşleşmezse
+ * MismatchingSkusSpecified hatası alınır. Hepsiburada SKU'su biliniyorsa yalnızca o gönderilir
+ * (satıcı stok kodu pazaryerinde başka olsa bile işlem doğru listinge gider).
+ */
+function hbSkuFields(externalProductId: string | null | undefined, externalSku: string): Record<string, string> {
+  const hbSku = externalProductId?.trim();
+  return hbSku && HB_SKU_PATTERN.test(hbSku) ? { hepsiburadaSku: hbSku } : { merchantSku: externalSku };
+}
+
+interface HbInventoryItem {
+  hepsiburadaSku: string;
+  merchantSku: string;
+  availableStock: number;
+  price?: number;
+  isSalable: boolean;
+}
+
 function formatHbDate(d: Date): string {
   const tr = new Date(d.getTime() + 3 * 60 * 60 * 1000).toISOString();
   return `${tr.slice(0, 10)} ${tr.slice(11, 16)}`;
@@ -209,6 +231,130 @@ export class HepsiburadaAdapter
     };
   }
 
+  private readonly inventoryCache = new Map<string, { at: number; map: Map<string, HbInventoryItem> }>();
+
+  /** Satıcının Hepsiburada envanteri (listing-external): ürünün gerçekten satış teklifi (listing) olup olmadığının kaynağı. */
+  private async loadInventory(accountId: string): Promise<Map<string, HbInventoryItem>> {
+    const cached = this.inventoryCache.get(accountId);
+    if (cached && Date.now() - cached.at < 30_000) return cached.map;
+
+    const creds = await this.loadCredentials(accountId);
+    const mid = encodeURIComponent(creds.merchantId);
+    const map = new Map<string, HbInventoryItem>();
+    const limit = 100;
+    for (let page = 0; page < 30; page += 1) {
+      const res = await this.requestJson<Record<string, unknown>>(
+        accountId,
+        'GET',
+        `${this.listingBase}/listings/merchantid/${mid}?offset=${page * limit}&limit=${limit}`,
+      );
+      if (!res.ok) {
+        throw new BadRequestException(res.errorMessage || 'Hepsiburada envanter listesi alınamadı.');
+      }
+      const listings = Array.isArray(res.data?.listings) ? res.data.listings : [];
+      for (const entry of listings) {
+        const l = (entry ?? {}) as Record<string, unknown>;
+        const item: HbInventoryItem = {
+          hepsiburadaSku: String(l.hepsiburadaSku ?? '').trim(),
+          merchantSku: String(l.merchantSku ?? '').trim(),
+          availableStock: Number(l.availableStock) || 0,
+          price: Number(l.price) || undefined,
+          isSalable: Boolean(l.isSalable),
+        };
+        if (item.merchantSku) map.set(item.merchantSku, item);
+        if (item.hepsiburadaSku) map.set(item.hepsiburadaSku, item);
+      }
+      const total = Number(res.data?.totalCount) || 0;
+      if (listings.length < limit || (page + 1) * limit >= total) break;
+    }
+    this.inventoryCache.set(accountId, { at: Date.now(), map });
+    return map;
+  }
+
+  /** MPOP katalog kayıtları (MATCHED, REJECTED, MISSING_INFO …); barkod ve merchantSku ile dizinlenir. */
+  private async loadCatalog(accountId: string): Promise<Map<string, Record<string, unknown>>> {
+    const creds = await this.loadCredentials(accountId);
+    const mid = encodeURIComponent(creds.merchantId);
+    const mpopBase = (creds.baseUrl || this.defaultMpopBase).replace(/\/$/, '');
+    const map = new Map<string, Record<string, unknown>>();
+    for (let page = 0; page < 30; page += 1) {
+      const res = await this.requestJson<Record<string, unknown>>(
+        accountId,
+        'GET',
+        `${mpopBase}/product/api/products/all-products-of-merchant/${mid}?page=${page}&size=100`,
+      );
+      if (!res.ok) {
+        throw new BadRequestException(res.errorMessage || 'Hepsiburada katalog listesi alınamadı.');
+      }
+      const list = Array.isArray(res.data?.data) ? res.data.data : [];
+      for (const entry of list) {
+        const item = (entry ?? {}) as Record<string, unknown>;
+        for (const key of [item.barcode, item.merchantSku, item.hbSku]) {
+          const k = typeof key === 'string' ? key.trim() : '';
+          if (k && !map.has(k)) map.set(k, item);
+        }
+      }
+      const totalPages = Number(res.data?.totalPages) || 1;
+      if (list.length === 0 || page + 1 >= totalPages) break;
+    }
+    return map;
+  }
+
+  /**
+   * Hepsiburada'da "satışta" = envanterde (listing) satılabilir teklif olması. Katalogda MATCHED olmak tek başına satış değildir.
+   * Reddedilen ürünler (ör. orijinallik belgesi) "envantere aktarılamayanlar"da kalır ve envanterde görünmez.
+   */
+  private resolveStatus(
+    codes: Array<string | undefined>,
+    inventory: Map<string, HbInventoryItem>,
+    catalog: Map<string, Record<string, unknown>> | null,
+  ): { status: string; reason?: string; inventoryItem?: HbInventoryItem; catalogItem?: Record<string, unknown> } {
+    const keys = codes.map((c) => c?.trim()).filter((c): c is string => Boolean(c));
+    const inv = keys.map((k) => inventory.get(k)).find(Boolean);
+    const cat = catalog ? keys.map((k) => catalog.get(k)).find(Boolean) : undefined;
+    if (inv) {
+      return inv.isSalable && inv.availableStock > 0
+        ? { status: 'ON_SALE', inventoryItem: inv, catalogItem: cat }
+        : { status: 'PAUSED', reason: 'Envanterde var ancak satışa kapalı (stok 0 veya pasif)', inventoryItem: inv, catalogItem: cat };
+    }
+    if (cat) {
+      const raw = String(cat.status ?? cat.productStatus ?? '').toUpperCase();
+      const reasons = Array.isArray(cat.rejectReasons)
+        ? (cat.rejectReasons as unknown[])
+            .map((r) => (typeof r === 'string' ? r : JSON.stringify(r)))
+            .filter(Boolean)
+            .join(' | ')
+        : '';
+      if (raw.includes('REJECT') || raw.includes('BAN')) {
+        return {
+          status: 'REJECTED',
+          reason: reasons || 'Hepsiburada ürünü reddetti (orijinallik/belge gerekli olabilir); envantere aktarılamadı',
+          catalogItem: cat,
+        };
+      }
+      if (raw.includes('MISSING')) {
+        return { status: 'REJECTED', reason: reasons || 'Eksik bilgi: Hepsiburada ürün bilgilerini tamamlamanızı bekliyor', catalogItem: cat };
+      }
+      return {
+        status: 'NOT_LISTED',
+        reason: `Katalogda (${raw || 'eşleşti'}) ancak envanterde satış teklifi yok`,
+        catalogItem: cat,
+      };
+    }
+    return { status: 'UNKNOWN', reason: 'Hepsiburada katalog ve envanterinde görünmüyor' };
+  }
+
+  async getProductStatus(accountId: string, items: ProductStatusQuery[]): Promise<ExternalProductStatus[]> {
+    if (items.length === 0) return [];
+    const inventory = await this.loadInventory(accountId);
+    const catalog = await this.loadCatalog(accountId);
+    return items.map((item) => {
+      const r = this.resolveStatus([item.externalSku, item.barcode], inventory, catalog);
+      const status = r.status === 'ON_SALE' ? 'APPROVED' : r.status;
+      return { barcode: item.barcode, status, ...(r.reason ? { reason: r.reason } : {}) };
+    });
+  }
+
   async fetchStoreProducts(
     accountId: string,
     params: { page?: number; size?: number },
@@ -239,8 +385,19 @@ export class HepsiburadaAdapter
           ? (res.data as unknown[])
           : [];
 
+    const inventory = await this.loadInventory(accountId);
+
     const products: RemoteStoreProduct[] = rawList.map((entry) => {
       const item = (entry ?? {}) as Record<string, unknown>;
+      const resolved = this.resolveStatus(
+        [
+          typeof item.merchantSku === 'string' ? item.merchantSku : undefined,
+          typeof item.hbSku === 'string' ? item.hbSku : undefined,
+          typeof item.barcode === 'string' ? item.barcode : undefined,
+        ],
+        inventory,
+        new Map([[String(item.merchantSku ?? item.barcode ?? ''), item]]),
+      );
       const baseAttrs = Array.isArray(item.baseAttributes) ? item.baseAttributes : [];
       const stockAttr = baseAttrs.find(
         (a) => a && typeof a === 'object' && String((a as Record<string, unknown>).name).toLowerCase() === 'stock',
@@ -264,14 +421,12 @@ export class HepsiburadaAdapter
             : typeof item.title === 'string'
               ? item.title
               : '(İsimsiz Ürün)',
-        salePrice: parseNum(item.price),
-        quantity: parseNum(item.availableStock ?? item.quantity ?? stockAttr?.value) ?? 0,
-        status:
-          typeof item.productStatus === 'string'
-            ? item.productStatus
-            : typeof item.status === 'string'
-              ? item.status
-              : undefined,
+        salePrice: resolved.inventoryItem?.price ?? parseNum(item.price),
+        quantity:
+          resolved.inventoryItem?.availableStock ??
+          parseNum(item.availableStock ?? item.quantity ?? stockAttr?.value) ??
+          0,
+        status: resolved.status === 'UNKNOWN' ? undefined : resolved.status,
         raw: item,
       };
     });
@@ -379,8 +534,7 @@ export class HepsiburadaAdapter
       const cached = bySku.get(item.externalSku);
       const cachedPrice = cached?.lastSyncedPrice != null ? Number(cached.lastSyncedPrice) : undefined;
       return {
-        ...(cached?.externalProductId ? { hepsiburadaSku: cached.externalProductId } : {}),
-        merchantSku: item.externalSku,
+        ...hbSkuFields(cached?.externalProductId, item.externalSku),
         availableStock: Math.max(0, Math.floor(item.quantity)),
         ...(cachedPrice != null && Number.isFinite(cachedPrice) && cachedPrice > 0 ? { price: Number(cachedPrice.toFixed(2)) } : {}),
       };
@@ -444,8 +598,7 @@ export class HepsiburadaAdapter
     const listings = items.map((item) => {
       const cached = bySku.get(item.externalSku);
       return {
-        ...(cached?.externalProductId ? { hepsiburadaSku: cached.externalProductId } : {}),
-        merchantSku: item.externalSku,
+        ...hbSkuFields(cached?.externalProductId, item.externalSku),
         price: Number(item.salePrice.toFixed(2)),
         ...(cached?.lastSyncedStock != null ? { availableStock: Math.max(0, Math.floor(cached.lastSyncedStock)) } : {}),
       };
@@ -472,7 +625,56 @@ export class HepsiburadaAdapter
     return { syncJobId: job.id, externalBatchId: uploadId, submittedCount: items.length, status: 'SUBMITTED' };
   }
 
+  /**
+   * Fastlisting / ürün aktarımı takip sonucu (`/product/api/products/status/{trackingId}`): ürün başına importStatus
+   * (SUCCESS/FAILED), importMessages ve red sebepleri döner. Envantere aktarılamayanlar buradan görülür.
+   */
+  private async getProductImportStatus(accountId: string, trackingId: string) {
+    const creds = await this.loadCredentials(accountId);
+    const mpopBase = (creds.baseUrl || this.defaultMpopBase).replace(/\/$/, '');
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'GET',
+      `${mpopBase}/product/api/products/status/${encodeURIComponent(trackingId)}`,
+    );
+    const rows = res.ok && Array.isArray(res.data?.data) ? (res.data.data as Array<Record<string, unknown>>) : [];
+    if (rows.length === 0) return null;
+
+    const texts = (v: unknown): string[] =>
+      Array.isArray(v)
+        ? v
+            .map((m) => {
+              if (typeof m === 'string') return m;
+              if (m && typeof m === 'object') {
+                const o = m as Record<string, unknown>;
+                return String(o.message ?? o.description ?? o.reason ?? JSON.stringify(o));
+              }
+              return '';
+            })
+            .filter(Boolean)
+        : [];
+
+    const itemResults = rows.map((row) => {
+      const importStatus = String(row.importStatus ?? '').toUpperCase();
+      const messages = [
+        ...texts(row.importMessages),
+        ...texts(row.rejectReasonsMessages),
+        ...texts(row.validationResults),
+      ];
+      return {
+        barcode: String(row.barcode ?? row.merchantSku ?? '').trim(),
+        success: importStatus === 'SUCCESS' && messages.length === 0,
+        errorMessage: messages.join(' | ') || (importStatus && importStatus !== 'SUCCESS' ? `Aktarım durumu: ${importStatus}` : undefined),
+      };
+    });
+    const pending = rows.some((row) => !row.importStatus || String(row.importStatus).toUpperCase() === 'PROCESSING');
+    return { status: pending ? ('IN_PROGRESS' as const) : ('COMPLETED' as const), itemResults };
+  }
+
   async getBatchStatus(accountId: string, externalBatchId: string) {
+    const importStatus = await this.getProductImportStatus(accountId, externalBatchId).catch(() => null);
+    if (importStatus) return importStatus;
+
     const creds = await this.loadCredentials(accountId);
     const mid = encodeURIComponent(creds.merchantId);
     const res = await this.requestJson<Record<string, unknown>>(

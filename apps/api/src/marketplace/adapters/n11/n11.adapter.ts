@@ -5,6 +5,7 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { CredentialCryptoService } from '../../core/credential-crypto.service';
 import {
   BatchSubmissionResult,
+  ContentUpdatePayload,
   CancelLinesPayload,
   ExternalAttributeDef,
   ExternalCategoryNode,
@@ -637,6 +638,53 @@ export class N11Adapter
       submittedCount: items.length,
       status: 'SUBMITTED',
     };
+  }
+
+  /**
+   * n11 Ürün Bilgisi Güncelleme (`POST /ms/product/tasks/product-update`): içerik olarak yalnızca açıklama güncellenebilir;
+   * başlık, görseller ve marka/renk gibi temel özellikler yalnızca n11 tarafından değiştirilir.
+   */
+  async updateProductsBatch(
+    accountId: string,
+    products: ContentUpdatePayload[],
+    idempotencyKey: string,
+  ): Promise<BatchSubmissionResult> {
+    const skus = products
+      .filter((p) => p.externalSku?.trim() && p.description?.trim())
+      .map((p) => ({ stockCode: p.externalSku.trim(), description: p.description!.trim() }));
+    if (skus.length === 0) {
+      throw new BadRequestException(
+        'n11 yalnızca ürün açıklamasını güncelleyebilir (başlık ve görseller n11 tarafından yönetilir); gönderilecek açıklama yok.',
+      );
+    }
+    const creds = await this.loadCredentials(accountId);
+    const { job } = await this.outbox.enqueue({
+      accountId,
+      jobType: 'N11_PRODUCT_UPDATE',
+      priority: 10,
+      idempotencyKey,
+      payloadSummary: { count: skus.length, skus: skus.slice(0, 10).map((i) => i.stockCode) },
+    });
+
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'POST',
+      '/ms/product/tasks/product-update',
+      { payload: { integrator: creds.integrator || 'TechCityERP', skus } },
+      job.id,
+    );
+
+    const reasons = Array.isArray(res.data?.reasons) ? (res.data.reasons as unknown[]).map(String).join(' | ') : '';
+    if (!res.ok || String(res.data?.status ?? '').toUpperCase() === 'REJECT') {
+      const message = reasons || res.errorMessage || `HTTP ${res.status}`;
+      const nonRetryable = res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429;
+      await this.outbox.recordFailure(job.id, message, { nonRetryable: nonRetryable || Boolean(reasons) });
+      return { syncJobId: job.id, externalBatchId: '', submittedCount: skus.length, status: 'FAILED', errorMessage: message };
+    }
+
+    const taskId = String(res.data?.id ?? res.data?.taskId ?? '');
+    await this.outbox.markSubmitted(job.id, taskId);
+    return { syncJobId: job.id, externalBatchId: taskId, submittedCount: skus.length, status: 'SUBMITTED' };
   }
 
   async getBatchStatus(accountId: string, externalBatchId: string) {

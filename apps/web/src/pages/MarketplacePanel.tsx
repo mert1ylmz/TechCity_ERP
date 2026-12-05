@@ -381,6 +381,12 @@ interface MarketplaceOrderRow {
     status: string;
     carrierCode?: string | null;
     trackingNumber?: string | null;
+    shipment?: {
+      status: string;
+      notifyError?: string | null;
+      notifiedAt?: string | null;
+      trackingUrl?: string | null;
+    } | null;
   }>;
   items: Array<{
     id: string;
@@ -561,6 +567,8 @@ export function MarketplacePanel({ me }: { me: Me }) {
     marketplaceId: string;
     userAgent: string;
     defaultSafetyStock: string;
+    webhookUsername: string;
+    webhookPassword: string;
   } | null>(null);
 
   const [invoiceModal, setInvoiceModal] = useState<{
@@ -595,6 +603,20 @@ export function MarketplacePanel({ me }: { me: Me }) {
   // Sipariş Toplama & Kargo Inputları
   const [pickSerialByOrder, setPickSerialByOrder] = useState<Record<string, string>>({});
   const [shipTrackingByPkg, setShipTrackingByPkg] = useState<Record<string, string>>({});
+  const [shipUrlByPkg, setShipUrlByPkg] = useState<Record<string, string>>({});
+  const [cancelModal, setCancelModal] = useState<{
+    orderId: string;
+    orderNumber: string;
+    channel: Channel;
+    reasonCode: string;
+    note: string;
+  } | null>(null);
+  const [rejectModal, setRejectModal] = useState<{
+    returnId: string;
+    channel: Channel;
+    reasonCode: string;
+    note: string;
+  } | null>(null);
 
   // Yayınlama Ön Kontrol Modal (Faz 2)
   const [publishListingId, setPublishListingId] = useState<string | null>(null);
@@ -748,12 +770,20 @@ export function MarketplacePanel({ me }: { me: Me }) {
       }
 
       if (accountModal.id) {
+        const webhookUser = accountModal.webhookUsername.trim();
+        const webhookPass = accountModal.webhookPassword.trim();
+        if (Boolean(webhookUser) !== Boolean(webhookPass)) {
+          throw new Error('Webhook kullanıcı adı ve şifresi birlikte girilmelidir.');
+        }
         return api(`/marketplace/accounts/${accountModal.id}`, {
           method: 'PATCH',
           body: JSON.stringify({
             storeName: accountModal.storeName.trim(),
             defaultSafetyStock: Number(accountModal.defaultSafetyStock) || 0,
             ...(Object.keys(credentials).length > 0 ? { credentials } : {}),
+            ...(accountModal.channel === 'HEPSIBURADA' && webhookUser && webhookPass
+              ? { webhookUsername: webhookUser, webhookPassword: webhookPass }
+              : {}),
           }),
         });
       }
@@ -935,7 +965,12 @@ export function MarketplacePanel({ me }: { me: Me }) {
 
   const pickMut = useMutation({
     mutationFn: ({ orderId, erpSerial }: { orderId: string; erpSerial: string }) =>
-      api<{ mode: string; erpSerial: string; swappedFromSerial?: string }>(
+      api<{
+        mode: string;
+        erpSerial: string;
+        swappedFromSerial?: string;
+        platformSync?: { pushed: boolean; message?: string };
+      }>(
         `/marketplace/orders/${orderId}/pick`,
         {
           method: 'POST',
@@ -946,10 +981,14 @@ export function MarketplacePanel({ me }: { me: Me }) {
       qc.invalidateQueries({ queryKey: ['mp-orders'] });
       setPickSerialByOrder((prev) => ({ ...prev, [vars.orderId]: '' }));
       setErr('');
+      const platformNote =
+        res.platformSync && !res.platformSync.pushed && res.platformSync.message
+          ? ` Pazaryeri bildirimi: ${res.platformSync.message}`
+          : '';
       setMsg(
-        res.mode === 'PICKER_SWAP'
+        (res.mode === 'PICKER_SWAP'
           ? `Seri takası yapıldı (${res.swappedFromSerial} → ${res.erpSerial}) ve toplandı olarak işaretlendi.`
-          : `Cihaz (${res.erpSerial}) toplandı.`,
+          : `Cihaz (${res.erpSerial}) toplandı.`) + platformNote,
       );
     },
     onError: (e: Error) => setErr(e.message),
@@ -967,27 +1006,78 @@ export function MarketplacePanel({ me }: { me: Me }) {
   });
 
   const shipMut = useMutation({
-    mutationFn: ({ packageId, trackingNumber }: { packageId: string; trackingNumber?: string }) =>
-      api(`/marketplace/packages/${packageId}/ship`, {
+    mutationFn: ({
+      packageId,
+      trackingNumber,
+      trackingUrl,
+    }: {
+      packageId: string;
+      trackingNumber?: string;
+      trackingUrl?: string;
+    }) =>
+      api<{ platformNotified?: boolean; platformMessage?: string }>(`/marketplace/packages/${packageId}/ship`, {
         method: 'POST',
-        body: JSON.stringify({ trackingNumber }),
+        body: JSON.stringify({
+          trackingNumber: trackingNumber?.trim() || undefined,
+          trackingUrl: trackingUrl?.trim() || undefined,
+        }),
       }),
-    onSuccess: () => {
+    onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ['mp-orders'] });
       setErr('');
-      setMsg('Sevkiyat tamamlandı ve stok hareketi işlendi.');
+      setMsg(
+        res.platformNotified === false && res.platformMessage
+          ? `Sevkiyat tamamlandı ve stok hareketi işlendi. Pazaryeri bildirimi: ${res.platformMessage}`
+          : 'Sevkiyat tamamlandı ve stok hareketi işlendi.',
+      );
     },
     onError: (e: Error) => setErr(e.message),
   });
 
+  const notifyShipmentMut = useMutation({
+    mutationFn: (packageId: string) =>
+      api<{ platformNotified?: boolean; platformMessage?: string }>(
+        `/marketplace/packages/${packageId}/notify-shipment`,
+        { method: 'POST' },
+      ),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['mp-orders'] });
+      if (res.platformNotified === false && res.platformMessage) {
+        setMsg('');
+        setErr(`Pazaryeri bildirimi yapılamadı: ${res.platformMessage}`);
+      } else {
+        setErr('');
+        setMsg('Kargo bilgisi pazaryerine bildirildi.');
+      }
+    },
+    onError: (e: Error) => {
+      qc.invalidateQueries({ queryKey: ['mp-orders'] });
+      setErr(e.message);
+    },
+  });
+
   const cancelOrderMut = useMutation({
-    mutationFn: (orderId: string) =>
-      api(`/marketplace/orders/${orderId}/cancel`, { method: 'POST', body: JSON.stringify({}) }),
-    onSuccess: () => {
+    mutationFn: ({ orderId, reasonCode, note }: { orderId: string; reasonCode?: string; note?: string }) =>
+      api<{ platformNotified?: boolean; platformMessage?: string }>(`/marketplace/orders/${orderId}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({
+          reasonCode: reasonCode?.trim() || undefined,
+          note: note?.trim() || undefined,
+        }),
+      }),
+    onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ['mp-orders'] });
       qc.invalidateQueries({ queryKey: ['mp-listings'] });
+      setCancelModal(null);
       setErr('');
-      setMsg('Sipariş iptal edildi; rezerve cihazlar stoğa geri açıldı.');
+      setMsg(
+        'Sipariş iptal edildi; rezerve cihazlar stoğa geri açıldı.' +
+          (res.platformNotified
+            ? ' İptal pazaryerine de bildirildi.'
+            : res.platformMessage
+              ? ` Pazaryeri: ${res.platformMessage}`
+              : ''),
+      );
     },
     onError: (e: Error) => setErr(e.message),
   });
@@ -1096,19 +1186,28 @@ export function MarketplacePanel({ me }: { me: Me }) {
 
   const sendInvoiceMut = useMutation({
     mutationFn: (invoiceId: string) =>
-      api(`/marketplace/invoices/${invoiceId}/send`, { method: 'POST' }),
-    onSuccess: () => {
+      api<{ packageStatus?: { pushed: boolean; message?: string } }>(`/marketplace/invoices/${invoiceId}/send`, {
+        method: 'POST',
+      }),
+    onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ['mp-invoices'] });
       qc.invalidateQueries({ queryKey: ['mp-pending-invoices'] });
       setErr('');
-      setMsg('Fatura pazaryerine iletildi.');
+      setMsg(
+        'Fatura pazaryerine iletildi.' +
+          (res.packageStatus?.pushed
+            ? ' Paket "Faturalandı" olarak bildirildi.'
+            : res.packageStatus?.message
+              ? ` Paket durumu bildirimi: ${res.packageStatus.message}`
+              : ''),
+      );
     },
     onError: (e: Error) => setErr(e.message),
   });
 
   const publishListingMut = useMutation({
     mutationFn: () =>
-      api<{ batchResult: { externalBatchId: string } }>(
+      api<{ batchResult: { externalBatchId: string }; listingStatus?: string; statusReason?: string }>(
         `/marketplace/listings/${publishListingId}/publish`,
         {
           method: 'POST',
@@ -1119,8 +1218,13 @@ export function MarketplacePanel({ me }: { me: Me }) {
       qc.invalidateQueries({ queryKey: ['mp-listings'] });
       qc.invalidateQueries({ queryKey: ['mp-jobs'] });
       setPublishListingId(null);
-      setErr('');
-      setMsg(`Ürün pazaryerine gönderildi (Batch ID: ${res.batchResult.externalBatchId || 'Kuyrukta'}).`);
+      if (res.listingStatus === 'REJECTED') {
+        setMsg('');
+        setErr(`Ürün pazaryeri tarafından reddedildi${res.statusReason ? `: ${res.statusReason}` : '.'}`);
+      } else {
+        setErr('');
+        setMsg(`Ürün pazaryerine gönderildi (Batch ID: ${res.batchResult.externalBatchId || 'Kuyrukta'}); pazaryeri onayı doğrulanınca "Satışta" görünür.`);
+      }
     },
     onError: (e: Error) => setErr(e.message),
   });
@@ -1165,14 +1269,29 @@ export function MarketplacePanel({ me }: { me: Me }) {
   });
 
   const decideReturnMut = useMutation({
-    mutationFn: ({ returnId, decision }: { returnId: string; decision: 'APPROVED' | 'REJECTED' }) =>
+    mutationFn: ({
+      returnId,
+      decision,
+      reasonCode,
+      note,
+    }: {
+      returnId: string;
+      decision: 'APPROVED' | 'REJECTED';
+      reasonCode?: string;
+      note?: string;
+    }) =>
       api(`/marketplace/returns/${returnId}/decide`, {
         method: 'POST',
-        body: JSON.stringify({ decision }),
+        body: JSON.stringify({
+          decision,
+          reasonCode: reasonCode?.trim() || undefined,
+          note: note?.trim() || undefined,
+        }),
       }),
     onSuccess: (_res, vars) => {
       qc.invalidateQueries({ queryKey: ['mp-returns'] });
       qc.invalidateQueries({ queryKey: ['mp-listings'] });
+      setRejectModal(null);
       setErr('');
       setMsg(vars.decision === 'APPROVED' ? 'İade onaylandı.' : 'İade reddedildi.');
     },
@@ -1380,6 +1499,8 @@ export function MarketplacePanel({ me }: { me: Me }) {
                     marketplaceId: 'A33AVAJ2PDY3EV',
                     userAgent: '',
                     defaultSafetyStock: '0',
+                    webhookUsername: '',
+                    webhookPassword: '',
                   });
                 }}
               >
@@ -1540,6 +1661,8 @@ export function MarketplacePanel({ me }: { me: Me }) {
                             marketplaceId: '',
                             userAgent: '',
                             defaultSafetyStock: String(acc.defaultSafetyStock ?? 0),
+                            webhookUsername: '',
+                            webhookPassword: '',
                           });
                         }}
                       >
@@ -1732,17 +1855,15 @@ export function MarketplacePanel({ me }: { me: Me }) {
                         type="button"
                         className="sm danger"
                         style={{ marginTop: 8 }}
-                        onClick={async () => {
-                          const ok = await confirm({
-                            title: '⚠️ Siparişi İptal Et',
-                            message: 'Sipariş iptal edilip rezerve cihazlar stoğa açılsın mı?',
-                            confirmLabel: 'Siparişi İptal Et',
-                            danger: true,
-                          });
-                          if (ok) {
-                            cancelOrderMut.mutate(o.id);
-                          }
-                        }}
+                        onClick={() =>
+                          setCancelModal({
+                            orderId: o.id,
+                            orderNumber: o.externalOrderNumber || o.externalOrderId,
+                            channel: o.account.channel,
+                            reasonCode: '',
+                            note: '',
+                          })
+                        }
                       >
                         İptal Et
                       </button>
@@ -1853,6 +1974,24 @@ export function MarketplacePanel({ me }: { me: Me }) {
                         <div>
                           Paket <code>{pkg.externalPackageId}</code> · <strong>{formatPackageStatus(pkg.status)}</strong>
                         </div>
+                        {pkg.shipment?.status === 'NOTIFIED' && (
+                          <div style={{ marginTop: 4, color: '#067647' }}>✓ Kargo bilgisi pazaryerine bildirildi</div>
+                        )}
+                        {pkg.shipment?.status === 'NOTIFY_FAILED' && (
+                          <div style={{ marginTop: 4, color: '#b42318' }}>
+                            ⚠ Pazaryeri kargo bildirimi başarısız{pkg.shipment.notifyError ? `: ${pkg.shipment.notifyError}` : ''}
+                            {canFulfill && (
+                              <button
+                                type="button"
+                                style={{ ...pixaOutlineBtnStyle, padding: '3px 9px', fontSize: 11.5, marginLeft: 8 }}
+                                disabled={notifyShipmentMut.isPending}
+                                onClick={() => notifyShipmentMut.mutate(pkg.id)}
+                              >
+                                Tekrar Dene
+                              </button>
+                            )}
+                          </div>
+                        )}
                         {canFulfill && pkg.status !== 'PACKED' && pkg.status !== 'SHIPPED' && pkg.status !== 'CANCELLED' && (
                           <button
                             type="button"
@@ -1863,7 +2002,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                           </button>
                         )}
                         {canFulfill && pkg.status === 'PACKED' && (
-                          <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                          <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
                             <input
                               value={shipTrackingByPkg[pkg.id] || ''}
                               onChange={(e) =>
@@ -1872,6 +2011,14 @@ export function MarketplacePanel({ me }: { me: Me }) {
                               placeholder="Takip No (isteğe bağlı)"
                               style={{ width: 140, padding: '4px 8px', borderRadius: 7, border: '1px solid #d0d5dd' }}
                             />
+                            {o.account.channel === 'IDEFIX' && (
+                              <input
+                                value={shipUrlByPkg[pkg.id] || ''}
+                                onChange={(e) => setShipUrlByPkg((prev) => ({ ...prev, [pkg.id]: e.target.value }))}
+                                placeholder="Takip URL (kendi kargonuz için)"
+                                style={{ width: 190, padding: '4px 8px', borderRadius: 7, border: '1px solid #d0d5dd' }}
+                              />
+                            )}
                             <button
                               type="button"
                               style={{ ...pixaNavyBtnStyle, padding: '5px 10px', fontSize: 11.5 }}
@@ -1879,6 +2026,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                                 shipMut.mutate({
                                   packageId: pkg.id,
                                   trackingNumber: shipTrackingByPkg[pkg.id],
+                                  trackingUrl: shipUrlByPkg[pkg.id],
                                 })
                               }
                             >
@@ -2114,7 +2262,14 @@ export function MarketplacePanel({ me }: { me: Me }) {
                               type="button"
                               className="sm danger"
                               disabled={decideReturnMut.isPending}
-                              onClick={() => decideReturnMut.mutate({ returnId: r.id, decision: 'REJECTED' })}
+                              onClick={() =>
+                                setRejectModal({
+                                  returnId: r.id,
+                                  channel: r.account.channel,
+                                  reasonCode: '',
+                                  note: '',
+                                })
+                              }
                             >
                               Reddet
                             </button>
@@ -2829,6 +2984,35 @@ export function MarketplacePanel({ me }: { me: Me }) {
                   </div>
                 </>
               )}
+              {accountModal.id && accountModal.channel === 'HEPSIBURADA' && (
+                <>
+                  <div className="field">
+                    <label>Webhook Kullanıcı Adı (Boş bırakılırsa değişmez)</label>
+                    <input
+                      value={accountModal.webhookUsername}
+                      onChange={(e) => setAccountModal({ ...accountModal, webhookUsername: e.target.value })}
+                      placeholder="Hepsiburada'nın bize göndereceği Basic Auth kullanıcı adı"
+                      autoComplete="off"
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Webhook Şifresi (Boş bırakılırsa değişmez)</label>
+                    <input
+                      type="password"
+                      value={accountModal.webhookPassword}
+                      onChange={(e) => setAccountModal({ ...accountModal, webhookPassword: e.target.value })}
+                      placeholder="Basic Auth şifresi"
+                      autoComplete="new-password"
+                    />
+                  </div>
+                  <div style={{ fontSize: 12, color: '#667085', marginBottom: 8 }}>
+                    Hepsiburada panelinde kaydedilecek adres:{' '}
+                    <code>{`${window.location.origin}/api/marketplace/webhooks/hepsiburada/${accountModal.id}`}</code>
+                    <br />
+                    Adres internetten erişilebilir olmalıdır; localhost adresi Hepsiburada tarafından çağrılamaz.
+                  </div>
+                </>
+              )}
               <div className="field">
                 <label>Varsayılan Güvenlik Stoğu</label>
                 <input
@@ -2852,6 +3036,129 @@ export function MarketplacePanel({ me }: { me: Me }) {
           </form>
         </div>
       )}
+
+      {cancelModal && (
+        <div className="modal-backdrop" onClick={() => setCancelModal(null)}>
+          <form
+            className="modal"
+            style={{ maxWidth: 480, width: '95%' }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              cancelOrderMut.mutate({
+                orderId: cancelModal.orderId,
+                reasonCode: cancelModal.reasonCode,
+                note: cancelModal.note,
+              });
+            }}
+          >
+            <h2>⚠️ Siparişi İptal Et</h2>
+            {cancelModal.channel === 'AMAZON' ? (
+              <p style={{ fontSize: 13, color: '#475467' }}>
+                <strong>{cancelModal.orderNumber}</strong> yalnızca ERP'de iptal edilir ve rezerve cihazlar stoğa geri
+                açılır. Amazon için API üzerinden iptal bildirimi yoktur; iptali Amazon panelinden de yapın.
+              </p>
+            ) : (
+              <>
+                <p style={{ fontSize: 13, color: '#475467' }}>
+                  <strong>{cancelModal.orderNumber}</strong> pazaryerinde de iptal edilir (tedarik edilemedi). Pazaryeri
+                  iptali reddederse sipariş ERP'de iptal edilmez. Rezerve cihazlar stoğa geri açılır.
+                </p>
+                <div className="field">
+                  <label>İptal Sebebi Kodu (isteğe bağlı)</label>
+                  <input
+                    value={cancelModal.reasonCode}
+                    onChange={(e) => setCancelModal({ ...cancelModal, reasonCode: e.target.value })}
+                    placeholder={
+                      cancelModal.channel === 'HEPSIBURADA'
+                        ? 'Boş: 83 (varsayılan)'
+                        : cancelModal.channel === 'N11'
+                          ? 'Boş: stok sebebi otomatik seçilir'
+                          : 'Boş: 500 (stok tükendi)'
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label>Açıklama (isteğe bağlı)</label>
+                  <input
+                    value={cancelModal.note}
+                    onChange={(e) => setCancelModal({ ...cancelModal, note: e.target.value })}
+                  />
+                </div>
+              </>
+            )}
+            <div className="modal-actions">
+              <button type="button" onClick={() => setCancelModal(null)}>
+                Vazgeç
+              </button>
+              <button className="danger" disabled={cancelOrderMut.isPending}>
+                {cancelOrderMut.isPending ? 'İptal ediliyor…' : 'Siparişi İptal Et'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {rejectModal && (() => {
+        const ch = rejectModal.channel;
+        const needsNumericReason = ch === 'IDEFIX' || ch === 'N11';
+        const needsNote = ch === 'HEPSIBURADA' || ch === 'N11';
+        const reasonHint =
+          ch === 'IDEFIX'
+            ? 'Sayısal ret sebebi ID (claim-decline-reasons)'
+            : ch === 'N11'
+              ? 'Sayısal ret sebebi ID (ClaimReturnDenyReasonTypes)'
+              : ch === 'HEPSIBURADA'
+                ? 'Hepsiburada ret sebebi kodu (ClaimRejectionReason)'
+                : 'Ret sebebi ID (boşsa 1 kullanılır)';
+        const reasonOk = !needsNumericReason || /^\d+$/.test(rejectModal.reasonCode.trim());
+        const noteOk = !needsNote || rejectModal.note.trim().length > 0;
+        return (
+          <div className="modal-backdrop" onClick={() => setRejectModal(null)}>
+            <form
+              className="modal"
+              style={{ maxWidth: 480, width: '95%' }}
+              onClick={(e) => e.stopPropagation()}
+              onSubmit={(e) => {
+                e.preventDefault();
+                decideReturnMut.mutate({
+                  returnId: rejectModal.returnId,
+                  decision: 'REJECTED',
+                  reasonCode: rejectModal.reasonCode,
+                  note: rejectModal.note,
+                });
+              }}
+            >
+              <h2>İadeyi Reddet</h2>
+              <div className="field">
+                <label>Ret Sebebi {needsNumericReason || ch === 'HEPSIBURADA' ? '*' : ''}</label>
+                <input
+                  required={needsNumericReason || ch === 'HEPSIBURADA'}
+                  value={rejectModal.reasonCode}
+                  onChange={(e) => setRejectModal({ ...rejectModal, reasonCode: e.target.value })}
+                  placeholder={reasonHint}
+                />
+              </div>
+              <div className="field">
+                <label>Satıcı Açıklaması {needsNote ? '*' : '(isteğe bağlı)'}</label>
+                <input
+                  required={needsNote}
+                  value={rejectModal.note}
+                  onChange={(e) => setRejectModal({ ...rejectModal, note: e.target.value })}
+                />
+              </div>
+              <div className="modal-actions">
+                <button type="button" onClick={() => setRejectModal(null)}>
+                  Vazgeç
+                </button>
+                <button className="danger" disabled={decideReturnMut.isPending || !reasonOk || !noteOk}>
+                  {decideReturnMut.isPending ? 'Gönderiliyor…' : 'İadeyi Reddet'}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
 
       {listingModal && (
         <div className="modal-backdrop" onClick={() => setListingModal(null)}>

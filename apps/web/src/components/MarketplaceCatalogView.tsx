@@ -6,6 +6,7 @@ import { EditableGeneralCatalogItem, GeneralProductEditDrawer } from './GeneralP
 import { ListingEditDrawer } from './ListingEditDrawer';
 import { ChannelEmblem, getChannelMeta } from './MarketplaceEmblems';
 import { SendToMarketplaceModal } from './SendToMarketplaceModal';
+import { describePublishResult, PublishResponse } from '../utils/publishResult';
 
 export interface CatalogAccountItem {
   id: string;
@@ -111,7 +112,7 @@ interface StockDetailTarget {
 
 interface LiveEvent {
   id: string;
-  type: 'ORDER_CREATED' | 'ORDER_CANCELLED' | 'RETURN_CREATED' | 'AUTO_CLOSED_OUT_OF_STOCK' | 'LISTING_PUBLISHED' | 'LISTING_SYNCED';
+  type: 'ORDER_CREATED' | 'ORDER_CANCELLED' | 'RETURN_CREATED' | 'AUTO_CLOSED_OUT_OF_STOCK' | 'LISTING_PUBLISHED' | 'LISTING_SYNCED' | 'SHIPMENT_UPDATED';
   channel: string;
   accountId: string;
   storeName?: string;
@@ -1289,9 +1290,23 @@ export function MarketplaceCatalogView({
                           </div>
                         )}
 
-                        {pItem && (
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}>
+                        {pItem && (() => {
+                          const remoteLive =
+                            pItem.listingStatus === 'ACTIVE' || pItem.listingStatus === 'PENDING_APPROVAL';
+                          const badge = pItem.isLinked
+                            ? { label: 'Bağlı', bg: '#ecfdf3', fg: '#027a48', dot: '#12b76a' }
+                            : pItem.isClosed
+                              ? { label: 'Satışa Kapatıldı', bg: '#fef3f2', fg: '#b42318', dot: '#f04438' }
+                              : pItem.listingStatus === 'ACTIVE'
+                                ? { label: 'Satışta', bg: '#ecfdf3', fg: '#027a48', dot: '#12b76a' }
+                                : pItem.listingStatus === 'PENDING_APPROVAL'
+                                  ? { label: 'Onay Bekliyor', bg: '#eff8ff', fg: '#175cd3', dot: '#2e90fa' }
+                                  : pItem.listingStatus === 'REJECTED'
+                                    ? { label: 'Reddedildi', bg: '#fef3f2', fg: '#b42318', dot: '#f04438' }
+                                    : { label: 'Taslak', bg: '#fffaeb', fg: '#b54708', dot: '#f79009' };
+                          return (
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2, minWidth: 0 }}>
                               <span
                                 style={{
                                   display: 'inline-flex',
@@ -1301,8 +1316,9 @@ export function MarketplaceCatalogView({
                                   borderRadius: 999,
                                   fontSize: 11.5,
                                   fontWeight: 600,
-                                  background: pItem.isLinked ? '#ecfdf3' : pItem.isClosed ? '#fef3f2' : '#fffaeb',
-                                  color: pItem.isLinked ? '#027a48' : pItem.isClosed ? '#b42318' : '#b54708',
+                                  whiteSpace: 'nowrap',
+                                  background: badge.bg,
+                                  color: badge.fg,
                                 }}
                               >
                                 <span
@@ -1310,30 +1326,57 @@ export function MarketplaceCatalogView({
                                     width: 6,
                                     height: 6,
                                     borderRadius: '50%',
-                                    background: pItem.isLinked ? '#12b76a' : pItem.isClosed ? '#f04438' : '#f79009',
+                                    background: badge.dot,
                                   }}
                                 />
-                                <span>{pItem.isLinked ? 'Bağlı' : pItem.isClosed ? 'Satışa Kapatıldı' : 'Taslak'}</span>
+                                <span>{badge.label}</span>
                               </span>
                               {pItem.externalProductId && (
-                                <span className="mono" style={{ fontSize: 11, color: '#667085' }}>
+                                <span
+                                  className="mono"
+                                  style={{ fontSize: 11, color: '#667085', maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                                  title={pItem.externalProductId}
+                                >
                                   {pItem.externalProductId}
                                 </span>
                               )}
                             </div>
 
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                              {canManage && !pItem.isLinked && pItem.sellableQty > 0 && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                              {canManage && !pItem.isLinked && !pItem.isEnabled && remoteLive && pItem.sellableQty > 0 && (
                                 <button
                                   type="button"
-                                  style={{ ...navyBtnStyle, padding: '5px 10px', fontSize: 11.5 }}
+                                  title="Pazaryerinde zaten satışta; stok ve fiyat bu ERP'den yönetilsin"
+                                  style={{ ...outlineBtnStyle, padding: '5px 10px', fontSize: 11.5, whiteSpace: 'nowrap' }}
                                   onClick={async () => {
                                     try {
-                                      await api(`/marketplace/listings/${pItem.listingId}/publish`, {
+                                      await api(`/marketplace/listings/${pItem.listingId}`, {
+                                        method: 'PATCH',
+                                        body: JSON.stringify({ isEnabled: true }),
+                                      });
+                                      onNotice(`✓ ${pItem.productName} ERP stok/fiyat yönetimine bağlandı.`);
+                                      qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
+                                    } catch (err) {
+                                      onError(err instanceof Error ? err.message : 'Bağlama başarısız');
+                                    }
+                                  }}
+                                >
+                                  ERP'ye Bağla
+                                </button>
+                              )}
+                              {canManage && !pItem.isLinked && !remoteLive && pItem.sellableQty > 0 && (
+                                <button
+                                  type="button"
+                                  style={{ ...navyBtnStyle, padding: '5px 10px', fontSize: 11.5, whiteSpace: 'nowrap' }}
+                                  onClick={async () => {
+                                    try {
+                                      const res = await api<PublishResponse>(`/marketplace/listings/${pItem.listingId}/publish`, {
                                         method: 'POST',
                                         body: JSON.stringify({ softLaunchZeroStock: false }),
                                       });
-                                      onNotice(`🚀 ${pItem.productName} pazaryerinde satışa açıldı.`);
+                                      const result = describePublishResult(pItem.productName, res);
+                                      if (result.tone === 'error') onError(result.text);
+                                      else onNotice(result.text);
                                       qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
                                     } catch (err) {
                                       onError(err instanceof Error ? err.message : 'Satışa açma başarısız');
@@ -1366,7 +1409,8 @@ export function MarketplaceCatalogView({
                               )}
                             </div>
                           </div>
-                        )}
+                          );
+                        })()}
                       </td>
                     </tr>
                   );

@@ -5,7 +5,8 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterRegistryService } from '../core/adapter-registry.service';
 import { MarketplacePricingService } from '../sync/marketplace-pricing.service';
 import { MarketplaceStockService } from '../sync/marketplace-stock.service';
-import { MarketplaceListingService } from './marketplace-listing.service';
+import { MarketplacePublishService } from './marketplace-publish.service';
+import { MarketplaceListingService, mapRemoteListingStatus } from './marketplace-listing.service';
 
 describe('MarketplaceListingService', () => {
   let prisma: {
@@ -226,5 +227,110 @@ describe('MarketplaceListingService', () => {
     const onlyA = await service.getPixaCatalog({ view: 'general', grade: 'a' });
     expect(onlyA.total).toBe(1);
     expect(onlyA.items.map((i) => i.variantId)).toEqual(['v1']);
+  });
+
+  it('adopts the remote product status when reconciling instead of leaving listings as drafts', async () => {
+    prisma.marketplaceAccount.findUnique.mockResolvedValue({
+      id: 'acc-1',
+      channel: MarketplaceChannel.TRENDYOL,
+      defaultAllowedGrades: ['A', 'B'],
+      defaultSafetyStock: 1,
+    });
+    registry.getAdapter.mockReturnValue({
+      fetchStoreProducts: jest.fn().mockResolvedValue({
+        products: [
+          { externalProductId: '1', stockCode: 'S1', barcode: '111', title: 'Canlı', status: 'ON_SALE' },
+          { externalProductId: '2', stockCode: 'S2', barcode: '222', title: 'Kapalı', status: 'ON_SALE' },
+        ],
+      }),
+    });
+    prisma.variant.findFirst.mockResolvedValue({ id: 'var-1', equivalenceGroupId: null });
+    prisma.marketplaceListing.findFirst
+      .mockResolvedValueOnce({ id: 'lst-draft', listingStatus: 'DRAFT', externalProductId: null })
+      .mockResolvedValueOnce({ id: 'lst-paused', listingStatus: 'PAUSED', externalProductId: null });
+
+    await service.reconcileStoreProducts('acc-1', {});
+
+    const updates = prisma.marketplaceListing.update.mock.calls.map((c) => c[0]);
+    expect(updates[0].where).toEqual({ id: 'lst-draft' });
+    expect(updates[0].data.listingStatus).toBe('ACTIVE');
+    expect(updates[1].where).toEqual({ id: 'lst-paused' });
+    expect(updates[1].data.listingStatus).toBeUndefined();
+  });
+
+  it('maps remote status strings to listing statuses', () => {
+    expect(mapRemoteListingStatus('ON_SALE')).toBe('ACTIVE');
+    expect(mapRemoteListingStatus('MATCHED')).toBe('ACTIVE');
+    expect(mapRemoteListingStatus('Active')).toBe('ACTIVE');
+    expect(mapRemoteListingStatus('PENDING')).toBe('PENDING_APPROVAL');
+    expect(mapRemoteListingStatus('Prepared')).toBe('PENDING_APPROVAL');
+    expect(mapRemoteListingStatus('CatalogRejected')).toBe('REJECTED');
+    expect(mapRemoteListingStatus('whatever')).toBeUndefined();
+    expect(mapRemoteListingStatus(undefined)).toBeUndefined();
+  });
+
+  it('syncProductContent sends content to every enabled auto-sync listing and isolates failures', async () => {
+    const updateListingContent = jest
+      .fn()
+      .mockResolvedValueOnce({ listingId: 'l1' })
+      .mockRejectedValueOnce(new Error('Trendyol reddetti'));
+    const svc = new MarketplaceListingService(
+      prisma as unknown as PrismaService,
+      registry as unknown as AdapterRegistryService,
+      stockSvc as unknown as MarketplaceStockService,
+      pricingSvc as unknown as MarketplacePricingService,
+      { log: jest.fn() } as unknown as AuditService,
+      { updateListingContent } as unknown as MarketplacePublishService,
+    );
+    prisma.marketplaceListing.findMany.mockResolvedValue([
+      { id: 'l1', account: { channel: MarketplaceChannel.TRENDYOL } },
+      { id: 'l2', account: { channel: MarketplaceChannel.TRENDYOL } },
+      { id: 'l3', account: { channel: MarketplaceChannel.IDEFIX } },
+    ]);
+    registry.getAdapter.mockImplementation((channel: MarketplaceChannel) =>
+      channel === MarketplaceChannel.TRENDYOL ? { updateProductsBatch: jest.fn() } : {},
+    );
+    prisma.marketplaceListing.update.mockResolvedValue({});
+
+    const res = await svc.syncProductContent('prod-1', {});
+    expect(res).toEqual({ attempted: 3, succeeded: 1, errors: ['l2: Trendyol reddetti'] });
+    expect(updateListingContent).toHaveBeenCalledTimes(2);
+    expect(prisma.marketplaceListing.update).toHaveBeenCalledWith({
+      where: { id: 'l2' },
+      data: { lastError: 'İçerik güncellenemedi: Trendyol reddetti' },
+    });
+    expect(prisma.marketplaceListing.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ isEnabled: true, autoSyncOnEdit: true, listingStatus: 'ACTIVE' }),
+      }),
+    );
+  });
+
+  it('syncProductContent drops stale listing copies of the fields edited on the product card', async () => {
+    const updateListingContent = jest.fn().mockResolvedValue({});
+    const svc = new MarketplaceListingService(
+      prisma as unknown as PrismaService,
+      registry as unknown as AdapterRegistryService,
+      stockSvc as unknown as MarketplaceStockService,
+      pricingSvc as unknown as MarketplacePricingService,
+      { log: jest.fn() } as unknown as AuditService,
+      { updateListingContent } as unknown as MarketplacePublishService,
+    );
+    prisma.marketplaceListing.findMany.mockResolvedValue([
+      {
+        id: 'l1',
+        account: { channel: MarketplaceChannel.TRENDYOL },
+        customPayloadJson: { title: 'Eski', description: 'Eski açıklama', images: ['https://x/y.jpg'], keep: 1 },
+      },
+    ]);
+    registry.getAdapter.mockReturnValue({ updateProductsBatch: jest.fn() });
+    prisma.marketplaceListing.update.mockResolvedValue({});
+
+    await svc.syncProductContent('prod-1', {}, { title: true, images: true });
+    expect(prisma.marketplaceListing.update).toHaveBeenCalledWith({
+      where: { id: 'l1' },
+      data: { customPayloadJson: { description: 'Eski açıklama', keep: 1 } },
+    });
+    expect(updateListingContent).toHaveBeenCalledWith('l1', {});
   });
 });

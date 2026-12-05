@@ -6,6 +6,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AdapterRegistryService } from '../core/adapter-registry.service';
 import { MarketplaceEventsService } from '../events/marketplace-events.service';
 import { MarketplacePricingService } from './marketplace-pricing.service';
+import { pickListingBarcode, resolveMarketplaceSku } from '../core/marketplace-sku';
 
 export interface ComputedListingStock {
   listingId: string;
@@ -106,7 +107,7 @@ export class MarketplaceStockService {
       where: { id: listingId },
       include: {
         account: true,
-        variant: true,
+        variant: { include: { barcodes: true } },
         equivalenceGroup: true,
       },
     });
@@ -117,8 +118,8 @@ export class MarketplaceStockService {
       throw new BadRequestException('Listeleme yayına açık değil (isEnabled=false).');
     }
 
-    const sku = listing.externalSku || listing.variant?.sku || listing.equivalenceGroup?.altCode;
-    const barcode = listing.externalBarcode || sku || '';
+    const barcode = pickListingBarcode(listing.externalBarcode, listing.variant?.barcodes);
+    const sku = resolveMarketplaceSku(listing, barcode);
     if (!sku) {
       throw new BadRequestException('Pazaryeri SKU bilgisi eksik; stok gönderilemez.');
     }
