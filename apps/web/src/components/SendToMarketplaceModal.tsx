@@ -1,3 +1,4 @@
+import { MpIcon } from '../pages/marketplace/icons';
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
@@ -110,7 +111,7 @@ const ATTR_SOURCE_LABEL: Record<string, string> = {
   PRODUCT_CARD: 'Ürün Kartından Otomatik',
   TITLE_INFERENCE: 'Başlıktan Otomatik',
   CATEGORY_DEFAULT: 'Kategori Şablonu',
-  AI_INFERRED: '✨ AI Otomatik',
+  AI_INFERRED: 'AI Otomatik',
   MISSING: 'Seçim Gerekli',
 };
 
@@ -410,7 +411,7 @@ export function SendToMarketplaceModal({
             </div>
           </div>
           <button type="button" className="sm" onClick={onClose}>
-            ✕ Kapat
+            <MpIcon name="close" /> Kapat
           </button>
         </div>
 
@@ -512,7 +513,7 @@ export function SendToMarketplaceModal({
                 >
                   {forceAutoFillMut.isPending || prepareQ.isFetching
                     ? 'Dolduruluyor…'
-                    : '✨ Tümünü Otomatik Doldur'}
+                    : 'Tümünü Otomatik Doldur'}
                 </button>
                 {p.supportsCatalogOfferMatch && (
                   <select

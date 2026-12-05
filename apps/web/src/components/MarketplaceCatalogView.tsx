@@ -4,6 +4,7 @@ import { api, tokens } from '../api';
 import { CatalogTransferModal } from './CatalogTransferModal';
 import { EditableGeneralCatalogItem, GeneralProductEditDrawer } from './GeneralProductEditDrawer';
 import { ListingEditDrawer } from './ListingEditDrawer';
+import { MpIcon } from '../pages/marketplace/icons';
 import { ChannelEmblem, getChannelMeta } from './MarketplaceEmblems';
 import { SendToMarketplaceModal } from './SendToMarketplaceModal';
 import { describePublishResult, PublishResponse } from '../utils/publishResult';
@@ -62,6 +63,7 @@ interface PlatformCatalogItem {
   sku: string;
   barcode: string | null;
   externalProductId: string | null;
+  externalSku?: string | null;
   imageUrl: string | null;
   sellableQty: number;
   poolQty: number;
@@ -124,7 +126,7 @@ interface LiveEvent {
   createdAt: string;
 }
 
-const PIXA_NAVY = '#2c3856';
+const PIXA_NAVY = 'var(--accent)';
 
 function PixaSparkline({ variant }: { variant: 'green' | 'purple' }) {
   const stroke = variant === 'green' ? '#10b981' : '#6366f1';
@@ -167,11 +169,11 @@ const outlineBtnStyle: React.CSSProperties = {
   gap: 7,
   padding: '8px 13px',
   borderRadius: 8,
-  background: '#ffffff',
-  color: '#344054',
-  border: '1px solid #d0d5dd',
+  background: 'var(--surface)',
+  color: 'var(--text-secondary)',
+  border: '1px solid var(--border-strong)',
   fontWeight: 600,
-  fontSize: 13,
+  fontSize: 12.5,
   cursor: 'pointer',
   boxShadow: '0 1px 2px rgba(16, 24, 40, 0.05)',
 };
@@ -341,7 +343,7 @@ export function MarketplaceCatalogView({
         body: JSON.stringify({ listingIds: selectedIds, softLaunchZeroStock: false }),
       });
       if (res.succeeded.length > 0) {
-        onNotice(`🚀 ${res.succeeded.length} ürün pazaryerinde satışa açıldı.`);
+        onNotice(`${res.succeeded.length} ürün pazaryerinde satışa açıldı.`);
       }
       if (res.failed.length > 0) {
         onError(`${res.failed.length} ürün açılamadı: ${res.failed[0].error}`);
@@ -364,7 +366,7 @@ export function MarketplaceCatalogView({
         method: 'POST',
         body: JSON.stringify({ listingIds: selectedIds }),
       });
-      onNotice(`⏸ ${res.pausedCount} ürün satışa kapatıldı ve stok 0 gönderildi.`);
+      onNotice(`${res.pausedCount} ürün satışa kapatıldı ve stok 0 gönderildi.`);
       setSelectedIds([]);
       qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
     } catch (err) {
@@ -391,7 +393,7 @@ export function MarketplaceCatalogView({
           // continue others
         }
       }
-      onNotice(`🔄 ${ok} ürün için stok ve fiyat pazaryerinde güncellendi.`);
+      onNotice(`${ok} ürün için stok ve fiyat pazaryerinde güncellendi.`);
       qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
     } finally {
       setBulkBusy(false);
@@ -456,11 +458,7 @@ export function MarketplaceCatalogView({
             >
               <strong>{liveEvents[0].title}:</strong> {liveEvents[0].message}
             </span>
-          ) : (
-            <span style={{ fontSize: 12, color: '#667085' }}>
-              Satış, iade ve stok 0 otomatik kapatma olayları burada anlık görünür.
-            </span>
-          )}
+          ) : null}
         </div>
         {liveEvents.length > 0 && (
           <span style={{ fontSize: 11.5, color: '#667085' }}>Son {liveEvents.length} canlı olay</span>
@@ -554,7 +552,7 @@ export function MarketplaceCatalogView({
                     <span>Genel Ürün Listesi</span>
                   )}
                 </span>
-                <span style={{ fontSize: 11, color: '#667085' }}>▾</span>
+                <MpIcon name="chevron" size={13} />
               </button>
 
               {platformMenuOpen && (
@@ -666,8 +664,8 @@ export function MarketplaceCatalogView({
                   }}
                   style={{ ...outlineBtnStyle, minWidth: 165, justifyContent: 'space-between', padding: '9px 14px' }}
                 >
-                  <span>⊞ {statusLabel}</span>
-                  <span style={{ fontSize: 11, color: '#667085' }}>▾</span>
+                  <span><MpIcon name="grid" /> {statusLabel}</span>
+                  <MpIcon name="chevron" size={13} />
                 </button>
                 {statusMenuOpen && (
                   <div
@@ -736,7 +734,7 @@ export function MarketplaceCatalogView({
                     }>(`/marketplace/accounts/${view}/sync-product-statuses`, { method: 'POST' });
                     const sm = res.summary;
                     onNotice(
-                      `✓ ${res.checkedCount ?? 0} ürün kontrol edildi, ${res.updatedCount ?? 0} kayıt güncellendi` +
+                      `${res.checkedCount ?? 0} ürün kontrol edildi, ${res.updatedCount ?? 0} kayıt güncellendi` +
                         (sm ? ` (satışta ${sm.active}, onay bekleyen ${sm.pending}, reddedilen ${sm.rejected}, kapalı ${sm.paused}).` : '.'),
                     );
                     qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
@@ -747,11 +745,12 @@ export function MarketplaceCatalogView({
                   }
                 }}
               >
-                {checkingStatuses ? 'Kontrol ediliyor…' : '🔍 Durumları Kontrol Et'}
+                <MpIcon name="search" />
+                {checkingStatuses ? 'Kontrol ediliyor…' : 'Durumları Kontrol Et'}
               </button>
             )}
             <button type="button" style={outlineBtnStyle} onClick={() => catalogQ.refetch()}>
-              ☁️ Yenile
+              <MpIcon name="refresh" /> Yenile
             </button>
           </div>
         </div>
@@ -759,9 +758,9 @@ export function MarketplaceCatalogView({
         {/* Row 2: Navy Filtrele + Kataloğa Aktar / Toplu İşlemler + Inline Search */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <button type="button" style={navyBtnStyle} onClick={() => setFilterOpen((v) => !v)}>
-            <span>▽</span>
+            <MpIcon name="filter" />
             <span>Filtrele</span>
-            <span style={{ fontSize: 10 }}>▾</span>
+            <MpIcon name="chevron" size={13} />
           </button>
 
           {canManage && isGeneral && (
@@ -784,7 +783,7 @@ export function MarketplaceCatalogView({
                   setBulkQuickOpen(true);
                 }}
               >
-                <span>⚡</span>
+                <MpIcon name="bolt" />
                 <span>Toplu Satışa Aç{selectedIds.length > 0 ? ` (${selectedIds.length})` : ''}</span>
               </button>
               <button
@@ -811,8 +810,8 @@ export function MarketplaceCatalogView({
                 disabled={bulkBusy}
                 onClick={() => setBulkMenuOpen((v) => !v)}
               >
-                <span>☰ Toplu İşlemler {selectedIds.length > 0 ? `(${selectedIds.length})` : ''}</span>
-                <span style={{ fontSize: 10 }}>▾</span>
+                <span><MpIcon name="list" /> Toplu İşlemler {selectedIds.length > 0 ? `(${selectedIds.length})` : ''}</span>
+                <MpIcon name="chevron" size={13} />
               </button>
               {bulkMenuOpen && (
                 <div
@@ -846,7 +845,7 @@ export function MarketplaceCatalogView({
                       cursor: selectedIds.length === 0 ? 'not-allowed' : 'pointer',
                     }}
                   >
-                    🚀 Seçilenleri Satışa Aç
+                    <MpIcon name="rocket" /> Seçilenleri Satışa Aç
                   </button>
                   <button
                     type="button"
@@ -863,7 +862,7 @@ export function MarketplaceCatalogView({
                       cursor: selectedIds.length === 0 ? 'not-allowed' : 'pointer',
                     }}
                   >
-                    🔄 Stok &amp; Fiyat Şimdi Güncelle
+                    <MpIcon name="refresh" /> Stok &amp; Fiyat Şimdi Güncelle
                   </button>
                   <button
                     type="button"
@@ -881,7 +880,7 @@ export function MarketplaceCatalogView({
                       cursor: selectedIds.length === 0 ? 'not-allowed' : 'pointer',
                     }}
                   >
-                    ⏸ Seçilenleri Satışa Kapat
+                    <MpIcon name="pause" /> Seçilenleri Satışa Kapat
                   </button>
                 </div>
               )}
@@ -925,7 +924,7 @@ export function MarketplaceCatalogView({
         }}
       >
         <div style={{ maxHeight: 640, overflowY: 'auto', overflowX: 'hidden' }}>
-          <table style={{ width: '100%', tableLayout: 'fixed', borderCollapse: 'collapse' }}>
+          <table className="mp-cards mp-catalog" style={{ width: '100%', tableLayout: 'fixed', borderCollapse: 'collapse' }}>
             <thead>
               <tr style={{ background: '#f9fafb', borderBottom: '1px solid #eaecf0' }}>
                 <th style={{ width: 34, padding: '12px 6px', textAlign: 'center' }}>
@@ -936,22 +935,22 @@ export function MarketplaceCatalogView({
                   />
                 </th>
                 <th style={{ width: 64, padding: '12px 6px', fontSize: 12, fontWeight: 600, color: '#475467', textAlign: 'left', whiteSpace: 'nowrap' }}>
-                  ↕ Id
+                  Id
                 </th>
                 <th style={{ padding: '12px 8px', fontSize: 12, fontWeight: 600, color: '#475467', textAlign: 'left' }}>
-                  ↕ Ürün Adı
+                  Ürün Adı
                 </th>
                 <th style={{ width: 112, padding: '12px 6px', fontSize: 12, fontWeight: 600, color: '#475467', textAlign: 'left', whiteSpace: 'nowrap' }}>
-                  ↕ Sku
+                  Sku
                 </th>
                 <th style={{ width: 68, padding: '12px 6px', fontSize: 12, fontWeight: 600, color: '#475467', textAlign: 'center', whiteSpace: 'nowrap' }}>
-                  ↕ Stok
+                  Stok
                 </th>
                 <th style={{ width: 100, padding: '12px 6px', fontSize: 12, fontWeight: 600, color: '#475467', textAlign: 'center', whiteSpace: 'nowrap' }}>
-                  ↕ Liste
+                  Liste
                 </th>
                 <th style={{ width: 100, padding: '12px 6px', fontSize: 12, fontWeight: 600, color: '#475467', textAlign: 'center', whiteSpace: 'nowrap' }}>
-                  ↕ Satış
+                  Satış
                 </th>
                 <th style={{ width: 146, padding: '12px 10px', fontSize: 12, fontWeight: 600, color: '#475467', textAlign: 'left', whiteSpace: 'nowrap' }}>
                   {isGeneral ? 'Katalog Durumu' : 'Entegrasyon'}
@@ -1037,7 +1036,7 @@ export function MarketplaceCatalogView({
                                 flexShrink: 0,
                               }}
                             >
-                              📦
+                              <MpIcon name="box" size={18} />
                             </div>
                           )}
                           <div style={{ minWidth: 0, flex: 1 }}>
@@ -1259,7 +1258,7 @@ export function MarketplaceCatalogView({
                                 color: '#344054',
                               }}
                             >
-                              <span style={{ color: '#64748b' }}>⊞</span>
+                              <span style={{ color: '#64748b' }}><MpIcon name="grid" size={12} /></span>
                               <span>{gItem.connectedChannelCount}</span>
                             </span>
                             {gItem.activeChannels.map((ch) => (
@@ -1288,13 +1287,13 @@ export function MarketplaceCatalogView({
                                   try {
                                     if (gItem.isUrgentClearance) {
                                       await api(`/catalog/products/${gItem.productId}/urgent-clearance`, { method: 'DELETE' });
-                                      onNotice(`✓ ${gItem.productName} için acil elden çıkarma işareti geri çekildi.`);
+                                      onNotice(`${gItem.productName} için acil elden çıkarma işareti geri çekildi.`);
                                     } else {
                                       await api(`/catalog/products/${gItem.productId}/urgent-clearance`, {
                                         method: 'POST',
                                         body: JSON.stringify({}),
                                       });
-                                      onNotice(`🚨 ${gItem.productName} acil elden çıkarılacak olarak işaretlendi (15 günde bir uyarı).`);
+                                      onNotice(`${gItem.productName} acil elden çıkarılacak olarak işaretlendi (15 günde bir uyarı).`);
                                     }
                                     qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
                                     qc.invalidateQueries({ queryKey: ['urgent-clearance-alerts'] });
@@ -1315,7 +1314,7 @@ export function MarketplaceCatalogView({
                                   cursor: 'pointer',
                                 }}
                               >
-                                🚨
+                                <MpIcon name="alert" />
                               </button>
                             )}
                           </div>
@@ -1362,6 +1361,11 @@ export function MarketplaceCatalogView({
                                 />
                                 <span>{badge.label}</span>
                               </span>
+                              {pItem.lastError && !pItem.isLinked && (
+                                <span className="mp-row-error" title={pItem.lastError}>
+                                  {pItem.lastError}
+                                </span>
+                              )}
                               {pItem.externalProductId && (
                                 <span
                                   className="mono"
@@ -1374,6 +1378,27 @@ export function MarketplaceCatalogView({
                             </div>
 
                             <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                              {canManage && view !== 'general' && pItem.externalSku && /PRE_MATCHED/i.test(pItem.lastError ?? '') && (
+                                <button
+                                  type="button"
+                                  title="Hepsiburada ürünü kataloğunda bir ürünle ön eşleştirdi; eşleşmeyi onaylarsanız listeleme oluşturulur"
+                                  style={{ ...navyBtnStyle, padding: '5px 10px', fontSize: 11.5, whiteSpace: 'nowrap' }}
+                                  onClick={async () => {
+                                    try {
+                                      await api(`/marketplace/accounts/${view}/approve-prematch`, {
+                                        method: 'POST',
+                                        body: JSON.stringify({ merchantSkus: [pItem.externalSku] }),
+                                      });
+                                      onNotice(`✓ ${pItem.productName} için Hepsiburada eşleşmesi onaylandı; birkaç dakika sonra durumları kontrol edin.`);
+                                      qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
+                                    } catch (err) {
+                                      onError(err instanceof Error ? err.message : 'Eşleşme onayı başarısız');
+                                    }
+                                  }}
+                                >
+                                  Eşleşmeyi Onayla
+                                </button>
+                              )}
                               {canManage && !pItem.isLinked && !pItem.isEnabled && remoteLive && pItem.sellableQty > 0 && (
                                 <button
                                   type="button"
@@ -1385,7 +1410,7 @@ export function MarketplaceCatalogView({
                                         method: 'PATCH',
                                         body: JSON.stringify({ isEnabled: true }),
                                       });
-                                      onNotice(`✓ ${pItem.productName} ERP stok/fiyat yönetimine bağlandı.`);
+                                      onNotice(`${pItem.productName} ERP stok/fiyat yönetimine bağlandı.`);
                                       qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
                                     } catch (err) {
                                       onError(err instanceof Error ? err.message : 'Bağlama başarısız');
@@ -1428,14 +1453,14 @@ export function MarketplaceCatalogView({
                                         method: 'POST',
                                         body: JSON.stringify({ syncStock: true, syncPrice: true }),
                                       });
-                                      onNotice(`🔄 ${pItem.sku} pazaryerinde güncellendi.`);
+                                      onNotice(`${pItem.sku} pazaryerinde güncellendi.`);
                                       qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
                                     } catch (err) {
                                       onError(err instanceof Error ? err.message : 'Güncelleme başarısız');
                                     }
                                   }}
                                 >
-                                  🔄
+                                  <MpIcon name="refresh" />
                                 </button>
                               )}
                             </div>
@@ -1459,7 +1484,7 @@ export function MarketplaceCatalogView({
         accounts={accounts}
         onClose={() => setTransferOpen(false)}
         onSuccess={({ createdCount, updatedCount, targetAccountIds }) => {
-          onNotice(`✓ ${createdCount} yeni taslak oluşturuldu, ${updatedCount} kayıt güncellendi.`);
+          onNotice(`${createdCount} yeni taslak oluşturuldu, ${updatedCount} kayıt güncellendi.`);
           setSelectedIds([]);
           qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
           if (targetAccountIds.length === 1) {
@@ -1500,13 +1525,13 @@ export function MarketplaceCatalogView({
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
               <div>
-                <h2 style={{ margin: 0 }}>⚡ Seçili Ürünleri Toplu Satışa Aç ({selectedIds.length} Ürün)</h2>
+                <h2 style={{ margin: 0 }}>Seçili Ürünleri Toplu Satışa Aç ({selectedIds.length} Ürün)</h2>
                 <div className="muted" style={{ fontSize: 12.5, marginTop: 2 }}>
                   Markası, kategorisi ve zorunlu özellikleri hazır olan ürünler otomatik yayınlanır; eksiği olanlar listelenir.
                 </div>
               </div>
               <button type="button" className="sm" onClick={() => setBulkQuickOpen(false)}>
-                ✕ Kapat
+                <MpIcon name="close" /> Kapat
               </button>
             </div>
 
@@ -1623,7 +1648,7 @@ export function MarketplaceCatalogView({
                     qc.invalidateQueries({ queryKey: ['mp-dashboard'] });
                     qc.invalidateQueries({ queryKey: ['mp-pixa-catalog'] });
                     onNotice(
-                      `✓ ${res.succeededCount}/${res.total} ürün otomatik satışa açıldı.${
+                      `${res.succeededCount}/${res.total} ürün otomatik satışa açıldı.${
                         res.needsAttentionCount > 0 ? ` (${res.needsAttentionCount} ürün eksik bilgiden dolayı listede)` : ''
                       }`,
                     );

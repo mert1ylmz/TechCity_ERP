@@ -155,6 +155,10 @@ export interface NormalizedCatalogPayload {
   description?: string;
   externalCategoryId: string;
   externalBrandId?: string;
+  /** Marka adı (Hepsiburada gibi markayı kimlik yerine adla alan pazaryerleri için). */
+  brandName?: string;
+  /** Garanti süresi (ay); marka kartından. */
+  warrantyMonths?: number;
   salePrice: number;
   listPrice?: number;
   quantity: number;
@@ -174,6 +178,8 @@ export interface ContentUpdatePayload {
   title: string;
   description?: string;
   images: string[];
+  /** Verilirse kategori özellikleri de güncellenir; pazaryerleri (Trendyol) tüm özelliklerin birlikte gönderilmesini ister. */
+  attributes?: Array<{ attributeId: string; valueId?: string; customValue?: string }>;
 }
 
 export interface ExternalProductStatus {
@@ -298,4 +304,6 @@ export interface ICatalogAdapter {
   ): Promise<BatchSubmissionResult>;
   getProductStatus?(accountId: string, items: ProductStatusQuery[]): Promise<ExternalProductStatus[]>;
   unpublishProduct?(accountId: string, externalSku: string): Promise<void>;
+  /** Pazaryerinin önerdiği katalog eşleşmesini (ör. Hepsiburada PRE_MATCHED) satıcı adına onaylar. */
+  approvePreMatch?(accountId: string, merchantSkus: string[]): Promise<{ approved: number; message?: string }>;
 }

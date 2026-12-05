@@ -27,6 +27,7 @@ import {
   ExternalCategoryNode,
   NormalizedCatalogPayload,
   NormalizedOfferPayload,
+  ContentUpdatePayload,
 } from '../interfaces/marketplace.interfaces';
 import { pickChannelCode, resolveMarketplaceSku } from '../core/marketplace-sku';
 import { MarketplaceOutboxService } from '../queues/marketplace-outbox.service';
@@ -348,6 +349,8 @@ export class MarketplacePublishService {
           description,
           externalCategoryId: catMapping.externalCategoryId,
           externalBrandId: brandMapping?.externalBrandId ?? undefined,
+          brandName: product.brand?.name ?? undefined,
+          warrantyMonths: product.brand?.warrantyMonths ?? undefined,
           salePrice: priceCalc.computedPrice,
           listPrice: priceCalc.listPrice,
           quantity,
@@ -762,7 +765,7 @@ export class MarketplacePublishService {
    * Ürün kartındaki (veya listeleme düzenlemesindeki) başlık, açıklama ve görselleri pazaryerindeki mevcut ürüne gönderir.
    * Kategori eşleştirmesi/özellik gerektirmez; ürün pazaryerinde zaten var olmalıdır (externalProductId dolu).
    */
-  async updateListingContent(listingId: string, auditCtx: AuditContext) {
+  async updateListingContent(listingId: string, auditCtx: AuditContext, options?: { includeAttributes?: boolean }) {
     const listing = await this.prisma.marketplaceListing.findUnique({
       where: { id: listingId },
       include: {
@@ -800,6 +803,19 @@ export class MarketplacePublishService {
       .filter((u) => /^https:\/\//i.test(u))
       .slice(0, 8);
 
+    // Özellikler isteğe bağlıdır: kategori eşlemesinden çözülen tam liste gönderilir (Trendyol tümünü birlikte ister).
+    let attributes: ContentUpdatePayload['attributes'];
+    if (options?.includeAttributes) {
+      const validation = await this.validateListingForPublish(listingId);
+      const attrBlockers = validation.blockers.filter((b) => /özellik|kategori/i.test(b));
+      if (!validation.payloadPreview || attrBlockers.length > 0) {
+        throw new BadRequestException(
+          `Özellikler gönderilemedi: ${attrBlockers.join(' | ') || 'kategori eşlemesi bulunamadı'}.`,
+        );
+      }
+      attributes = validation.payloadPreview.attributes;
+    }
+
     const title = customTitle || product.name;
     const barcode = listing.externalBarcode || refVariant.barcodes.find((b) => b.verified)?.code || refVariant.barcodes[0]?.code || '';
     const idempotencyKey = `content:${listing.id}:${Date.now()}`;
@@ -818,6 +834,7 @@ export class MarketplacePublishService {
           title,
           description: customDescription || product.description || title,
           images,
+          ...(attributes ? { attributes } : {}),
         },
       ],
       idempotencyKey,
@@ -973,7 +990,18 @@ export class MarketplacePublishService {
           const hasItemError = st.itemResults.some((i) => !i.success);
           await this.outbox.markCompleted(job.id, { itemResults: st.itemResults }, hasItemError);
 
-          if (canUpdateListings) {
+          // İçerik güncelleme işleri ürünün satış durumunu değiştirmez; reddedilen kalemler yalnızca hata olarak işlenir.
+          const isContentJob = /CONTENT_UPDATE|PRODUCT_UPDATE/.test(job.jobType);
+          if (canUpdateListings && isContentJob) {
+            for (const item of st.itemResults.filter((i) => !i.success)) {
+              const code = item.barcode?.trim();
+              if (!code) continue;
+              await this.prisma.marketplaceListing.updateMany({
+                where: { accountId: job.accountId, OR: [{ externalBarcode: code }, { externalSku: code }] },
+                data: { lastError: `İçerik güncellemesi reddedildi: ${item.errorMessage || 'pazaryeri hatası'}` },
+              });
+            }
+          } else if (canUpdateListings) {
             for (const item of st.itemResults) {
               const targetCode = item.barcode?.trim();
               if (!targetCode && !item.success && (summaryBarcodes.length > 0 || summarySkus.length > 0)) {
@@ -1145,6 +1173,10 @@ export class MarketplacePublishService {
                 where: { id: l.id },
                 data: { listingStatus: MarketplaceListingStatus.DRAFT, lastError: st.reason || null },
               });
+              updatedCount += 1;
+            } else if (st.reason && l.lastError !== st.reason) {
+              // Taslak kayıtta da sebep görünsün (ör. eşleşme onayı bekliyor).
+              await this.prisma.marketplaceListing.update({ where: { id: l.id }, data: { lastError: st.reason } });
               updatedCount += 1;
             }
           } else if (st.status === 'PAUSED') {

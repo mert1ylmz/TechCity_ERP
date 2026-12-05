@@ -239,6 +239,59 @@ export class MarketplaceListingService {
    * İlk geçiş eşleştirmesi: Pazaryerindeki mevcut ürünleri barkod / stockCode üzerinden ERP varyant veya
    * TCH-ALT grubuna bağlar.
    */
+  /**
+   * Bu listelemenin son içerik güncelleme işleri (Trendyol/Hepsiburada/n11): gönderildi mi, pazaryeri kabul etti mi, hata var mı.
+   * İşler barkod veya stok kodu ile eşlenir.
+   */
+  async getContentSyncHistory(listingId: string) {
+    const listing = await this.prisma.marketplaceListing.findUnique({ where: { id: listingId } });
+    if (!listing) throw new NotFoundException(`Listeleme bulunamadı: ${listingId}`);
+    const codes = new Set(
+      [listing.externalBarcode, listing.externalSku, listing.externalProductId]
+        .map((c) => c?.trim().toUpperCase())
+        .filter((c): c is string => Boolean(c)),
+    );
+    const jobs = await this.prisma.marketplaceSyncJob.findMany({
+      where: {
+        accountId: listing.accountId,
+        jobType: { in: ['TRENDYOL_CONTENT_UPDATE', 'HB_PRODUCT_UPDATE', 'N11_PRODUCT_UPDATE'] },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 60,
+    });
+    return jobs
+      .filter((j) => {
+        const summary = (j.payloadSummary ?? {}) as { barcodes?: unknown; skus?: unknown };
+        const list = [...(Array.isArray(summary.barcodes) ? summary.barcodes : []), ...(Array.isArray(summary.skus) ? summary.skus : [])];
+        return list.some((c) => codes.has(String(c).trim().toUpperCase()));
+      })
+      .slice(0, 5)
+      .map((j) => ({
+        id: j.id,
+        jobType: j.jobType,
+        status: j.status,
+        createdAt: j.createdAt,
+        externalBatchId: j.externalBatchId,
+        error: j.errorSummary,
+      }));
+  }
+
+  /** Pazaryerinin önerdiği katalog eşleşmesini (ör. Hepsiburada PRE_MATCHED) onaylar ve ilgili listelemelerin durumunu yeniler. */
+  async approvePreMatch(accountId: string, merchantSkus: string[], auditCtx: AuditContext) {
+    const account = await this.prisma.marketplaceAccount.findUnique({ where: { id: accountId } });
+    if (!account) throw new NotFoundException(`Pazaryeri hesabı bulunamadı: ${accountId}`);
+    const adapter = this.registry.getAdapter(account.channel);
+    if (!adapter.approvePreMatch) {
+      throw new BadRequestException(`${account.channel} için katalog eşleşme onayı desteklenmiyor.`);
+    }
+    const res = await adapter.approvePreMatch(account.id, merchantSkus);
+    await this.audit.log(auditCtx, 'MARKETPLACE_PREMATCH_APPROVE', 'MarketplaceAccount', account.id, undefined, {
+      merchantSkus,
+      approved: res.approved,
+    });
+    return res;
+  }
+
   /** Mağaza ürünlerinin tamamı sayfa sayfa alınır (en fazla 20 sayfa); aynı sayfa tekrar dönerse durulur. */
   private async fetchAllRemoteProducts(
     accountId: string,
@@ -301,6 +354,7 @@ export class MarketplaceListingService {
     const imported: Array<{ title: string; sku: string; barcode: string | null }> = [];
     const skipped: Array<{ title: string; reason: string }> = [];
     let alreadyMatched = 0;
+    let learnedBrandMappings = 0;
 
     for (const item of remoteProducts) {
       const codes = [item.barcode, item.stockCode].filter((v): v is string => Boolean(v?.trim())).map((v) => v.trim());
@@ -326,10 +380,24 @@ export class MarketplaceListingService {
       const raw = (item.raw ?? {}) as Record<string, unknown>;
       const externalBrandId = raw.brandId != null ? String(raw.brandId) : undefined;
       const externalCategoryId = raw.categoryId != null ? String(raw.categoryId) : undefined;
-      const brandId =
-        (externalBrandId ? brandMappings.find((m) => m.externalBrandId === externalBrandId)?.brandId : undefined) ??
-        findBrandInTitle(item.title, brands) ??
-        (await getFallbackBrand());
+      const mappedBrandId = externalBrandId
+        ? brandMappings.find((m) => m.externalBrandId === externalBrandId)?.brandId
+        : undefined;
+      const titleBrandId = mappedBrandId ? undefined : findBrandInTitle(item.title, brands);
+      const brandId = mappedBrandId ?? titleBrandId ?? (await getFallbackBrand());
+
+      // Başlıktan bulunan ERP markası pazaryeri marka kimliğiyle eşleştirilir; sonraki aktarımlar ve yayınlar bu eşlemeyi kullanır.
+      if (titleBrandId && externalBrandId && !brandMappings.some((m) => m.brandId === titleBrandId)) {
+        try {
+          const created = await this.prisma.marketplaceBrandMapping.create({
+            data: { channel: account.channel, brandId: titleBrandId, externalBrandId },
+          });
+          brandMappings.push(created);
+          learnedBrandMappings += 1;
+        } catch {
+          // Eşzamanlı bir eşleme varsa yoksayılır.
+        }
+      }
       const categoryId =
         (externalCategoryId
           ? categoryMappings.find((m) => m.externalCategoryId === externalCategoryId)?.categoryId
@@ -391,6 +459,7 @@ export class MarketplaceListingService {
       imported: imported.length,
       alreadyMatched,
       skipped: skipped.length,
+      learnedBrandMappings,
     });
 
     // Yeni kartlar artık eşleşir: listelemeler oluşturulur ve pazaryeri durumları yansıtılır.
@@ -402,6 +471,7 @@ export class MarketplaceListingService {
       alreadyMatched,
       skipped,
       importedItems: imported.slice(0, 50),
+      learnedBrandMappings,
       linked: reconcile?.matched ?? 0,
     };
   }
@@ -804,6 +874,7 @@ export class MarketplaceListingService {
             '—',
           barcode: row.externalBarcode || verifiedBarcode,
           externalProductId: row.externalProductId,
+          externalSku: row.externalSku,
           sellableQty: stock.publishableQty,
           poolQty: stock.poolQty,
           gradeBreakdown,
@@ -1432,7 +1503,7 @@ export class MarketplaceListingService {
 
   async syncListingNow(
     listingId: string,
-    opts: { syncStock?: boolean; syncPrice?: boolean; syncContent?: boolean },
+    opts: { syncStock?: boolean; syncPrice?: boolean; syncContent?: boolean; syncAttributes?: boolean },
     auditCtx: AuditContext,
   ) {
     const listing = await this.prisma.marketplaceListing.findUnique({
@@ -1465,7 +1536,7 @@ export class MarketplaceListingService {
         const adapter = this.registry.getAdapter(listing.account.channel);
         // Pazaryerinde var olan ürünün içeriği güncellenir; destek yoksa eski yayın akışı denenir.
         results.content = adapter.updateProductsBatch
-          ? await this.publishSvc.updateListingContent(listing.id, auditCtx)
+          ? await this.publishSvc.updateListingContent(listing.id, auditCtx, { includeAttributes: Boolean(opts.syncAttributes) })
           : await this.publishSvc.publishListing(listing.id, auditCtx);
       } catch (err) {
         results.contentError = err instanceof Error ? err.message : 'İçerik güncelleme hatası';

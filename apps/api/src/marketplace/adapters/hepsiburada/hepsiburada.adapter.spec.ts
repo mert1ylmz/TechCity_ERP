@@ -411,4 +411,91 @@ describe('HepsiburadaAdapter', () => {
     );
     expect(failed).toEqual(expect.objectContaining({ status: 'FAILED', errorMessage: 'Hb Sku Bulunamadı' }));
   });
+
+  it('approves pre-matched catalog products and explains PRE_MATCHED in the status reason', async () => {
+    fetchSpy.mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify({ success: true, message: 'ok' }) } as Response);
+    const res = await adapter.approvePreMatch('acc-hb', [' SKU-1 ', 'SKU-1', 'SKU-2']);
+    expect(res.approved).toBe(2);
+    const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(url).toContain('/product/api/products/approve-prematch');
+    expect(JSON.parse(String(init.body))).toEqual([{ merchant: 'hb-merch-1', merchantSkuList: ['SKU-1', 'SKU-2'] }]);
+    await expect(adapter.approvePreMatch('acc-hb', ['  '])).rejects.toThrow(/merchantSku/);
+
+    fetchSpy.mockReset();
+    fetchSpy.mockImplementation(async (u) => {
+      const body = String(u).includes('/listings/merchantid/')
+        ? { totalCount: 0, listings: [] }
+        : { totalPages: 1, data: [{ barcode: '555', merchantSku: '555', status: 'PRE_MATCHED', rejectReasons: [] }] };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body) } as Response;
+    });
+    const status = await adapter.getProductStatus('acc-hb', [{ barcode: '555' }]);
+    expect(status[0]).toEqual(expect.objectContaining({ status: 'NOT_LISTED', reason: expect.stringContaining('onayınızı bekliyor') }));
+  });
+
+  it('creates a new catalog product as a multipart JSON file with category, brand, images and attributes', async () => {
+    fetchSpy.mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ success: true, data: { trackingId: 'trk-create-1' } }),
+    } as Response);
+    const res = await adapter.createProductsBatch(
+      'acc-hb',
+      [
+        {
+          externalSku: 'sku 1',
+          productMainId: 'prod-1',
+          barcode: '8054945010282',
+          title: 'Nolan Kask',
+          description: 'Açıklama',
+          externalCategoryId: '60003844',
+          brandName: 'Nolan',
+          warrantyMonths: 12,
+          salePrice: 25999.5,
+          quantity: 2,
+          vatRate: 20,
+          images: ['https://img/1.jpg', 'https://img/2.jpg'],
+          attributes: [
+            { attributeId: 'renk_variant_property', customValue: 'Siyah' },
+            { attributeId: 'beden', valueId: 'L' },
+          ],
+        },
+      ],
+      'k-create',
+    );
+    expect(res).toEqual(expect.objectContaining({ status: 'SUBMITTED', externalBatchId: 'trk-create-1' }));
+    expect(outbox.markSubmitted).toHaveBeenCalledWith('job-hb-1', 'trk-create-1');
+    const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(url).toContain('/product/api/products/import');
+    const items = JSON.parse(await ((init.body as FormData).get('file') as Blob).text());
+    expect(items).toHaveLength(1);
+    expect(items[0]).toEqual(expect.objectContaining({ categoryId: 60003844, merchant: 'hb-merch-1' }));
+    expect(items[0].attributes).toEqual(
+      expect.objectContaining({
+        merchantSku: 'SKU1',
+        VaryantGroupID: 'prod-1',
+        Barcode: '8054945010282',
+        UrunAdi: 'Nolan Kask',
+        Marka: 'Nolan',
+        GarantiSuresi: 12,
+        price: '25999,50',
+        stock: '2',
+        Image1: 'https://img/1.jpg',
+        Image2: 'https://img/2.jpg',
+        renk_variant_property: 'Siyah',
+        beden: 'L',
+      }),
+    );
+  });
+
+  it('refuses product creation without brand name, barcode, images or a numeric category', async () => {
+    const base = {
+      externalSku: 'S', barcode: '111', title: 'T', externalCategoryId: '10', brandName: 'B',
+      salePrice: 1, quantity: 1, images: ['https://i/1.jpg'], attributes: [],
+    };
+    await expect(adapter.createProductsBatch('acc-hb', [{ ...base, brandName: '' }], 'k')).rejects.toThrow(/marka/);
+    await expect(adapter.createProductsBatch('acc-hb', [{ ...base, barcode: '' }], 'k')).rejects.toThrow(/barkod/);
+    await expect(adapter.createProductsBatch('acc-hb', [{ ...base, images: [] }], 'k')).rejects.toThrow(/görsel/);
+    await expect(adapter.createProductsBatch('acc-hb', [{ ...base, externalCategoryId: 'x' }], 'k')).rejects.toThrow(/kategori/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });

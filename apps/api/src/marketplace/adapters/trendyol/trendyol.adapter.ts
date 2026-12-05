@@ -748,6 +748,18 @@ export class TrendyolAdapter
         title: p.title.trim().slice(0, 100),
         ...(p.description?.trim() ? { description: p.description.trim() } : {}),
         ...(p.images.length > 0 ? { images: p.images.slice(0, 8).map((url) => ({ url })) } : {}),
+        ...(p.attributes && p.attributes.length > 0
+          ? {
+              attributes: p.attributes.map((a) => ({
+                attributeId: Number(a.attributeId) || a.attributeId,
+                ...(a.valueId
+                  ? { attributeValueId: Number(a.valueId) || a.valueId }
+                  : a.customValue
+                    ? { customAttributeValue: a.customValue }
+                    : {}),
+              })),
+            }
+          : {}),
       };
     });
 

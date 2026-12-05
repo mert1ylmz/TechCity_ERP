@@ -355,7 +355,10 @@ describe('MarketplaceListingService', () => {
           findFirst: jest.fn().mockResolvedValue(null),
           create: jest.fn().mockResolvedValue({ id: 'cat-fallback' }),
         },
-        marketplaceBrandMapping: { findMany: jest.fn().mockResolvedValue([]) },
+        marketplaceBrandMapping: {
+          findMany: jest.fn().mockResolvedValue([]),
+          create: jest.fn(async (args: { data: Record<string, unknown> }) => ({ id: 'bm-1', ...args.data })),
+        },
         marketplaceCategoryMapping: {
           findMany: jest.fn().mockResolvedValue([{ externalCategoryId: '777', categoryId: 'cat-watch' }]),
         },
@@ -426,6 +429,11 @@ describe('MarketplaceListingService', () => {
       const second = tx.product.create.mock.calls[1][0].data;
       expect(second.brandId).toBe('brand-fallback'); // eşleşme yoksa "Pazaryerinden Aktarılan"
       expect(second.categoryId).toBe('cat-fallback');
+      // Başlıktan bulunan marka (Apple) pazaryeri marka kimliğiyle eşlendi.
+      expect(db.marketplaceBrandMapping.create).toHaveBeenCalledWith({
+        data: { channel: MarketplaceChannel.IDEFIX, brandId: 'brand-apple', externalBrandId: '1000108' },
+      });
+      expect(res.learnedBrandMappings).toBe(1);
       expect(db.brand.create).toHaveBeenCalledTimes(1);
       expect(db.category.create).toHaveBeenCalledTimes(1);
 

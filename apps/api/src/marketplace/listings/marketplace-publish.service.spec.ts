@@ -549,4 +549,32 @@ describe('MarketplacePublishService', () => {
       });
     });
   });
+
+  it('records content update rejections as errors without changing the listing status', async () => {
+    prisma.marketplaceSyncJob.findMany.mockResolvedValue([
+      {
+        id: 'job-c',
+        accountId: 'acc-1',
+        jobType: 'TRENDYOL_CONTENT_UPDATE',
+        externalBatchId: 'b-1',
+        payloadSummary: { barcodes: ['8690000000012'] },
+        account: { channel: MarketplaceChannel.TRENDYOL },
+      },
+    ]);
+    registry.getAdapter.mockReturnValue({
+      getBatchStatus: jest.fn().mockResolvedValue({
+        status: 'COMPLETED',
+        itemResults: [{ barcode: '8690000000012', success: false, errorMessage: 'Başlık çok uzun' }],
+      }),
+    });
+    prisma.marketplaceListing.updateMany.mockResolvedValue({ count: 1 });
+
+    await service.pollSubmittedJobs();
+
+    expect(prisma.marketplaceListing.updateMany).toHaveBeenCalledTimes(1);
+    expect(prisma.marketplaceListing.updateMany).toHaveBeenCalledWith({
+      where: { accountId: 'acc-1', OR: [{ externalBarcode: '8690000000012' }, { externalSku: '8690000000012' }] },
+      data: { lastError: 'İçerik güncellemesi reddedildi: Başlık çok uzun' },
+    });
+  });
 });

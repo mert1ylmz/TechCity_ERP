@@ -12,6 +12,9 @@ import {
   SendToMarketplaceModal,
   SendToMarketplaceVariantOption,
 } from '../components/SendToMarketplaceModal';
+import { TodayStrip } from './marketplace/TodayStrip';
+import { MpIcon } from './marketplace/icons';
+import './marketplace/marketplace.css';
 
 const PIXA_NAVY = 'var(--accent)';
 
@@ -1366,7 +1369,13 @@ export function MarketplacePanel({ me }: { me: Me }) {
     return hay.includes(q);
   });
 
-  const filteredOrders = (ordersQ.data ?? []).filter((o) => {
+  // Aciliyet sırası: toplanan/hazır siparişler üstte, tamamlananlar altta; aynı grupta sunucu sırası korunur.
+  const orderRank: Record<string, number> = {
+    PICKING: 0, RESERVED: 1, PACKED: 2, NEW: 3, STOCK_SHORTAGE: 4, SHIPPED: 5, CANCELLED: 6,
+  };
+  const filteredOrders = [...(ordersQ.data ?? [])]
+    .sort((a, b) => (orderRank[a.status] ?? 3) - (orderRank[b.status] ?? 3))
+    .filter((o) => {
     if (orderStatusFilter && o.status !== orderStatusFilter) return false;
     const q = orderSearch.trim().toLowerCase();
     if (!q) return true;
@@ -1471,6 +1480,22 @@ export function MarketplacePanel({ me }: { me: Me }) {
           )}
           {err && <div className="error" style={{ marginBottom: 12 }}>{err}</div>}
 
+          <TodayStrip
+            onSelect={(target) => {
+              if (target === 'returns') {
+                setReturnDecisionFilter('PENDING');
+                setTab('returns');
+              } else if (target === 'connection') {
+                setSettingsSubTab('accounts');
+                setTab('settings');
+              } else {
+                setOrderStatusFilter(target === 'shortage' ? 'STOCK_SHORTAGE' : '');
+                setOrdersSubTab('list');
+                setTab('orders');
+              }
+            }}
+          />
+
       {tab === 'settings' && (
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
           <h2 style={{ margin: 0, fontSize: 19, fontWeight: 700, color: '#101828', letterSpacing: '-0.02em' }}>
@@ -1569,7 +1594,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
           {accountsQ.isLoading && <div className="card muted">Mağaza hesapları yükleniyor…</div>}
           {!accountsQ.isLoading && (accountsQ.data?.length ?? 0) === 0 && (
             <div className="empty-state-card">
-              <div className="empty-state-icon">🛒</div>
+              <div className="empty-state-icon"><MpIcon name="cart" size={32} /></div>
               <div className="empty-state-title">Henüz bağlı pazaryeri mağazası yok</div>
               <div className="empty-state-desc">
                 Trendyol, Hepsiburada, n11, İdefix veya Amazon TR mağaza anahtarlarınızı şifreli olarak ekleyip bağlantıyı doğrulayın.
@@ -1669,6 +1694,9 @@ export function MarketplacePanel({ me }: { me: Me }) {
                       </button>
                     </>
                   )}
+                  <details className="mp-more">
+                  <summary>Diğer işlemler</summary>
+                  <div className="mp-more-body">
                   <button
                     type="button"
                     style={pixaOutlineBtnStyle}
@@ -1723,6 +1751,12 @@ export function MarketplacePanel({ me }: { me: Me }) {
                       >
                         Düzenle
                       </button>
+                    </>
+                  )}
+                  </div>
+                  </details>
+                  {canManage && (
+                    <>
                       <button
                         type="button"
                         className={`sm ${acc.isKillSwitchOn ? '' : 'danger'}`}
@@ -1873,18 +1907,18 @@ export function MarketplacePanel({ me }: { me: Me }) {
                 </button>
               ))}
               <button type="button" style={pixaOutlineBtnStyle} onClick={() => ordersQ.refetch()}>
-                ☁️ Yenile
+                <MpIcon name="refresh" /> Yenile
               </button>
             </div>
           </div>
 
           <div style={pixaTableWrapStyle}>
             <div className="table-scroll" style={{ maxHeight: 620, overflowY: 'auto' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+            <table className="mp-cards" style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead>
                 <tr>
-                  <th style={pixaThStyle}>↕ Sipariş No</th>
-                  <th style={pixaThStyle}>↕ Durum &amp; Tutar</th>
+                  <th style={pixaThStyle}>Sipariş No</th>
+                  <th style={pixaThStyle}>Durum &amp; Tutar</th>
                   <th style={pixaThStyle}>Kalemler &amp; Tahsisli Seri</th>
                   <th style={pixaThStyle}>Paketler &amp; Sevkiyat</th>
                 </tr>
@@ -1970,7 +2004,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                                   })
                                 }
                               >
-                                🔗 Katalogdan Eşleştir
+                                <MpIcon name="link" /> Katalogdan Eşleştir
                               </button>
                             )}
                             <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 4 }}>
@@ -2034,7 +2068,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                         )}
                         {pkg.shipment?.status === 'NOTIFY_FAILED' && (
                           <div style={{ marginTop: 4, color: '#b42318' }}>
-                            ⚠ Pazaryeri kargo bildirimi başarısız{pkg.shipment.notifyError ? `: ${pkg.shipment.notifyError}` : ''}
+                            <MpIcon name="alert" /> Pazaryeri kargo bildirimi başarısız{pkg.shipment.notifyError ? `: ${pkg.shipment.notifyError}` : ''}
                             {canFulfill && (
                               <button
                                 type="button"
@@ -2050,7 +2084,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
                         {canFulfill && pkg.status !== 'PACKED' && pkg.status !== 'SHIPPED' && pkg.status !== 'CANCELLED' && (
                           <button
                             type="button"
-                            style={{ ...pixaOutlineBtnStyle, padding: '4px 10px', fontSize: 11.5, marginTop: 6 }}
+                            style={{ ...pixaNavyBtnStyle, padding: '6px 14px', fontSize: 12, marginTop: 6 }}
                             onClick={() => packMut.mutate(pkg.id)}
                           >
                             Paketle
@@ -2128,7 +2162,9 @@ export function MarketplacePanel({ me }: { me: Me }) {
         const approvedRet = allReturns.filter((r) => r.decision === 'APPROVED').length;
         const rejectedRet = allReturns.filter((r) => r.decision === 'REJECTED').length;
         const q = returnSearch.trim().toLowerCase();
-        const filteredReturns = allReturns.filter((r) => {
+        const filteredReturns = [...allReturns]
+          .sort((a, b) => Number(b.decision === 'PENDING') - Number(a.decision === 'PENDING'))
+          .filter((r) => {
           if (returnDecisionFilter && r.decision !== returnDecisionFilter) return false;
           if (!q) return true;
           const hay = `${r.externalClaimId} ${r.order?.externalOrderNumber ?? r.externalOrderId ?? ''} ${r.reasonText ?? ''} ${r.account.storeName} ${r.items.map((i) => `${i.productName ?? ''} ${i.externalSku ?? ''}`).join(' ')}`.toLowerCase();
@@ -2142,7 +2178,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
             </h2>
             <div style={{ display: 'flex', gap: 8 }}>
               <button type="button" style={pixaOutlineBtnStyle} onClick={() => returnsQ.refetch()}>
-                ☁️ Yenile
+                <MpIcon name="refresh" /> Yenile
               </button>
               {canFulfill && (accountsQ.data?.length ?? 0) > 0 && (
                 <button
@@ -2223,10 +2259,10 @@ export function MarketplacePanel({ me }: { me: Me }) {
 
           <div style={pixaTableWrapStyle}>
             <div className="table-scroll" style={{ maxHeight: 620, overflowY: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+              <table className="mp-cards" style={{ width: '100%', borderCollapse: 'collapse' }}>
                 <thead>
                   <tr>
-                    <th style={pixaThStyle}>↕ Talep / Sipariş</th>
+                    <th style={pixaThStyle}>Talep / Sipariş</th>
                     <th style={pixaThStyle}>Mağaza &amp; İade Sebebi</th>
                     <th style={pixaThStyle}>İade Kalemleri &amp; Depo Karantina Kabulü</th>
                     <th style={pixaThStyle}>Durum &amp; Karar</th>
@@ -2304,10 +2340,10 @@ export function MarketplacePanel({ me }: { me: Me }) {
                           ● {formatReturnDecision(r.decision)} ({formatReturnStatus(r.status)})
                         </span>
                         {canDecideReturns && r.decision === 'PENDING' && (
-                          <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+                          <div className="mp-decide">
                             <button
                               type="button"
-                              style={{ ...pixaNavyBtnStyle, padding: '5px 10px', fontSize: 12 }}
+                              style={{ ...pixaNavyBtnStyle, padding: '8px 14px', justifyContent: 'center' }}
                               disabled={decideReturnMut.isPending}
                               onClick={() => decideReturnMut.mutate({ returnId: r.id, decision: 'APPROVED' })}
                             >
@@ -2483,7 +2519,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
               Raporlar · Kanal Kârlılığı ({rows.length})
             </h2>
             <button type="button" style={pixaOutlineBtnStyle} onClick={() => profitabilityQ.refetch()}>
-              ☁️ Yenile
+              <MpIcon name="refresh" /> Yenile
             </button>
           </div>
 
@@ -3123,7 +3159,7 @@ export function MarketplacePanel({ me }: { me: Me }) {
               });
             }}
           >
-            <h2>⚠️ Siparişi İptal Et</h2>
+            <h2>Siparişi İptal Et</h2>
             {cancelModal.channel === 'AMAZON' ? (
               <p style={{ fontSize: 13, color: '#475467' }}>
                 <strong>{cancelModal.orderNumber}</strong> yalnızca ERP'de iptal edilir ve rezerve cihazlar stoğa geri

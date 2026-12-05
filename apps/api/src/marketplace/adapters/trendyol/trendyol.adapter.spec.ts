@@ -338,4 +338,29 @@ describe('TrendyolAdapter', () => {
     ).rejects.toThrow(/contentId/);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it('sends category attributes with content updates only when they are provided', async () => {
+    fetchSpy.mockResolvedValue(ok({ batchRequestId: 'b-attr' }));
+    await adapter.updateProductsBatch(
+      'acc-ty',
+      [
+        {
+          externalProductId: '1262202320',
+          externalSku: 'S',
+          barcode: 'B',
+          title: 'T',
+          images: [],
+          attributes: [
+            { attributeId: '338', valueId: '1215104' },
+            { attributeId: '47', customValue: 'Siyah' },
+          ],
+        },
+      ],
+      'k-attr',
+    );
+    expect(lastCall().body.items[0].attributes).toEqual([
+      { attributeId: 338, attributeValueId: 1215104 },
+      { attributeId: 47, customAttributeValue: 'Siyah' },
+    ]);
+  });
 });

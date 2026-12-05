@@ -9,6 +9,7 @@ import {
   QcGrade,
 } from '@prisma/client';
 import {
+  ArrayNotEmpty,
   IsArray,
   IsBoolean,
   IsEnum,
@@ -451,6 +452,13 @@ export class ReconcileDriftDto {
   @IsOptional()
   @IsBoolean()
   autoFixStock?: boolean;
+}
+
+export class ApprovePreMatchDto {
+  @IsArray()
+  @ArrayNotEmpty()
+  @IsString({ each: true })
+  merchantSkus!: string[];
 }
 
 export class CreateMarketplaceInvoiceDto {

@@ -21,6 +21,23 @@ export class MarketplaceSchedulerService implements OnModuleInit, OnModuleDestro
   private pushRunning = false;
   private fetchRunning = false;
   private readonly lastStatusSyncAt = new Map<string, number>();
+  /** Yetki hatası (401/403) alan hesap+işlem çifti bu süre boyunca yeniden denenmez; API loguna ve hata listesine yük bindirmez. */
+  private readonly authBackoffUntil = new Map<string, number>();
+  private static readonly AUTH_BACKOFF_MS = 30 * 60 * 1000;
+
+  private inAuthBackoff(accountId: string, task: string): boolean {
+    return (this.authBackoffUntil.get(`${accountId}:${task}`) ?? 0) > Date.now();
+  }
+
+  /** Hata yetkiyle ilgiliyse bekleme süresi başlatır; yeniden yetkilendirme/rol onayından sonra otomatik devam eder. */
+  private noteFailure(accountId: string, task: string, err: unknown): string {
+    const message = err instanceof Error ? err.message : 'Bilinmeyen hata';
+    if (/\b(401|403)\b|unauthorized|yetkilendirme|access to requested resource is denied/i.test(message)) {
+      this.authBackoffUntil.set(`${accountId}:${task}`, Date.now() + MarketplaceSchedulerService.AUTH_BACKOFF_MS);
+      return `${message} (yetki hatası: 30 dk sonra yeniden denenecek)`;
+    }
+    return message;
+  }
 
   constructor(
     private readonly config: ConfigService,
@@ -149,7 +166,7 @@ export class MarketplaceSchedulerService implements OnModuleInit, OnModuleDestro
 
     for (const acc of accounts) {
       const adapter = this.registry.getAdapter(acc.channel);
-      if (adapter.fetchOrders) {
+      if (adapter.fetchOrders && !this.inAuthBackoff(acc.id, 'orders')) {
         try {
           const res = await this.orderSvc.syncOrdersFromAccount(acc.id, auditCtx);
           syncedAccounts.push({
@@ -161,12 +178,12 @@ export class MarketplaceSchedulerService implements OnModuleInit, OnModuleDestro
           errors.push({
             accountId: acc.id,
             channel: acc.channel,
-            error: err instanceof Error ? err.message : 'Bilinmeyen senkron hatası',
+            error: this.noteFailure(acc.id, 'orders', err),
           });
         }
       }
       // Sipariş senkronu hata verse bile iade talepleri ayrıca denenir.
-      if (adapter.fetchReturns) {
+      if (adapter.fetchReturns && !this.inAuthBackoff(acc.id, 'returns')) {
         try {
           const res = await this.returnSvc.syncReturnsFromAccount(acc.id, auditCtx);
           syncedReturns.push({
@@ -178,7 +195,7 @@ export class MarketplaceSchedulerService implements OnModuleInit, OnModuleDestro
           errors.push({
             accountId: acc.id,
             channel: acc.channel,
-            error: `İade senkronu: ${err instanceof Error ? err.message : 'Bilinmeyen hata'}`,
+            error: `İade senkronu: ${this.noteFailure(acc.id, 'returns', err)}`,
           });
         }
       }
@@ -188,7 +205,7 @@ export class MarketplaceSchedulerService implements OnModuleInit, OnModuleDestro
     if (statusIntervalMs > 0 && typeof this.publishSvc.syncProductStatuses === 'function') {
       for (const acc of accounts) {
         const last = this.lastStatusSyncAt.get(acc.id) ?? 0;
-        if (Date.now() - last < statusIntervalMs) continue;
+        if (Date.now() - last < statusIntervalMs || this.inAuthBackoff(acc.id, 'status')) continue;
         this.lastStatusSyncAt.set(acc.id, Date.now());
         try {
           await this.publishSvc.syncProductStatuses(acc.id, auditCtx);
@@ -197,7 +214,7 @@ export class MarketplaceSchedulerService implements OnModuleInit, OnModuleDestro
           errors.push({
             accountId: acc.id,
             channel: acc.channel,
-            error: `Durum kontrolü: ${err instanceof Error ? err.message : 'Bilinmeyen hata'}`,
+            error: `Durum kontrolü: ${this.noteFailure(acc.id, 'status', err)}`,
           });
         }
       }

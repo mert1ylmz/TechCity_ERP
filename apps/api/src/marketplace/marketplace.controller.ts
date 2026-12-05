@@ -6,6 +6,7 @@ import {
   CancelMarketplaceOrderDto,
   CreateManualReturnDto,
   CreateMarketplaceAccountDto,
+  ApprovePreMatchDto,
   CreateMarketplaceInvoiceDto,
   CreateMarketplaceListingDto,
   DecideReturnDto,
@@ -141,6 +142,16 @@ export class MarketplaceController {
   @Post('accounts/:id/reconcile')
   reconcileStoreProducts(@Param('id', ParseUUIDPipe) id: string, @AuditCtx() ctx: AuditContext) {
     return this.listings.reconcileStoreProducts(id, ctx);
+  }
+
+  @RequirePermissions('marketplace.manage')
+  @Post('accounts/:id/approve-prematch')
+  approvePreMatch(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ApprovePreMatchDto,
+    @AuditCtx() ctx: AuditContext,
+  ) {
+    return this.listings.approvePreMatch(id, dto.merchantSkus, ctx);
   }
 
   @RequirePermissions('marketplace.manage')
@@ -570,6 +581,12 @@ export class MarketplaceController {
   }
 
   @RequirePermissions('marketplace.read')
+  @Get('listings/:id/content-updates')
+  getContentSyncHistory(@Param('id', ParseUUIDPipe) id: string) {
+    return this.listings.getContentSyncHistory(id);
+  }
+
+  @RequirePermissions('marketplace.read')
   @Get('listings/:id/payload')
   getListingPayloadDetails(@Param('id', ParseUUIDPipe) id: string) {
     return this.listings.getListingPayloadDetails(id);
@@ -606,7 +623,7 @@ export class MarketplaceController {
   @Post('listings/:id/sync-now')
   syncListingNow(
     @Param('id', ParseUUIDPipe) id: string,
-    @Body() body: { syncStock?: boolean; syncPrice?: boolean; syncContent?: boolean },
+    @Body() body: { syncStock?: boolean; syncPrice?: boolean; syncContent?: boolean; syncAttributes?: boolean },
     @AuditCtx() ctx: AuditContext,
   ) {
     return this.listings.syncListingNow(id, body ?? {}, ctx);

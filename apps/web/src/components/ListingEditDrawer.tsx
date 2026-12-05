@@ -1,3 +1,4 @@
+import { MpIcon } from '../pages/marketplace/icons';
 import React, { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api';
@@ -82,6 +83,15 @@ export function ListingEditDrawer({
     enabled: Boolean(listingId),
   });
 
+  const contentUpdatesQ = useQuery({
+    queryKey: ['mp-listing-content-updates', listingId],
+    queryFn: () =>
+      api<Array<{ id: string; status: string; createdAt: string; error?: string | null; externalBatchId?: string | null }>>(
+        `/marketplace/listings/${listingId}/content-updates`,
+      ),
+    enabled: Boolean(listingId),
+  });
+
   useEffect(() => {
     const d = detailQ.data;
     if (!d) return;
@@ -136,8 +146,8 @@ export function ListingEditDrawer({
       onChanged();
       onNotice(
         res.autoSynced
-          ? '✓ Değişiklikler kaydedildi ve pazaryerine otomatik gönderildi.'
-          : '✓ Değişiklikler platform kataloğunda kaydedildi.',
+          ? 'Değişiklikler kaydedildi ve pazaryerine otomatik gönderildi.'
+          : 'Değişiklikler platform kataloğunda kaydedildi.',
       );
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Kaydetme başarısız');
@@ -156,7 +166,7 @@ export function ListingEditDrawer({
       });
       await qc.invalidateQueries({ queryKey: ['mp-listing-payload', listingId] });
       onChanged();
-      onNotice('✓ Pazaryeri stok, fiyat ve içerik bilgileri manuel olarak güncellendi.');
+      onNotice('Pazaryeri stok, fiyat ve içerik bilgileri manuel olarak güncellendi.');
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Manuel güncelleme başarısız');
     } finally {
@@ -194,7 +204,7 @@ export function ListingEditDrawer({
       });
       await qc.invalidateQueries({ queryKey: ['mp-listing-payload', listingId] });
       onChanged();
-      onNotice('⏸ Ürün pazaryerinde satışa kapatıldı ve stok 0 gönderildi.');
+      onNotice('Ürün pazaryerinde satışa kapatıldı ve stok 0 gönderildi.');
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Satışa kapatma başarısız');
     } finally {
@@ -251,7 +261,7 @@ export function ListingEditDrawer({
             </div>
           </div>
           <button type="button" className="sm" onClick={onClose}>
-            ✕ Kapat
+            <MpIcon name="close" /> Kapat
           </button>
         </div>
 
@@ -265,6 +275,31 @@ export function ListingEditDrawer({
               {d.lastError && (
                 <div style={{ padding: '10px 12px', borderRadius: 8, background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', fontSize: 12.5 }}>
                   <strong>Son Senkron Hatası:</strong> {d.lastError}
+                </div>
+              )}
+              {contentUpdatesQ.data && contentUpdatesQ.data.length > 0 && (
+                <div style={{ padding: '10px 12px', borderRadius: 8, background: '#f8fafc', border: '1px solid #e2e8f0', color: '#334155', fontSize: 12.5 }}>
+                  <strong>Son İçerik Güncellemeleri:</strong>
+                  <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+                    {contentUpdatesQ.data.map((j) => {
+                      const label =
+                        j.status === 'COMPLETED'
+                          ? 'Pazaryerine iletildi'
+                          : j.status === 'SUBMITTED'
+                            ? 'Gönderildi, pazaryeri işliyor'
+                            : j.status === 'FAILED'
+                              ? 'Başarısız'
+                              : j.status === 'QUEUED'
+                                ? 'Sırada'
+                                : j.status;
+                      return (
+                        <li key={j.id}>
+                          {new Date(j.createdAt).toLocaleString('tr-TR')} — {label}
+                          {j.error ? ` (${j.error})` : ''}
+                        </li>
+                      );
+                    })}
+                  </ul>
                 </div>
               )}
               {d.validation && d.validation.blockers.length > 0 && (
@@ -302,7 +337,7 @@ export function ListingEditDrawer({
 
               {/* Section 1: Kanal Başlık & Açıklama */}
               <div style={{ display: 'grid', gap: 10, padding: 14, borderRadius: 10, border: '1px solid #e2e8f0' }}>
-                <strong style={{ fontSize: 13 }}>📝 Pazaryerine Gönderilecek Ürün Bilgileri</strong>
+                <strong style={{ fontSize: 13 }}>Pazaryerine Gönderilecek Ürün Bilgileri</strong>
                 <div className="field">
                   <label>Pazaryeri Başlığı</label>
                   <input
@@ -363,7 +398,7 @@ export function ListingEditDrawer({
 
               {/* Section 2: Fiyat & Stok */}
               <div style={{ display: 'grid', gap: 10, padding: 14, borderRadius: 10, border: '1px solid #e2e8f0' }}>
-                <strong style={{ fontSize: 13 }}>💰 Fiyat, Güvenlik Stoğu &amp; Kalite Dereceleri</strong>
+                <strong style={{ fontSize: 13 }}>Fiyat, Güvenlik Stoğu &amp; Kalite Dereceleri</strong>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 8 }}>
                   <div className="field">
                     <label>Liste Fiyatı (₺)</label>
@@ -441,7 +476,7 @@ export function ListingEditDrawer({
 
               {/* Section 3: Görseller */}
               <div style={{ display: 'grid', gap: 10, padding: 14, borderRadius: 10, border: '1px solid #e2e8f0' }}>
-                <strong style={{ fontSize: 13 }}>🖼️ Pazaryerine Gönderilecek Görseller ({form.images.length})</strong>
+                <strong style={{ fontSize: 13 }}>Pazaryerine Gönderilecek Görseller ({form.images.length})</strong>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   {form.images.map((url, idx) => (
                     <div
@@ -509,7 +544,7 @@ export function ListingEditDrawer({
               <div style={{ padding: '10px 14px', borderRadius: 10, background: '#f8fafc', border: '1px solid #e2e8f0' }}>
                 <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, margin: 0, cursor: 'pointer' }}>
                   <div>
-                    <div style={{ fontWeight: 700, fontSize: 13 }}>🔄 Otomatik Pazaryeri Güncellemesi</div>
+                    <div style={{ fontWeight: 700, fontSize: 13 }}>Otomatik Pazaryeri Güncellemesi</div>
                     <div className="muted" style={{ fontSize: 11.5 }}>
                       Açık olduğunda, satışta olan ürünün bilgilerini kaydettiğiniz an stok, fiyat ve içerik pazaryerine otomatik gönderilir.
                     </div>
@@ -557,12 +592,12 @@ export function ListingEditDrawer({
                     cursor: 'pointer',
                   }}
                 >
-                  🚀 Pazaryerinde Satışa Aç
+                  <MpIcon name="rocket" /> Pazaryerinde Satışa Aç
                 </button>
               )}
               {d.isEnabled && (
                 <button type="button" className="danger" disabled={busy} onClick={handlePause}>
-                  ⏸ Satışa Kapat
+                  <MpIcon name="pause" /> Satışa Kapat
                 </button>
               )}
             </div>
@@ -583,7 +618,7 @@ export function ListingEditDrawer({
                     cursor: 'pointer',
                   }}
                 >
-                  🔄 Pazaryerinde Şimdi Güncelle
+                  <MpIcon name="refresh" /> Pazaryerinde Şimdi Güncelle
                 </button>
               )}
               <button
@@ -601,7 +636,7 @@ export function ListingEditDrawer({
                   cursor: 'pointer',
                 }}
               >
-                {busy ? 'Kaydediliyor…' : '💾 Kaydet'}
+                {busy ? 'Kaydediliyor…' : 'Kaydet'}
               </button>
             </div>
           </div>

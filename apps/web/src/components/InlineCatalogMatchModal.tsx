@@ -81,7 +81,7 @@ export function InlineCatalogMatchModal({
       cardClassName="modal"
       width="min(720px, 95vw)"
       style={{ maxHeight: '88vh', overflowY: 'auto' }}
-      title="🔗 Katalogdan Hızlı Ürün Eşleştir"
+      title="Katalogdan Hızlı Ürün Eşleştir"
       subtitle={
         <>
           {target.orderNumber ? `Sipariş ${target.orderNumber} · ` : ''}

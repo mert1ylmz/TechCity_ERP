@@ -213,6 +213,21 @@ describe('MarketplaceSchedulerService', () => {
       expect(stockSvc.syncListingStock).not.toHaveBeenCalled();
     });
 
+    it('pauses an account/task for a while after an authorization error instead of retrying every minute', async () => {
+      const failing = jest.fn().mockRejectedValue(new Error('Amazon yetkilendirme reddedildi (HTTP 403)'));
+      const svc = build({ MARKETPLACE_STATUS_INTERVAL_SECONDS: '300' }, failing);
+      registry.getAdapter.mockReturnValue({ fetchOrders: jest.fn() });
+      orderSvc.syncOrdersFromAccount.mockRejectedValue(new Error('Amazon yetkilendirme reddedildi (HTTP 403)'));
+
+      const first = await svc.runFetchCycle({});
+      if (!('errors' in first)) throw new Error('Döngü atlandı');
+      expect(first.errors.some((e) => /30 dk sonra/.test(e.error))).toBe(true);
+
+      await svc.runFetchCycle({});
+      await svc.runFetchCycle({});
+      expect(orderSvc.syncOrdersFromAccount).toHaveBeenCalledTimes(1);
+    });
+
     it('can be switched off and reports failures without stopping the cycle', async () => {
       const off = jest.fn();
       await build({ MARKETPLACE_STATUS_INTERVAL_SECONDS: '0' }, off).runFetchCycle({});

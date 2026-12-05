@@ -6,6 +6,7 @@ import { CredentialCryptoService } from '../../core/credential-crypto.service';
 import {
   BatchSubmissionResult,
   ContentUpdatePayload,
+  NormalizedCatalogPayload,
   CancelLinesPayload,
   ExternalAttributeDef,
   ExternalCategoryNode,
@@ -338,11 +339,40 @@ export class HepsiburadaAdapter
       }
       return {
         status: 'NOT_LISTED',
-        reason: `Katalogda (${raw || 'eşleşti'}) ancak envanterde satış teklifi yok`,
+        reason: raw.includes('PRE')
+          ? 'Hepsiburada katalog eşleşmesi onayınızı bekliyor (PRE_MATCHED): eşleşmeyi onaylayın veya reddedin'
+          : `Katalogda (${raw || 'eşleşti'}) ancak envanterde satış teklifi yok`,
         catalogItem: cat,
       };
     }
     return { status: 'UNKNOWN', reason: 'Hepsiburada katalog ve envanterinde görünmüyor' };
+  }
+
+  /**
+   * Eşleşen statü onay (`POST /product/api/products/approve-prematch`): Hepsiburada barkodu mevcut bir ürüne ön eşleştirdiğinde
+   * (PRE_MATCHED) satıcı onayı beklenir; merchantSku listesi ile onaylanır.
+   */
+  async approvePreMatch(accountId: string, merchantSkus: string[]): Promise<{ approved: number; message?: string }> {
+    const skus = Array.from(new Set(merchantSkus.map((s) => s.trim()).filter(Boolean)));
+    if (skus.length === 0) throw new BadRequestException('Onaylanacak satıcı stok kodu (merchantSku) yok.');
+    const creds = await this.loadCredentials(accountId);
+    const mpopBase = (creds.baseUrl || this.defaultMpopBase).replace(/\/$/, '');
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'POST',
+      `${mpopBase}/product/api/products/approve-prematch`,
+      [{ merchant: creds.merchantId, merchantSkuList: skus }],
+    );
+    const hbErrors = this.extractHbErrors(res.data);
+    if (!res.ok || hbErrors.length > 0 || (res.data && res.data.success === false)) {
+      throw new BadRequestException(
+        hbErrors.join(' | ') ||
+          (typeof res.data?.message === 'string' && res.data.message) ||
+          res.errorMessage ||
+          'Hepsiburada eşleşme onayı gönderilemedi.',
+      );
+    }
+    return { approved: skus.length, message: typeof res.data?.message === 'string' ? res.data.message : undefined };
   }
 
   async getProductStatus(accountId: string, items: ProductStatusQuery[]): Promise<ExternalProductStatus[]> {
@@ -948,6 +978,95 @@ export class HepsiburadaAdapter
     const form = new FormData();
     form.append(file.field, new Blob([JSON.stringify(content)], { type: 'application/json' }), file.filename);
     return form;
+  }
+
+  /**
+   * Yeni katalog ürünü (`POST /product/api/products/import`, multipart JSON dosyası): kategori, marka, görseller ve kategori
+   * özellikleri gönderilir; ürün Hepsiburada ürün giriş ekibinin incelemesinden geçer, "Satışa Hazır" olunca verilen
+   * fiyat ve stokla otomatik satışa açılır. Sonuç `trackingId` ile `/product/api/products/status/{trackingId}` üzerinden izlenir.
+   */
+  async createProductsBatch(
+    accountId: string,
+    products: NormalizedCatalogPayload[],
+    idempotencyKey: string,
+  ): Promise<BatchSubmissionResult> {
+    if (products.length === 0) throw new BadRequestException('Ürün oluşturma listesi boş olamaz.');
+    const creds = await this.loadCredentials(accountId);
+    const price = (n: number) => n.toFixed(2).replace('.', ',');
+
+    const items = products.map((p) => {
+      const categoryId = Number(p.externalCategoryId);
+      if (!Number.isInteger(categoryId) || categoryId <= 0) {
+        throw new BadRequestException(`Hepsiburada için sayısal kategori kimliği gerekli (ürün: ${p.barcode || p.externalSku}).`);
+      }
+      if (!p.brandName?.trim()) {
+        throw new BadRequestException(`Hepsiburada ürün girişi için marka adı gerekli (ürün: ${p.barcode || p.externalSku}).`);
+      }
+      if (!p.barcode?.trim()) {
+        throw new BadRequestException(`Hepsiburada ürün girişi için barkod gerekli (ürün: ${p.externalSku}).`);
+      }
+      if (p.images.length === 0) {
+        throw new BadRequestException(`Hepsiburada ürün girişi için en az 1 görsel gerekli (ürün: ${p.barcode}).`);
+      }
+      const merchantSku = (p.externalSku || p.barcode).replace(/\s+/g, '').toUpperCase();
+      const attributes: Record<string, unknown> = {
+        merchantSku,
+        VaryantGroupID: (p.productMainId || merchantSku).replace(/\s+/g, ''),
+        Barcode: p.barcode.trim(),
+        UrunAdi: p.title.trim(),
+        UrunAciklamasi: (p.description || p.title).trim(),
+        Marka: p.brandName.trim(),
+        GarantiSuresi: Math.max(0, Math.floor(p.warrantyMonths ?? 24)),
+        kg: '1',
+        tax_vat_rate: String(p.vatRate ?? 20),
+        price: price(p.salePrice),
+        stock: String(Math.max(0, Math.floor(p.quantity))),
+      };
+      p.images.slice(0, 5).forEach((url, i) => {
+        attributes[`Image${i + 1}`] = url;
+      });
+      for (const a of p.attributes) {
+        const value = a.customValue ?? a.valueId;
+        if (a.attributeId && value) attributes[a.attributeId] = value;
+      }
+      return { categoryId, merchant: creds.merchantId, attributes };
+    });
+
+    const { job } = await this.outbox.enqueue({
+      accountId,
+      jobType: 'HB_PRODUCT_CREATE',
+      priority: 10,
+      idempotencyKey,
+      payloadSummary: {
+        count: items.length,
+        barcodes: products.slice(0, 10).map((p) => p.barcode),
+        skus: items.slice(0, 10).map((i) => String(i.attributes.merchantSku)),
+      },
+    });
+
+    const mpopBase = (creds.baseUrl || this.defaultMpopBase).replace(/\/$/, '');
+    const res = await this.requestJson<Record<string, unknown>>(
+      accountId,
+      'POST',
+      `${mpopBase}/product/api/products/import`,
+      items,
+      job.id,
+      { field: 'file', filename: 'products.json' },
+    );
+
+    const nested = res.data?.data && typeof res.data.data === 'object' ? (res.data.data as Record<string, unknown>) : undefined;
+    const trackingId = String(nested?.trackingId ?? res.data?.trackingId ?? '');
+    const topFail = res.data && typeof res.data === 'object' && res.data.success === false;
+    if (!res.ok || topFail || !trackingId) {
+      const message =
+        (typeof res.data?.message === 'string' && res.data.message) || res.errorMessage || 'Hepsiburada ürün girişi başarısız oldu.';
+      const nonRetryable = res.status !== undefined && res.status >= 400 && res.status < 500 && res.status !== 429;
+      await this.outbox.recordFailure(job.id, message, { nonRetryable: nonRetryable || Boolean(topFail) });
+      return { syncJobId: job.id, externalBatchId: '', submittedCount: items.length, status: 'FAILED', errorMessage: message };
+    }
+
+    await this.outbox.markSubmitted(job.id, trackingId);
+    return { syncJobId: job.id, externalBatchId: trackingId, submittedCount: items.length, status: 'SUBMITTED' };
   }
 
   /**
